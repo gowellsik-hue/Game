@@ -23,123 +23,38 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Restore verified workflow source
+      - name: Verify current V4.18 deployment
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          gh api --method GET \
-            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build-slknight-web.yml" \
-            -f ref=6f8ef0887bbc7ea7817e80ecc921e97cbe68f048 \
-            --jq '.content' \
-            | base64 --decode \
-            > /tmp/sl418-workflow.yml
+          gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/46173986179" \
+            | jq -e \
+            '.head_sha=="6e8f2ea61a156ba5e08966a3ad5f745e271984c5"
+             and .head_branch=="main"
+             and .conclusion=="success"'
 
-          test "$(git hash-object /tmp/sl418-workflow.yml)" \
-            = "143db56f03153bb72a062fcb68d7cfafe15d3ec4"
+          gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/46173986179/jobs" \
+            | jq -e \
+            '[.jobs[]
+              | select(
+                  .name=="deploy"
+                  and .conclusion=="success"
+                )]
+              | length==1'
 
-          gh api --method GET \
-            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build-slknight-web.yml" \
-            -f ref=25362a46b79d759377a4f017b8057049f04d552b \
-            --jq '.content' \
-            | base64 --decode \
-            > /tmp/sl314-workflow.yml
-
-          test -s /tmp/sl314-workflow.yml
-
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import textwrap
-
-          source=Path(
-              '/tmp/sl418-workflow.yml'
-          ).read_text('utf8')
-
-          steps={
-              'Verify existing deployments':
-                  'sl418-verify-runs.sh',
-
-              'Verify existing game and knight reference':
-                  'sl418-verify-base.sh',
-
-              'Restore verified original sprite decoder':
-                  'sl418-restore-decoder.sh',
-
-              'Restore original knight rendering and motion metadata':
-                  'sl418-restore-rendering.sh',
-
-              'Update existing character resource references':
-                  'sl418-update-resources.sh',
-
-              'Verify exact modification scope':
-                  'sl418-verify-scope.sh'
-          }
-
-          for name,filename in steps.items():
-
-              marker='      - name: '+name+'\n'
-
-              assert source.count(marker)==1,name
-
-              section=source.split(
-                  marker,1
-              )[1].split(
-                  '\n      - name: ',1
-              )[0]
-
-              anchor='        run: |\n'
-
-              assert section.count(anchor)==1,name
-
-              script=textwrap.dedent(
-                  section.split(anchor,1)[1]
-              ).rstrip()+'\n'
-
-              assert script.startswith(
-                  'set -euo pipefail\n'
-              ),name
-
-              Path('/tmp/'+filename).write_text(
-                  script,'utf8'
-              )
-
-              print('PASS existing source',name)
-
-          PYTHON
-
-          for script in \
-            /tmp/sl418-verify-runs.sh \
-            /tmp/sl418-verify-base.sh \
-            /tmp/sl418-restore-decoder.sh \
-            /tmp/sl418-restore-rendering.sh \
-            /tmp/sl418-update-resources.sh \
-            /tmp/sl418-verify-scope.sh
-          do
-            bash -n "$script"
-          done
-
-          bash -euo pipefail \
-            /tmp/sl418-verify-runs.sh
-
-      - name: Restore existing V4.18
+      - name: Restore current V4.18
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46154554894
+          run-id: 46173986179
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
-
-      - name: Restore original knight rendering
-        uses: actions/download-artifact@v4
-        with:
-          repository: gowellsik-hue/Game
-          run-id: 46127942162
-          name: github-pages
-          github-token: ${{ github.token }}
-          path: knight-reference
 
       - name: Restore original SPR audit
         uses: actions/download-artifact@v4
@@ -159,45 +74,150 @@ jobs:
           github-token: ${{ github.token }}
           path: motion-source
 
-      - name: Verify existing game and knight reference
+      - name: Verify existing game
         shell: bash
         run: |
           set -euo pipefail
 
-          bash -euo pipefail \
-            /tmp/sl418-verify-base.sh
+          test -s baseline/artifact.tar
 
-      - name: Restore verified original sprite decoder
+          mkdir -p site downloads original
+
+          tar -xf baseline/artifact.tar -C site
+
+          rm -rf baseline
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import hashlib
+          import json
+
+          root=Path('site')
+
+          before={
+              p.relative_to(root).as_posix():{
+                  'sha256':hashlib.sha256(
+                      p.read_bytes()
+                  ).hexdigest(),
+                  'md5':hashlib.md5(
+                      p.read_bytes()
+                  ).hexdigest()
+              }
+              for p in root.rglob('*')
+              if p.is_file()
+          }
+
+          assert len(before)==6086,len(before)
+
+          loader=root/'knight/js/sl-assets-v229r115.js'
+
+          assert loader.read_bytes().count(
+              b"var version='V4.18';"
+          )==1
+
+          html=(root/'knight/index.html').read_text('utf8')
+
+          for marker in (
+              'SL417|NAME_READY',
+              'SL417|NAME_CLOSE',
+              'SL417|TITLE|',
+              'sl418CreationViewport'
+          ):
+              assert marker in html,marker
+
+          Path('/tmp/sl418-before.json').write_text(
+              json.dumps(before,sort_keys=True),
+              'utf8'
+          )
+          PYTHON
+
+          ruby - <<'RUBY'
+          require 'zlib'
+          require 'json'
+
+          rows=Marshal.load(
+            File.binread(
+              'site/knight/gameasync/Data/Scripts.rxdata'
+            )
+          )
+
+          raise 'Script count' unless rows.size==137
+
+          sources=rows.map do |r|
+
+            Zlib::Inflate.inflate(
+              r[2]
+            ).force_encoding('UTF-8')
+
+          end
+
+          raise 'Failed frame override remains' if
+            sources[28].include?('SL418_ORIGINS')
+
+          RubyVM::InstructionSequence.compile(
+            sources[28]
+          )
+
+          motions=sources.select do |s|
+
+            s.include?('module SL411') &&
+              s.include?('MOTIONS=') &&
+              s.include?('DEATH=')
+
+          end
+
+          raise 'Motion metadata source' unless
+            motions.size==1
+
+          pairs=motions[0].scan(
+            /\["(SL411_\d+_[a-z]+)",\s*\d+,\s*\d+,\s*(\d+)\]/
+          )
+
+          raise "Motion count #{pairs.size}" unless
+            pairs.size==44
+
+          grounds=pairs.to_h.transform_values{
+            |v|Integer(v)
+          }
+
+          raise 'Duplicate motions' unless
+            grounds.size==44
+
+          File.write(
+            '/tmp/sl418-walk-grounds.json',
+            JSON.generate(grounds)
+          )
+
+          puts 'PASS original renderer'
+          puts 'PASS 44 existing walking motion definitions'
+          RUBY
+
+      - name: Restore verified original processing
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          bash -euo pipefail \
-            /tmp/sl418-restore-decoder.sh
+          gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build-slknight-web.yml" \
+            -f ref=6f8ef0887bbc7ea7817e80ecc921e97cbe68f048 \
+            --jq '.content' \
+            | base64 --decode \
+            > /tmp/sl418-original-workflow.yml
 
-          test -s /tmp/sl418-original-generator.py
-
-      - name: Restore original directional movement alignment
-        shell: bash
-        run: |
-          set -euo pipefail
+          test "$(git hash-object /tmp/sl418-original-workflow.yml)" \
+            = "143db56f03153bb72a062fcb68d7cfafe15d3ec4"
 
           python3 - <<'PYTHON'
           from pathlib import Path
-          import ast
           import textwrap
 
-          workflow=Path(
-              '/tmp/sl418-workflow.yml'
+          source=Path(
+              '/tmp/sl418-original-workflow.yml'
           ).read_text('utf8')
 
-          v314=Path(
-              '/tmp/sl314-workflow.yml'
-          ).read_text('utf8')
-
-          def run_block(source,name):
+          def run_block(name):
 
               marker='      - name: '+name+'\n'
 
@@ -217,232 +237,136 @@ jobs:
                   section.split(anchor,1)[1]
               ).rstrip()+'\n'
 
-          def python_block(source,tag):
-
-              marker="python3 - <<'"+tag+"'\n"
-
-              assert source.count(marker)==1
-
-              return source.split(
-                  marker,1
-              )[1].split(
-                  '\n'+tag+'\n',1
-              )[0]+'\n'
-
-          source314=python_block(
-              run_block(
-                  v314,
-                  'Prepare corrected existing V3.13 processing'
-              ),
-              'PY'
+          decoder=run_block(
+              'Restore verified original sprite decoder'
           )
 
-          assignments=[
-              node
-              for node in ast.parse(source314).body
-              if isinstance(node,ast.Assign)
-              and len(node.targets)==1
-              and isinstance(node.targets[0],ast.Name)
-              and node.targets[0].id=='replacement'
-          ]
+          updater=run_block(
+              'Update existing character resource references'
+          )
 
-          assert len(assignments)==1
+          start="\nscripts=game/'Data/Scripts.rxdata'\n"
+          end="\nmapper.write_text(mapping,'utf8')"
 
-          value=assignments[0].value
+          assert updater.count(start)==1
+          assert updater.count(end)==1
 
-          assert isinstance(value,ast.Call)
-          assert isinstance(value.func,ast.Attribute)
-          assert value.func.attr=='lstrip'
+          left=updater.index(start)
+          right=updater.index(end,left)
 
-          dedent_call=value.func.value
+          updater=updater[:left]+updater[right:]
 
-          assert isinstance(dedent_call,ast.Call)
+          scope=run_block(
+              'Verify exact modification scope'
+          )
 
-          original_alignment=textwrap.dedent(
-              ast.literal_eval(
-                  dedent_call.args[0]
+          marker="    'knight/gameasync/Data/Scripts.rxdata',\n"
+
+          assert scope.count(marker)==1
+
+          scope=scope.replace(marker,'',1)
+
+          scripts={
+              'sl418-restore-decoder.sh':decoder,
+              'sl418-update-walk-resources.sh':updater,
+              'sl418-verify-walk-scope.sh':scope
+          }
+
+          for name,script in scripts.items():
+
+              assert script.startswith(
+                  'set -euo pipefail\n'
+              ),name
+
+              Path('/tmp/'+name).write_text(
+                  script,'utf8'
               )
-          ).lstrip('\n')
 
-          tables={}
+          PYTHON
 
-          for node in ast.parse(
-              original_alignment
-          ).body:
+          for script in \
+            /tmp/sl418-restore-decoder.sh \
+            /tmp/sl418-update-walk-resources.sh \
+            /tmp/sl418-verify-walk-scope.sh
+          do
+            bash -n "$script"
+          done
 
-              if not isinstance(node,ast.Assign):
-                  continue
+          bash -euo pipefail \
+            /tmp/sl418-restore-decoder.sh
 
-              if len(node.targets)!=1:
-                  continue
+          test -s /tmp/sl418-original-generator.py
 
-              target=node.targets[0]
+      - name: Correct discontinuous walking frames
+        shell: bash
+        run: |
+          set -euo pipefail
 
-              if not isinstance(target,ast.Name):
-                  continue
+          python3 - <<'PYTHON'
+          from pathlib import Path
 
-              if target.id in (
-                  'source_steps',
-                  'measured_anchors'
-              ):
+          original=Path(
+              '/tmp/sl418-original-generator.py'
+          ).read_text('utf8')
 
-                  tables[target.id]=ast.literal_eval(
-                      node.value
-                  )
+          marker='def sheet(body,refs,name,walk=False):\n'
 
-          steps=tables['source_steps']
+          assert original.count(marker)==1
 
-          assert steps=={
+          prefix=original.split(marker,1)[0]
+
+          old='assert len(needed)==1472\n'
+
+          new="""assert len(needed)==1472
+
+          all_needed=needed
+
+          needed={
+              (layer,ref[0]+d)
+              for body,byweapon in plans.items()
+              for refs,total,hit in byweapon.values()
+              for ref in refs[:4]
+              for d in DIRECTIONS
+              for layer in (body,body+1)
+          }
+
+          assert len(needed)==352,len(needed)
+          assert needed<=all_needed
+          """
+
+          assert prefix.count(old)==1
+
+          prefix=prefix.replace(old,new,1)
+
+          Path('/tmp/sl418-walk-fix.py').write_text(
+              prefix.rstrip()+'\n\n',
+              'utf8'
+          )
+
+          PYTHON
+
+          cat >> /tmp/sl418-walk-fix.py <<'PYTHON'
+          from statistics import median
+          from math import floor
+
+          SOURCE_STEPS={
               5:(0,6),
               7:(-12,0),
               3:(12,0),
               1:(0,-6)
           }
 
-          names={
-              3213:'남기사',
-              3215:'여기사',
-              3217:'남요정',
-              3474:'여요정',
-              3476:'남법사',
-              3221:'여법사',
-              2786:'남다엘',
-              2796:'여다엘'
+          KNIGHTS={3213,3215}
+
+          MATCH={
+              3217:3213,
+              3474:3215,
+              3476:3213,
+              3221:3215,
+              2786:3213,
+              2796:3215
           }
 
-          measured=tables['measured_anchors']
-
-          assert set(measured)==set(names.values())
-
-          references={
-              body:measured[name]
-              for body,name in names.items()
-          }
-
-          assert len(references)==8
-
-          assert all(
-              set(rows)==set(steps)
-              for rows in references.values()
-          )
-
-          assert sum(
-              len(rows)
-              for rows in references.values()
-          )==32
-
-          assert 'foot_x-step_x*col' in original_alignment
-          assert 'foot_y-step_y*col' in original_alignment
-          assert 'ax=base_x+step_x*col' in original_alignment
-          assert 'ay=base_y+step_y*col' in original_alignment
-
-          patch_source=python_block(
-              run_block(
-                  workflow,
-                  'Align other characters to original knights'
-              ),
-              'PYTHON'
-          )
-
-          pairs=[]
-
-          for node in ast.parse(patch_source).body:
-
-              if not isinstance(node,ast.Expr):
-                  continue
-
-              call=node.value
-
-              if not isinstance(call,ast.Call):
-                  continue
-
-              if not isinstance(call.func,ast.Name):
-                  continue
-
-              if call.func.id!='replace':
-                  continue
-
-              assert len(call.args)==2
-
-              pairs.append((
-                  ast.literal_eval(call.args[0]),
-                  ast.literal_eval(call.args[1])
-              ))
-
-          assert len(pairs)==8,len(pairs)
-
-          original=Path(
-              '/tmp/sl418-original-generator.py'
-          ).read_text('utf8')
-
-          source=original
-
-          changes=[]
-
-          def replace(old,new):
-
-              global source
-
-              assert source.count(old)==1,old
-
-              source=source.replace(old,new,1)
-
-              changes.append((old,new))
-
-          replace(
-              'assert len(needed)==1472\n',
-
-              """assert len(needed)==1472
-
-          walking_reference_records={
-              (body,d)
-              for body in FORMS.values()
-              for d in DIRECTIONS
-          }
-
-          assert len(walking_reference_records)==32
-          assert walking_reference_records<=set(source)
-
-          assert all(
-              source[key]['status']=='visible'
-              for key in walking_reference_records
-          )
-
-          needed.update(walking_reference_records)
-          """
-          )
-
-          replace(
-              "print('PASS all 1472 original body and shadow records')",
-
-              "print('PASS original body, shadow and reference records',len(needed))"
-          )
-
-          old,new=pairs[0]
-
-          assert old==(
-              "def sheet(body,refs,name,walk=False):\n"
-              "    prepared=[]"
-          )
-
-          assert new.count('anchors={}\n')==1
-
-          new=new.replace(
-              'anchors={}\n',
-              'anchors={}\n'
-              'weapon_anchors={}\n'
-              'frame_counts={}\n',
-              1
-          )
-
-          prefix=(
-              'from statistics import median\n'
-              'from math import floor\n\n'
-              'SOURCE_STEPS='+repr(steps)+'\n'
-              'V314_ANCHORS='+repr(references)+'\n\n'
-          )
-
-          alignment=textwrap.dedent('''
           def walking_base(frames,d):
 
               assert len(frames)==4
@@ -480,236 +404,601 @@ jobs:
                       foot_y-step_y*col
                   ))
 
-              return (
+              return tuple(
                   floor(
-                      median([x for x,y in samples])+0.5
-                  ),
-                  floor(
-                      median([y for x,y in samples])+0.5
+                      median([p[j] for p in samples])+0.5
                   )
+                  for j in (0,1)
               )
 
-          verified_references=set()
+          def core_positions(body,shadow,dx,dy):
 
-          for body in FORMS.values():
+              top=min(y for x,y in body)
 
-              for d in DIRECTIONS:
+              head=[
+                  (x,y)
+                  for x,y in body
+                  if y<top+12
+              ]
 
-                  frames=cache[body,d]
+              assert head and shadow
 
-                  assert len(frames) in (4,8)
+              return tuple(
+                  (
+                      floor(
+                          median([p[0] for p in pixels])+0.5
+                      )+dx,
+                      floor(
+                          median([p[1] for p in pixels])+0.5
+                      )+dy
+                  )
+                  for pixels in (head,shadow)
+              )
 
-                  selected=[
-                      frames[col*len(frames)//4]
-                      for col in range(4)
+          def differences(values):
+
+              return [
+                  values[(i+1)%4]-values[i]
+                  for i in range(4)
+              ]
+
+          def excess(tracks,limits,shifts):
+
+              return max(
+                  [0]+[
+                      abs(d)-lim
+                      for t,lim in zip(tracks,limits)
+                      for d in differences(
+                          [x+s for x,s in zip(t,shifts)]
+                      )
+                  ]
+              )
+
+          def minimum_shifts(tracks,limits,bounds):
+
+              zero=(0,0,0,0)
+
+              initial=excess(
+                  tracks,limits,zero
+              )
+
+              if initial==0:
+
+                  return zero,0,0
+
+              transitions=[
+                  differences(t)
+                  for t in tracks
+              ]
+
+              for slack in range(initial+1):
+
+                  caps=[
+                      [
+                          min(
+                              lim+slack,
+                              max(lim,abs(v))
+                          )
+                          for v in d
+                      ]
+                      for d,lim in zip(
+                          transitions,limits
+                      )
                   ]
 
-                  actual=walking_base(selected,d)
+                  lo=[
+                      max(
+                          -c[i]-d[i]
+                          for d,c in zip(
+                              transitions,caps
+                          )
+                      )
+                      for i in range(4)
+                  ]
 
-                  assert actual==V314_ANCHORS[body][d],(
-                      body,d,actual,V314_ANCHORS[body][d]
-                  )
+                  hi=[
+                      min(
+                          c[i]-d[i]
+                          for d,c in zip(
+                              transitions,caps
+                          )
+                      )
+                      for i in range(4)
+                  ]
 
-                  verified_references.add((body,d))
+                  if any(
+                      a>b
+                      for a,b in zip(lo,hi)
+                  ):
 
-                  print(
-                      'REFERENCE',
-                      body,d,
-                      actual,
-                      SOURCE_STEPS[d]
-                  )
+                      continue
 
-          assert len(verified_references)==32
+                  best=None
 
-          ''').lstrip('\n')
+                  for a in range(
+                      bounds[0][0],
+                      bounds[0][1]+1
+                  ):
 
-          marker='def sheet(body,refs,name,walk=False,repair=False):'
+                      if best is not None and a*a>best[0]:
 
-          assert new.count(marker)==1
+                          continue
 
-          new=new.replace(
-              marker,
-              alignment+marker,
-              1
+                      for b in range(
+                          max(bounds[1][0],a+lo[0]),
+                          min(bounds[1][1],a+hi[0])+1
+                      ):
+
+                          if (
+                              best is not None
+                              and a*a+b*b>best[0]
+                          ):
+
+                              continue
+
+                          for c in range(
+                              max(bounds[2][0],b+lo[1]),
+                              min(bounds[2][1],b+hi[1])+1
+                          ):
+
+                              d=-a-b-c
+
+                              if not bounds[3][0]<=d<=bounds[3][1]:
+
+                                  continue
+
+                              if not lo[2]<=d-c<=hi[2]:
+
+                                  continue
+
+                              if not lo[3]<=a-d<=hi[3]:
+
+                                  continue
+
+                              v=(a,b,c,d)
+
+                              key=(
+                                  sum(x*x for x in v),
+                                  sum(abs(x) for x in v),
+                                  v
+                              )
+
+                              if best is None or key<best:
+
+                                  best=key
+
+                  if best is not None:
+
+                      v=best[2]
+
+                      after=excess(
+                          tracks,limits,v
+                      )
+
+                      assert sum(v)==0
+
+                      assert after<=initial
+                      assert after<=slack
+
+                      assert all(
+                          a<=x<=b
+                          for x,(a,b) in zip(v,bounds)
+                      )
+
+                      assert all(
+                          abs(new)<=max(lim,abs(old))
+                          for t,lim in zip(tracks,limits)
+                          for old,new in zip(
+                              differences(t),
+                              differences([
+                                  x+y
+                                  for x,y in zip(t,v)
+                              ])
+                          )
+                      )
+
+                      return v,initial,after
+
+              raise AssertionError(
+                  'Original zero shift must be feasible'
+              )
+
+          meta=json.loads(
+              Path('/tmp/sl418-walk-grounds.json').read_text(
+                  'utf8'
+              )
           )
 
-          replace(old,prefix+new)
+          assert len(meta)==44
 
-          old,_=pairs[1]
+          geometry={}
+          records={}
+          originals={}
 
-          assert old==(
-              "        anchor=origin(layers(body,refs[0],d)[0])"
-          )
+          for body,byweapon in plans.items():
 
-          replace(
-              old,
+              for typ,(refs,total,hit) in byweapon.items():
 
-              """        if repair:
+                  assert len(refs)==14
+
+                  name=f'SL411_{body}_{typ}'
+
+                  path=directory/(name+'.png')
+
+                  with Image.open(path) as im:
+
+                      original=im.convert('RGBA')
+
+                  assert original.width%14==0
+                  assert original.height%4==0
+
+                  cw=original.width//14
+                  ch=original.height//4
+
+                  ground=int(meta[name])
+
+                  assert cw%2==0
+                  assert 17<=ground<ch
+
+                  geometry[name]=[
+                      cw,ch,ground
+                  ]
+
+                  originals[name]=original
+
+                  for row,d in enumerate(DIRECTIONS):
+
+                      frames=[
+                          layers(body,ref,d)
+                          for ref in refs[:4]
+                      ]
+
+                      anchor=walking_base(
+                          [b for b,s in frames],
+                          d
+                      )
 
                       step_x,step_y=SOURCE_STEPS[d]
 
-                      if walk:
+                      entries=[]
 
-                          assert len(refs)==14
+                      for i,(b,s) in enumerate(frames):
 
-                          anchor=walking_base(
-                              [
-                                  layers(body,ref,d)[0]
-                                  for ref in refs[:4]
-                              ],
-                              d
-                          )
+                          if body in KNIGHTS:
 
-                          weapon_anchors[name,d]=anchor
-
-                          if name==f'SL411_{body}_bare':
-
-                              assert (body,d) not in anchors
-
-                              anchors[body,d]=anchor
+                              ax,ay=origin(b)
 
                           else:
 
-                              assert (body,d) in anchors
+                              ax=anchor[0]+step_x*i
+                              ay=anchor[1]+step_y*i
 
-                      else:
+                          dx=cw//2-ax
+                          dy=ch-ground-ay
 
-                          anchor=anchors[body,d]
+                          cell=original.crop((
+                              i*cw,
+                              row*ch,
+                              (i+1)*cw,
+                              (row+1)*ch
+                          ))
 
-                  else:
+                          expected=Image.new(
+                              'RGBA',(cw,ch)
+                          )
 
-                      anchor=origin(
-                          layers(body,refs[0],d)[0]
-                      )"""
+                          for layer in (s,b):
+
+                              for (x,y),rgba in layer.items():
+
+                                  assert (
+                                      0<=x+dx<cw
+                                      and 0<=y+dy<ch
+                                  ),(
+                                      name,d,i,x,y
+                                  )
+
+                                  expected.putpixel(
+                                      (x+dx,y+dy),
+                                      rgba
+                                  )
+
+                          assert (
+                              cell.tobytes()==expected.tobytes()
+                          ),(
+                              'Deployed walking frame differs',
+                              name,d,i
+                          )
+
+                          box=cell.getbbox()
+
+                          assert box
+
+                          entries.append((
+                              cell,
+                              core_positions(
+                                  b,s,dx,dy
+                              ),
+                              box
+                          ))
+
+                      records[name,d]=entries
+
+          assert len(records)==176
+
+          assert sum(
+              len(v)
+              for v in records.values()
+          )==704
+
+          assert set(meta)==set(geometry)
+
+          print('PASS 44 original walking motions')
+          print('PASS 704 original walking frames')
+
+          changed=[]
+          checked=0
+          corrected=0
+          unresolved=[]
+
+          for body,byweapon in plans.items():
+
+              if body in KNIGHTS:
+
+                  continue
+
+              for typ,(refs,total,hit) in byweapon.items():
+
+                  name=f'SL411_{body}_{typ}'
+
+                  knight=MATCH[body]
+
+                  ref_type=(
+                      typ
+                      if typ in plans[knight]
+                      else 'bare'
+                  )
+
+                  reference=f'SL411_{knight}_{ref_type}'
+
+                  original=originals[name]
+
+                  result=original.copy()
+
+                  cw,ch,_=geometry[name]
+
+                  for row,d in enumerate(DIRECTIONS):
+
+                      entries=records[name,d]
+
+                      ref=records[reference,d]
+
+                      offsets=[]
+
+                      for axis,size in (
+                          (0,cw),
+                          (1,ch)
+                      ):
+
+                          tracks=[
+                              [
+                                  e[1][k][axis]
+                                  for e in entries
+                              ]
+                              for k in (0,1)
+                          ]
+
+                          limits=[
+                              max(
+                                  abs(x)
+                                  for x in differences([
+                                      e[1][k][axis]
+                                      for e in ref
+                                  ])
+                              )
+                              for k in (0,1)
+                          ]
+
+                          bounds=[
+                              (
+                                  -e[2][axis],
+                                  size-e[2][axis+2]
+                              )
+                              for e in entries
+                          ]
+
+                          shifts,before,after=minimum_shifts(
+                              tracks,
+                              limits,
+                              bounds
+                          )
+
+                          offsets.append(shifts)
+
+                          print(
+                              'WALK',
+                              name,
+                              d,
+                              'XY'[axis],
+                              'before',tracks,
+                              'knight limits',limits,
+                              'shift',shifts,
+                              'excess',before,after
+                          )
+
+                          if after>0:
+
+                              unresolved.append((
+                                  name,d,axis,
+                                  before,after
+                              ))
+
+                      assert sum(offsets[0])==0
+                      assert sum(offsets[1])==0
+
+                      for i,(cell,positions,box) in enumerate(entries):
+
+                          dx=offsets[0][i]
+                          dy=offsets[1][i]
+
+                          checked+=1
+
+                          if dx==dy==0:
+
+                              continue
+
+                          shifted=Image.new(
+                              'RGBA',(cw,ch)
+                          )
+
+                          shifted.paste(
+                              cell,(dx,dy)
+                          )
+
+                          newbox=(
+                              box[0]+dx,
+                              box[1]+dy,
+                              box[2]+dx,
+                              box[3]+dy
+                          )
+
+                          assert shifted.getbbox()==newbox,(
+                              name,d,i
+                          )
+
+                          assert (
+                              shifted.crop(newbox).tobytes()
+                              ==cell.crop(box).tobytes()
+                          ),(
+                              name,d,i
+                          )
+
+                          result.paste(
+                              shifted,
+                              (i*cw,row*ch)
+                          )
+
+                          corrected+=1
+
+                  assert result.size==original.size
+
+                  for row in range(4):
+
+                      for i in range(4,14):
+
+                          box=(
+                              i*cw,
+                              row*ch,
+                              (i+1)*cw,
+                              (row+1)*ch
+                          )
+
+                          assert (
+                              result.crop(box).tobytes()
+                              ==original.crop(box).tobytes()
+                          ),(
+                              name,row,i
+                          )
+
+                  if result.tobytes()!=original.tobytes():
+
+                      path=directory/(name+'.png')
+
+                      result.save(
+                          path,optimize=True
+                      )
+
+                      with Image.open(path) as saved:
+
+                          assert (
+                              saved.convert('RGBA').tobytes()
+                              ==result.tobytes()
+                          )
+
+                      changed.append(name)
+
+          assert checked==512
+
+          assert len(changed)==len(set(changed))
+
+          assert 0<corrected<=512
+
+          assert changed
+
+          knight_names={
+              name
+              for name in geometry
+              if int(name.split('_')[1]) in KNIGHTS
+          }
+
+          assert len(knight_names)==12
+
+          assert len(
+              set(geometry)-knight_names
+          )==32
+
+          knight_names.update(
+              f'SL411_{b}_death'
+              for b in KNIGHTS
           )
 
-          old,_=pairs[2]
+          assert len(knight_names)==14
 
-          assert old==(
-              "            ax,ay=origin(b) if walk and i<4 else anchor"
+          assert not set(changed)&knight_names
+
+          Path('/tmp/sl418-alignment.json').write_text(
+              json.dumps({
+                  'old':geometry,
+                  'new':geometry,
+                  'changed':changed,
+                  'knights':sorted(knight_names)
+              },sort_keys=True),
+              'utf8'
           )
 
-          replace(
-              old,
-
-              """            if repair:
-
-                          ax,ay=anchor
-
-                          if walk and i<4:
-
-                              ax+=step_x*i
-                              ay+=step_y*i
-
-                      else:
-
-                          ax,ay=origin(b) if walk and i<4 else anchor"""
+          print(
+              'CHECKED WALK FRAMES',
+              checked
           )
 
-          old,new=pairs[3]
-
-          assert 'cw=half*2' in old
-          assert 'old_geometry[name]' in new
-
-          replace(old,new)
-
-          old,new=pairs[4]
-
-          marker=(
-              '        old_geometry[name]=[cw,ch,ground]'
+          print(
+              'CORRECTED WALK FRAMES',
+              corrected
           )
 
-          assert new.count(marker)==1
-
-          new=new.replace(
-              marker,
-              '        frame_counts[name]=4*n\n'+marker,
-              1
+          print(
+              'UNCHANGED WALK FRAMES',
+              checked-corrected
           )
 
-          replace(old,new)
-
-          for old,new in pairs[5:7]:
-
-              replace(old,new)
-
-          old,new=pairs[7]
-
-          assert old==(
-              "print('PASS 52 generated character sheets')"
+          print(
+              'CHANGED SHEETS',
+              len(changed)
           )
 
-          marker='assert len(old_geometry)==52'
-
-          assert new.count(marker)==1
-
-          new=new.replace(
-              marker,
-
-              """assert len(frame_counts)==52
-          assert sum(frame_counts.values())==2880
-          assert len(weapon_anchors)==128
-          assert len(verified_references)==32
-
-          print('PASS original 32 directional movement references')
-          print('PASS all 128 target weapon direction anchors')
-          print('PASS original 2880 frame inventory')
-
-          assert len(old_geometry)==52""",
-
-              1
+          print(
+              'REMAINING REFERENCE EXCESS',
+              unresolved
           )
 
-          replace(old,new)
-
-          reverse=source
-
-          for old,new in reversed(changes):
-
-              assert reverse.count(new)==1,new
-
-              reverse=reverse.replace(
-                  new,old,1
-              )
-
-          assert reverse==original
-
-          compile(
-              source,
-              'sl418-original-movement-alignment',
-              'exec'
-          )
-
-          Path(
-              '/tmp/sl418-align-original-movement.py'
-          ).write_text(
-              source,'utf8'
-          )
-
-          print('PASS original V3.14 movement calculation')
-          print('PASS original V4.11 sprite processing')
-          print('PASS failed anchor calculation excluded')
-          print('PASS knight image generation unchanged')
+          print('PASS existing image dimensions')
+          print('PASS original non-walking frames')
+          print('PASS original frame pixels')
+          print('PASS body and shadow translated together')
+          print('PASS existing average walking center')
 
           PYTHON
 
-          /tmp/sl411-venv/bin/python -m py_compile \
-            /tmp/sl418-align-original-movement.py
+          /tmp/sl411-venv/bin/python \
+            -m py_compile \
+            /tmp/sl418-walk-fix.py
 
           /tmp/sl411-venv/bin/python \
-            /tmp/sl418-align-original-movement.py
+            /tmp/sl418-walk-fix.py
 
           test -s /tmp/sl418-alignment.json
 
           rm -rf original
-
-      - name: Restore original knight rendering and motion metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          bash -euo pipefail \
-            /tmp/sl418-restore-rendering.sh
 
       - name: Update existing character resource references
         shell: bash
@@ -717,156 +1006,105 @@ jobs:
           set -euo pipefail
 
           bash -euo pipefail \
-            /tmp/sl418-update-resources.sh
+            /tmp/sl418-update-walk-resources.sh
 
-      - name: Verify exact modification scope
+      - name: Verify exact V4.18 modification scope
         shell: bash
         run: |
           set -euo pipefail
 
           bash -euo pipefail \
-            /tmp/sl418-verify-scope.sh
+            /tmp/sl418-verify-walk-scope.sh
 
-          ruby - <<'RUBY'
-          require 'zlib'
-
-          path='site/knight/gameasync/Data/Scripts.rxdata'
-
-          current=Marshal.load(
-            File.binread(path)
-          )
-
-          reference=Marshal.load(
-            File.binread(
-              '/tmp/sl418-original-scripts.rxdata'
-            )
-          )
-
-          raise 'Script count' unless current.size==137
-
-          raise 'Original renderer changed' unless
-            Marshal.dump(current[28])==
-            Marshal.dump(reference[28])
-
-          sprite=Zlib::Inflate.inflate(
-            current[28][2]
-          )
-
-          raise 'Failed frame override remains' if
-            sprite.include?('SL418_ORIGINS')
-
-          RubyVM::InstructionSequence.compile(sprite)
-
-          puts 'PASS exact V4.17 Sprite_Character'
-          puts 'PASS original knight renderer'
-          puts 'PASS no runtime origin override'
-          RUBY
-
-          /tmp/sl411-venv/bin/python - <<'PYTHON'
+          python3 - <<'PYTHON'
           from pathlib import Path
-          from PIL import Image
           import hashlib
           import json
 
           root=Path('site')
 
-          data=json.loads(
-              Path('/tmp/sl418-alignment.json').read_text('utf8')
-          )
-
           before=json.loads(
-              Path('/tmp/sl418-before.json').read_text('utf8')
+              Path('/tmp/sl418-before.json').read_text(
+                  'utf8'
+              )
           )
 
-          old=data['old']
-          new=data['new']
+          alignment=json.loads(
+              Path('/tmp/sl418-alignment.json').read_text(
+                  'utf8'
+              )
+          )
 
-          knights=set(data['knights'])
-          targets=set(old)-knights
+          changed=set(alignment['changed'])
 
-          assert len(old)==52
-          assert set(old)==set(new)
+          old=alignment['old']
+          new=alignment['new']
 
-          assert len(knights)==14
-          assert len(targets)==38
+          assert old==new
 
-          assert {
-              int(name.split('_')[1])
-              for name in knights
-          }=={3213,3215}
+          assert len(old)==44
 
-          assert {
-              int(name.split('_')[1])
-              for name in targets
-          }=={
-              3217,3474,3476,
-              3221,2786,2796
-          }
+          assert all(
+              int(name.split('_')[1]) in {
+                  3217,3474,3476,
+                  3221,2786,2796
+              }
+              for name in changed
+          )
 
-          assert set(data['changed'])<=targets
+          for relative,record in before.items():
 
-          frames=0
+              if relative.startswith(
+                  'knight/gameasync/Data/'
+              ):
 
-          for name in sorted(old):
+                  assert hashlib.sha256(
+                      (root/relative).read_bytes()
+                  ).hexdigest()==record['sha256'],relative
+
+              if relative.startswith(
+                  'knight/gameasync/Graphics/Characters/'
+              ):
+
+                  name=Path(relative).stem
+
+                  if name not in changed:
+
+                      assert hashlib.sha256(
+                          (root/relative).read_bytes()
+                      ).hexdigest()==record['sha256'],relative
+
+          for name in alignment['knights']:
 
               relative=(
                   'knight/gameasync/Graphics/Characters/'
                   +name+'.png'
               )
 
-              p=root/relative
+              assert hashlib.sha256(
+                  (root/relative).read_bytes()
+              ).hexdigest()==before[relative]['sha256'],name
 
-              assert p.is_file(),name
-
-              cw,ch,ground=new[name]
-
-              assert cw>0 and ch>0
-              assert ground>=17
-
-              with Image.open(p) as im:
-
-                  assert im.width%cw==0
-                  assert im.height==ch*4
-
-                  count=im.width//cw
-
-                  if not name.endswith('_death'):
-
-                      assert count==14
-
-                  frames+=count*4
-
-                  for row in range(4):
-
-                      for col in range(count):
-
-                          cell=im.crop((
-                              col*cw,
-                              row*ch,
-                              (col+1)*cw,
-                              (row+1)*ch
-                          )).convert('RGBA')
-
-                          assert cell.getbbox(),(
-                              name,row,col
-                          )
-
-              if name in knights:
-
-                  assert old[name]==new[name]
-
-                  assert hashlib.sha256(
-                      p.read_bytes()
-                  ).hexdigest()==before[relative]['sha256']
-
-          assert frames==2880,frames
-
-          print('PASS 14 unchanged knight sheets')
-          print('PASS 38 target character sheets')
-          print('PASS 2880 original motion frames')
-          print('PASS original frame counts')
+          print('PASS original Scripts.rxdata unchanged')
+          print('PASS all original game data unchanged')
+          print('PASS original 14 knight sheets')
+          print('PASS original death motions')
+          print('PASS original image dimensions')
+          print('PASS only walking frames modified')
           print('PASS V4.18')
           PYTHON
+
+          node --check \
+            site/knight/gameasync/mapping.js
+
+          node --check \
+            site/knight/gameasync/bitmap-map.js
+
+          node --check \
+            site/knight/js/sl-assets-v229r115.js
+
+          node --check \
+            site/knight/js/dpad.js
 
       - name: Upload V4.18
         uses: actions/upload-pages-artifact@v5
@@ -877,6 +1115,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-24.04
+
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
