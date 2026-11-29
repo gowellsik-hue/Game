@@ -23,35 +23,83 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Restore original V5.5 before failed loader modification
+      - name: Restore original V4.18 source
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46267392733
+          run-id: 46215140874
+          name: github-pages
+          github-token: ${{ github.token }}
+          path: original
+
+      - name: Restore current game resources
+        uses: actions/download-artifact@v4
+        with:
+          repository: gowellsik-hue/Game
+          run-id: 46270133055
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify original V5.5
+      - name: Extract original scripts and current game
         shell: bash
         run: |
           set -euo pipefail
 
+          test -s original/artifact.tar
           test -s baseline/artifact.tar
 
           mkdir -p site
-
           tar -xf baseline/artifact.tar -C site
-
           rm -rf baseline
 
           python3 - <<'PYTHON'
           from pathlib import Path
+          import tarfile
           import hashlib
           import json
 
           root=Path('site')
-          game=root/'knight/gameasync'
+
+          wanted={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/js/drive.js',
+              'knight/index.html'
+          }
+
+          found=set()
+
+          with tarfile.open('original/artifact.tar','r:*') as tar:
+
+              for entry in tar:
+
+                  if not entry.isfile():
+                      continue
+
+                  name=entry.name
+
+                  while name.startswith('./'):
+                      name=name[2:]
+
+                  if name not in wanted:
+                      continue
+
+                  assert name not in found,name
+
+                  target=Path('/tmp/sl-original')/name
+
+                  target.parent.mkdir(
+                      parents=True,
+                      exist_ok=True
+                  )
+
+                  target.write_bytes(
+                      tar.extractfile(entry).read()
+                  )
+
+                  found.add(name)
+
+          assert found==wanted,sorted(wanted-found)
 
           before={
               p.relative_to(root).as_posix():{
@@ -68,161 +116,219 @@ jobs:
 
           assert len(before)==6095,len(before)
 
-          drive=root/'knight/js/drive.js'
-
-          assert hashlib.sha256(
-              drive.read_bytes()
-          ).hexdigest()==(
-              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
-          )
-
-          assert 'slContinueBitmapLoad' not in drive.read_text(
-              'utf8'
-          )
-
           loader=root/'knight/js/sl-assets-v229r115.js'
 
           assert loader.read_bytes().count(
               b"var version='V5.5';"
           )==1
 
-          scripts=game/'Data/Scripts.rxdata'
+          original_drive=(
+              Path('/tmp/sl-original/knight/js/drive.js')
+          )
 
-          mapping=(
-              game/'mapping.js'
-          ).read_text('utf8')
+          assert hashlib.sha256(
+              original_drive.read_bytes()
+          ).hexdigest()==(
+              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
+          )
 
-          assert mapping.count(
-              'Data/Scripts.rxdata?h='+
-              hashlib.md5(
-                  scripts.read_bytes()
-              ).hexdigest()
-          )==1
+          assert (
+              root/'knight/js/drive.js'
+          ).read_bytes()==original_drive.read_bytes()
 
           Path('/tmp/sl55-before.json').write_text(
               json.dumps(before,sort_keys=True),
               'utf8'
           )
 
-          print('PASS original V5.5')
-          print('PASS original drive.js')
-          print('PASS failed bitmap modification excluded')
+          print('PASS original V4.18 source')
+          print('PASS original browser loader')
+          print('PASS current game resources')
           PYTHON
 
-      - name: Restore original native terrain initialization
+          rm -rf original
+
+      - name: Restore original save and load scripts verbatim
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl55-restore.rb <<'RUBY'
+          cat > /tmp/sl55-original-restore.rb <<'RUBY'
           # encoding: UTF-8
 
           require 'zlib'
+          require 'digest'
 
-          path=ARGV.fetch(0)
+          old_path,new_path=ARGV
+
+          old=Marshal.load(
+            File.binread(old_path)
+          )
 
           rows=Marshal.load(
-            File.binread(path)
+            File.binread(new_path)
           )
 
-          raise 'Script count' unless
-            rows.size==137
+          raise 'Script count or names' unless
+            old.size==137 &&
+            rows.size==137 &&
+            old.map{|r|r[0,2]}==
+            rows.map{|r|r[0,2]}
+
+          src=->(r){
+            Zlib::Inflate.inflate(
+              r[2]
+            ).force_encoding('UTF-8')
+          }
+
+          hashes={
+            32=>'fa2b80b6b31c1ac4a7a31d24c2ae5d5e6731db70f6332803cba13a94346b1477',
+            51=>'897530c22b4dc7d94d3e5f283561cb669a282dc1fbae144498af1042e1d4dbff',
+            85=>'3ba26aa31d275af8eb95884f09a6de01a6177d13322f7d4e904072e06a57b821',
+            86=>'5d2c7d96956e2fe3ad9a2f88897aaeec2c1d7e6ded39c37eb0bb614238c95b0a',
+            87=>'aee66a2695dd198d00077512e8e6acb51c223c13051550009bd1b8f94709253e',
+            97=>'2da77cae6f97dbfc46e2183c7491ab353a5c6ae40e268d0e0630c835a0c7fcd4',
+            119=>'2df354ca915eb549c2ecab654b5e48a57244aa228df377fe5016b3341fb34251',
+            135=>'bfa846a424d2b327501897c8e0938ff29b38de4d845b878fb4967809775e8ef7'
+          }
+
+          hashes.each do |i,h|
+
+            raise "Original hash #{i}" unless
+              Digest::SHA256.hexdigest(
+                src.call(old[i])
+              )==h
+
+          end
+
+          raise 'Original save format' unless
+            src.call(old[86]).scan(
+              /Marshal\.dump\([^\n]+, file\)/
+            ).size==12 &&
+            src.call(old[87]).scan(
+              'Marshal.load(file)'
+            ).size==12
+
+          ids=[
+            32,
+            51,
+            78,
+            85,
+            86,
+            87,
+            97,
+            113,
+            119,
+            135
+          ]
 
           before=rows.map{
-            |row|Marshal.dump(row)
+            |r|Marshal.dump(r)
           }
 
-          ids=rows.each_index.select{
-            |i|rows[i][1].to_s=='SLNativeLayerV241'
-          }
+          ids.each do |i|
 
-          raise 'Original renderer missing' unless
-            ids==[135]
+            RubyVM::InstructionSequence.compile(
+              src.call(old[i])
+            )
 
-          raw=Zlib::Inflate.inflate(
-            rows[135][2]
-          )
+            rows[i]=old[i]
 
-          source=raw.dup.force_encoding(
-            'UTF-8'
-          ).gsub(
-            "\r\n","\n"
-          )
+          end
 
-          raise 'Invalid encoding' unless
-            source.valid_encoding?
+          pattern=/^  def command_continue\r?\n.*?^  end\r?(?=\n|\z)/m
 
-          failed=(
-            "    sl_v241_prepare\n"+
-            "    @sl_v241_ready=true\n"+
-            "    4.times do\n"+
-            "      slti_update_terrain\n"+
-            "      sl_v241_refresh\n"+
-            "    end\n"+
-            "  end"
-          )
+          original_title=src.call(old[76])
 
-          original=(
-            "    sl_v241_prepare\n"+
-            "    @sl_v241_ready=true\n"+
-            "    sl_v241_refresh\n"+
-            "  end"
-          )
+          title=src.call(rows[76])
 
-          raise 'Unexpected renderer source' unless
-            source.scan(failed).size==1
+          raise 'Title method count' unless
+            original_title.scan(pattern).size==1 &&
+            title.scan(pattern).size==1
 
-          updated=source.sub(failed){
-            original
-          }
+          original_method=original_title[pattern]
 
-          raise 'Unapproved modification' unless
-            updated.sub(original){
-              failed
-            }==source
+          current_method=title[pattern]
 
-          RubyVM::InstructionSequence.compile(
-            updated
-          )
+          if current_method!=original_method
 
-          updated=updated.gsub(
-            "\n","\r\n"
-          ) if raw.include?("\r\n")
+            fixed=title.sub(pattern){
+              original_method
+            }
 
-          rows[135][2]=Zlib::Deflate.deflate(
-            updated.b
-          )
+            raise 'Title scope' unless
+              fixed.sub(pattern){
+                current_method
+              }==title
+
+            RubyVM::InstructionSequence.compile(
+              fixed
+            )
+
+            rows[76][2]=Zlib::Deflate.deflate(
+              fixed.b
+            )
+
+          end
+
+          raise 'Original load/save wrapper changed' unless
+            [0,5,6,10,11,18,21,30,31,136].all?{
+              |i|
+              src.call(rows[i])==
+              src.call(old[i])
+            }
+
+          raise 'Diagnostic code retained' if
+            rows.any?{
+              |r|src.call(r).include?('SLLOAD|')
+            }
 
           changed=rows.each_index.select{
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise "Unexpected scripts #{changed.inspect}" unless
-            changed==[135]
+          raise "Unapproved scripts #{changed.inspect}" unless
+            (changed-(ids+[76])).empty?
+
+          ids.each do |i|
+
+            raise "Restore #{i}" unless
+              Marshal.dump(rows[i])==
+              Marshal.dump(old[i])
+
+            puts "PASS original #{i}: #{old[i][1]}"
+
+          end
 
           File.binwrite(
-            path,
+            new_path,
             Marshal.dump(rows)
           )
 
-          raise 'Script roundtrip' unless
+          raise 'Roundtrip' unless
             Marshal.load(
-              File.binread(path)
+              File.binread(new_path)
             )==rows
 
-          puts 'PASS original renderer initialization restored'
-          puts 'PASS repeated initialization removed'
-          puts 'PASS original map update retained'
-          puts 'PASS original save scripts retained'
-          puts 'PASS 136 unrelated scripts unchanged'
+          puts "Actually changed: #{changed.inspect}"
+
+          puts 'PASS original save records'
+          puts 'PASS original load records'
+          puts 'PASS original equipment restoration'
+          puts 'PASS original spriteset initialization'
+          puts 'PASS original terrain renderer'
+          puts 'PASS original title continue method'
+          puts 'PASS no added load logic'
+          puts 'PASS no added diagnostic code'
           RUBY
 
-          ruby -c /tmp/sl55-restore.rb
+          ruby -c /tmp/sl55-original-restore.rb
 
-          ruby /tmp/sl55-restore.rb \
+          ruby /tmp/sl55-original-restore.rb \
+            /tmp/sl-original/knight/gameasync/Data/Scripts.rxdata \
             site/knight/gameasync/Data/Scripts.rxdata
 
-      - name: Update existing script cache references
+      - name: Restore original browser error handler and update checksum
         shell: bash
         run: |
           set -euo pipefail
@@ -231,33 +337,68 @@ jobs:
           from pathlib import Path
           import hashlib
           import json
+          import re
 
           root=Path('site')
           game=root/'knight/gameasync'
 
           before=json.loads(
-              Path('/tmp/sl55-before.json').read_text(
-                  'utf8'
-              )
+              Path('/tmp/sl55-before.json').read_text('utf8')
           )
 
           scripts=game/'Data/Scripts.rxdata'
           mapper=game/'mapping.js'
           page=root/'knight/index.html'
 
-          def one(s,a,b):
+          original_page=Path(
+              '/tmp/sl-original/knight/index.html'
+          ).read_text('utf8')
 
-              assert a!=b
+          html=page.read_text('utf8')
+
+          def one(s,a,b):
 
               assert s.count(a)==1,(
                   a,s.count(a)
               )
 
-              t=s.replace(a,b,1)
+              result=s.replace(a,b,1)
 
-              assert t.replace(b,a,1)==s
+              assert result.replace(
+                  b,a,1
+              )==s
 
-              return t
+              return result
+
+          def error_section(text):
+
+              start="  var slLastError='',slErrorTrace=[]"
+              end="  window.slAudioBridge=ch;"
+
+              assert text.count(start)==1
+              assert text.count(end)==1
+
+              a=text.index(start)
+              b=text.index(end,a)
+
+              return text[a:b]
+
+          old_error=error_section(original_page)
+          current_error=error_section(html)
+
+          assert 'slLoadStage' not in old_error
+
+          if current_error!=old_error:
+
+              html=one(
+                  html,
+                  current_error,
+                  old_error
+              )
+
+          assert 'SLLOAD|' not in html
+          assert 'slLoadStage' not in html
+          assert 'slContinueBitmapLoad' not in html
 
           old_md5=before[
               'knight/gameasync/Data/Scripts.rxdata'
@@ -285,8 +426,6 @@ jobs:
               mapping.encode('utf8')
           ).hexdigest()[:16]
 
-          html=page.read_text('utf8')
-
           html=one(
               html,
               'gameasync/mapping.js?v=v5.5&h='+
@@ -295,20 +434,44 @@ jobs:
               new_mapping
           )
 
-          mapper.write_text(
-              mapping,'utf8'
+          mapper.write_text(mapping,'utf8')
+          page.write_text(html,'utf8')
+
+          handlers=[
+              s for s in re.findall(
+                  r'<script>(.*?)</script>',
+                  html,
+                  re.S
+              )
+              if 'slLastError' in s
+          ]
+
+          assert len(handlers)==1
+
+          Path(
+              '/tmp/sl55-original-handler.js'
+          ).write_text(
+              handlers[0],
+              'utf8'
           )
 
-          page.write_text(
-              html,'utf8'
-          )
-
+          print('PASS original browser error handler')
+          print('PASS original browser save handling')
+          print('PASS failed diagnostics removed')
           print('PASS exact script checksum')
           print('PASS exact mapping checksum')
-          print('PASS V5.5 retained')
           PYTHON
 
-      - name: Verify exact V5.5 modification scope
+          node --check \
+            site/knight/gameasync/mapping.js
+
+          node --check \
+            /tmp/sl55-original-handler.js
+
+          node --check \
+            site/knight/js/drive.js
+
+      - name: Verify exact original restoration
         shell: bash
         run: |
           set -euo pipefail
@@ -322,9 +485,7 @@ jobs:
           game=root/'knight/gameasync'
 
           before=json.loads(
-              Path('/tmp/sl55-before.json').read_text(
-                  'utf8'
-              )
+              Path('/tmp/sl55-before.json').read_text('utf8')
           )
 
           after={
@@ -338,14 +499,7 @@ jobs:
 
           assert len(before)==6095
           assert len(after)==6095
-
           assert set(before)==set(after)
-
-          expected={
-              'knight/gameasync/Data/Scripts.rxdata',
-              'knight/gameasync/mapping.js',
-              'knight/index.html'
-          }
 
           changed={
               name
@@ -353,57 +507,39 @@ jobs:
               if before[name]['sha256']!=after[name]
           }
 
+          expected={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/mapping.js',
+              'knight/index.html'
+          }
+
           assert changed==expected,sorted(
               changed^expected
           )
-
-          prefix='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-
-          protected=[
-              'index.html',
-              'knight/gameasync/Data/'+prefix+'Map007.rxdata',
-              'knight/gameasync/Data/'+prefix+'Map047.rxdata',
-              'knight/gameasync/Data/'+prefix+'Items.rxdata',
-              'knight/gameasync/Data/'+prefix+'CommonEvents.rxdata',
-              'knight/gameasync/Graphics/Icons/와퍼.png',
-              'knight/gameasync/Graphics/Windowskins/스킨.png',
-              'knight/gameasync/Graphics/Windowskins/SLInventory.png',
-              'knight/gameasync/bitmap-map.js',
-              'knight/assets/shared-v229r115.pack',
-              'knight/js/sl-assets-v229r115.js',
-              'knight/js/dpad.js',
-              'knight/js/drive.js',
-              'knight/mkxp.js',
-              'knight/mkxp.wasm'
-          ]
-
-          for name in protected:
-
-              assert name in before,name
-
-              assert before[name]['sha256']==after[name],name
 
           for name in before:
 
               if name not in expected:
 
-                  assert before[name]['sha256']==after[name],name
+                  assert (
+                      before[name]['sha256']
+                      ==
+                      after[name]
+                  ),name
 
           scripts=game/'Data/Scripts.rxdata'
 
-          digest=hashlib.md5(
+          md5=hashlib.md5(
               scripts.read_bytes()
           ).hexdigest()
 
-          mapping=(
-              game/'mapping.js'
-          ).read_text('utf8')
+          mapper=game/'mapping.js'
+
+          mapping=mapper.read_text('utf8')
 
           assert mapping.count(
-              'Data/Scripts.rxdata?h='+digest
+              'Data/Scripts.rxdata?h='+md5
           )==1
-
-          mapper=game/'mapping.js'
 
           mapping_hash=hashlib.sha256(
               mapper.read_bytes()
@@ -418,7 +554,13 @@ jobs:
               mapping_hash
           )==1
 
+          assert 'SLLOAD|' not in page
+          assert 'slLoadStage' not in page
           assert 'slContinueBitmapLoad' not in page
+
+          assert 'slContinueBitmapLoad' not in (
+              root/'knight/js/drive.js'
+          ).read_text('utf8')
 
           loader=(
               root/'knight/js/sl-assets-v229r115.js'
@@ -428,27 +570,22 @@ jobs:
               "var version='V5.5';"
           )==1
 
-          print('PASS original character creation')
-          print('PASS original save handling')
-          print('PASS original elf wafer')
-          print('PASS original hotbar')
-          print('PASS original inventory')
-          print('PASS original windowskins')
-          print('PASS original warehouse')
-          print('PASS original map collision')
-          print('PASS original NPC and monster data')
-          print('PASS original image loader')
-          print('PASS original WASM engine')
-          print('PASS exactly three modified files')
-          print('PASS 6092 original files unchanged')
-          print('PASS V5.5 static verification')
+          print('PASS original save and load restored')
+          print('PASS original renderer restored')
+          print('PASS original browser loader retained')
+          print('PASS original equipment restoration')
+          print('PASS existing character creation unchanged')
+          print('PASS existing elf wafer unchanged')
+          print('PASS existing hotbar unchanged')
+          print('PASS existing warehouse unchanged')
+          print('PASS existing windowskins unchanged')
+          print('PASS existing maps unchanged')
+          print('PASS existing NPCs unchanged')
+          print('PASS original engine unchanged')
+          print('PASS 6092 files unchanged')
+          print('PASS exactly three files modified')
+          print('PASS V5.5 original source restoration')
           PYTHON
-
-          node --check \
-            site/knight/gameasync/mapping.js
-
-          node --check \
-            site/knight/js/drive.js
 
       - name: Upload V5.5 candidate
         uses: actions/upload-pages-artifact@v5
