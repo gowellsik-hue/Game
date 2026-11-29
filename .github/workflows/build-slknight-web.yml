@@ -21,9 +21,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-
     steps:
-      - name: Restore current V5.5 resources
+      - name: Restore V5.5 original save resources
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
@@ -38,65 +37,55 @@ jobs:
           set -euo pipefail
 
           test -s baseline/artifact.tar
-
           mkdir -p site
           tar -xf baseline/artifact.tar -C site
           rm -rf baseline
 
-          python3 - <<'PYTHON'
+          python3 - <<'PY'
           from pathlib import Path
-          import hashlib
-          import json
+          import hashlib,json
 
           root=Path('site')
-          game=root/'knight/gameasync'
 
           before={
-              p.relative_to(root).as_posix():{
-                  'sha256':hashlib.sha256(
-                      p.read_bytes()
-                  ).hexdigest(),
-                  'md5':hashlib.md5(
-                      p.read_bytes()
-                  ).hexdigest()
-              }
+              p.relative_to(root).as_posix():
+              hashlib.sha256(p.read_bytes()).hexdigest()
               for p in root.rglob('*')
               if p.is_file()
           }
 
-          assert len(before)==6095,len(before)
+          assert len(before)==6095
 
-          loader=root/'knight/js/sl-assets-v229r115.js'
-
-          assert loader.read_bytes().count(
-              b"var version='V5.5';"
-          )==1
-
-          scripts=game/'Data/Scripts.rxdata'
-          mapping=game/'mapping.js'
-
-          assert mapping.read_text('utf8').count(
-              'Data/Scripts.rxdata?h='+
-              hashlib.md5(scripts.read_bytes()).hexdigest()
-          )==1
-
-          assert (
-              game/'Graphics/Windowskins/SLInventory.png'
-          ).is_file()
-
-          assert 'slContinueBitmapLoad' not in (
-              root/'knight/js/drive.js'
-          ).read_text('utf8')
-
-          Path('/tmp/sl56-before.json').write_text(
-              json.dumps(before,sort_keys=True),
-              'utf8'
+          assert before['knight/js/drive.js']==(
+              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
           )
 
-          print('PASS original resources')
-          PYTHON
+          assert "var version='V5.5';" in (
+              root/'knight/js/sl-assets-v229r115.js'
+          ).read_text('utf8')
 
-      - name: Implement five native save slots
+          assert (
+              root/'knight/gameasync/Graphics/Windowskins/SLInventory.png'
+          ).is_file()
+
+          p=root/'knight/gameasync/Data/Scripts.rxdata'
+
+          md5=hashlib.md5(p.read_bytes()).hexdigest()
+
+          assert (
+              p.parent.parent/'mapping.js'
+          ).read_text('utf8').count(
+              'Data/Scripts.rxdata?h='+md5
+          )==1
+
+          Path('/tmp/sl56-before.json').write_text(
+              json.dumps(before)
+          )
+
+          Path('/tmp/sl56-md5').write_text(md5)
+          PY
+
+      - name: Restore original save format with five slots
         shell: bash
         run: |
           set -euo pipefail
@@ -105,6 +94,7 @@ jobs:
           # encoding: UTF-8
 
           require 'zlib'
+          require 'digest'
 
           path=ARGV.fetch(0)
 
@@ -114,56 +104,89 @@ jobs:
 
           raise 'Script count' unless rows.size==137
 
-          before=rows.map{
-            |r|Marshal.dump(r)
+          before=rows.map{|r|Marshal.dump(r)}
+
+          raw=->(i){
+            Zlib::Inflate.inflate(rows[i][2])
           }
 
-          def one(s,a,b)
+          hashes={
+            32=>'fa2b80b6b31c1ac4a7a31d24c2ae5d5e6731db70f6332803cba13a94346b1477',
+            51=>'897530c22b4dc7d94d3e5f283561cb669a282dc1fbae144498af1042e1d4dbff',
+            85=>'3ba26aa31d275af8eb95884f09a6de01a6177d13322f7d4e904072e06a57b821',
+            86=>'5d2c7d96956e2fe3ad9a2f88897aaeec2c1d7e6ded39c37eb0bb614238c95b0a',
+            87=>'aee66a2695dd198d00077512e8e6acb51c223c13051550009bd1b8f94709253e',
+            97=>'2da77cae6f97dbfc46e2183c7491ab353a5c6ae40e268d0e0630c835a0c7fcd4',
+            119=>'2df354ca915eb549c2ecab654b5e48a57244aa228df377fe5016b3341fb34251',
+            135=>'bfa846a424d2b327501897c8e0938ff29b38de4d845b878fb4967809775e8ef7'
+          }
 
-            raise "Anchor #{a.inspect}: #{s.scan(a).size}" unless
+          hashes.each do |i,h|
+            raise "Original script #{i}" unless
+              Digest::SHA256.hexdigest(raw.call(i))==h
+          end
+
+          original=[51,76,85,86,87,113].to_h{
+            |i|[i,raw.call(i).force_encoding('UTF-8')]
+          }
+
+          raise 'Encoding' unless
+            original.values.all?(&:valid_encoding?)
+
+          src=original.transform_values{
+            |s|s.gsub("\r\n","\n")
+          }
+
+          records=src[86].scan(
+            /Marshal\.dump\(([^\n]+), file\)/
+          ).flatten.map(&:strip)
+
+          party_pos=records.index('$game_party')
+          map_pos=records.index('$game_map')
+
+          raise 'Original save records' unless
+            records.size==12 &&
+            records.first=='characters' &&
+            records.include?('$game_screen') &&
+            party_pos &&
+            map_pos &&
+            party_pos>0 &&
+            party_pos<map_pos &&
+            src[87].scan('Marshal.load(file)').size==12
+
+          raise 'Map restore' unless
+            src[87].include?(
+              '$game_map           = Marshal.load(file)'
+            )
+
+          raise 'Save screen wrapper' unless
+            src[113].include?('class Scene_Save') &&
+            src[113].include?('create_spriteset') &&
+            src[113].include?('dispose_spriteset')
+
+          raise 'Save window array' unless
+            src[85].include?('@savefile_windows')
+
+          def one(s,a,b)
+            raise "Anchor #{a.inspect}" unless
               s.scan(a).size==1
 
             s.sub(a){b}
-
           end
 
-          def edit(rows,i)
+          def put(rows,i,original,s)
+            RubyVM::InstructionSequence.compile(s)
 
-            raw=Zlib::Inflate.inflate(
-              rows[i][2]
-            )
+            s=s.gsub("\n","\r\n") if
+              original[i].include?("\r\n")
 
-            s=raw.dup.force_encoding(
-              'UTF-8'
-            ).gsub(
-              "\r\n","\n"
-            )
-
-            raise "Encoding #{i}" unless
-              s.valid_encoding?
-
-            t=yield(s)
-
-            raise "Unchanged #{i}" if
-              t==s
-
-            RubyVM::InstructionSequence.compile(t)
-
-            rows[i][2]=Zlib::Deflate.deflate(t.b)
-
+            rows[i][2]=Zlib::Deflate.deflate(s.b)
           end
 
-          edit(rows,51) do |s|
-
-            raise 'Original Window_SaveFile' unless
-              s.include?(
-                'class Window_SaveFile < Window_Base'
-              )
-
-            <<'SRC'
+          window=<<'SRC'
           class Window_SaveFile < Window_Base
 
-            attr_reader :filename, :selected
+            attr_reader :filename, :selected, :legacy_format
 
             def initialize(file_index, filename)
 
@@ -182,32 +205,45 @@ jobs:
               @filename = filename
               @file_exist = FileTest.exist?(filename)
 
+              @legacy_format = false
               @name = "빈 슬롯"
               @date = ''
 
               if @file_exist
 
+                @name = "기존 저장"
+
                 begin
 
                   File.open(filename, 'rb') do |file|
+
+                    @date = file.mtime.strftime(
+                      '%Y-%m-%d %H:%M:%S'
+                    )
 
                     header = Marshal.load(file)
 
                     if header.is_a?(Hash) && header[:sl_save] == 56
 
-                      @name = header[:name].to_s
+                      @legacy_format = true
+
+                      @name = header[:name].to_s + " [구형식]"
 
                       @date = Time.at(
                         header[:saved_at]
                       ).strftime('%Y-%m-%d %H:%M:%S')
 
-                    else
+                    elsif header.is_a?(Array)
 
-                      @name = "기존 저장"
+                      party = nil
 
-                      @date = file.mtime.strftime(
-                        '%Y-%m-%d %H:%M:%S'
-                      )
+                      __PARTY_POSITION__.times {
+                        party = Marshal.load(file)
+                      }
+
+                      actor = party.actors[0]
+
+                      @name = actor.name.to_s if actor
 
                     end
 
@@ -215,7 +251,8 @@ jobs:
 
                 rescue StandardError
 
-                  @name = "읽기 오류"
+                  @name = @legacy_format ?
+                    "구형식 저장" : "기존 저장"
 
                 end
 
@@ -279,221 +316,119 @@ jobs:
           end
           SRC
 
-          end
+          raise 'Window class' unless
+            src[51].include?(
+              'class Window_SaveFile < Window_Base'
+            )
 
-          edit(rows,76) do |s|
+          put(
+            rows,51,original,
+            window.sub(
+              '__PARTY_POSITION__',
+              party_pos.to_s
+            )
+          )
 
+          put(
+            rows,76,original,
             one(
-              s,
+              src[76],
               'for i in 0..0',
               'for i in 0..4'
             )
+          )
 
-          end
+          s=one(
+            src[85],
+            'for i in 0..0',
+            'for i in 0..4'
+          )
 
-          edit(rows,85) do |s|
+          s=one(
+            s,
+            '    @help_window = Window_Help.new',
+            "    @help_window = Window_Help.new\n"+
+            "    @help_window.x = 80\n"+
+            "    @help_window.y = 12\n"+
+            "    @help_window.windowskin = RPG::Cache.windowskin('SLInventory')"
+          )
 
-            s=one(
-              s,
-              'for i in 0..0',
-              'for i in 0..4'
-            )
+          s=one(
+            s,
+            '    @file_index = $game_temp.last_file_index',
+            '    @file_index = $game_temp.last_file_index.to_i % 5'
+          )
 
-            s=one(
-              s,
-              '    @help_window = Window_Help.new',
-              "    @help_window = Window_Help.new\n"+
-              "    @help_window.x = 80\n"+
-              "    @help_window.y = 12\n"+
-              "    @help_window.windowskin = RPG::Cache.windowskin('SLInventory')"
-            )
+          s=one(
+            s,
+            '@file_index < 0',
+            '@file_index < 4'
+          )
 
-            s=one(
-              s,
-              '    @file_index = $game_temp.last_file_index',
-              '    @file_index = $game_temp.last_file_index.to_i % 5'
-            )
+          raise 'Slot movement' unless
+            s.scan('(@file_index + 1) % 1').size==2
 
-            s=one(
-              s,
-              '@file_index < 0',
-              '@file_index < 4'
-            )
+          s=s.sub('(@file_index + 1) % 1'){
+            '(@file_index + 1) % 5'
+          }
 
-            raise 'Original movement' unless
-              s.scan('(@file_index + 1) % 1').size==2
+          s=one(
+            s,
+            '(@file_index + 1) % 1',
+            '(@file_index - 1) % 5'
+          )
 
-            s=s.sub(
-              '(@file_index + 1) % 1',
-              "(@file_index + 1) % 5\n"+
-              "        @overwrite_filename = nil\n"+
-              "        @help_window.set_text(@help_text)"
-            )
+          put(rows,85,original,s)
 
-            one(
-              s,
-              '(@file_index + 1) % 1',
-              "(@file_index - 1) % 5\n"+
-              "        @overwrite_filename = nil\n"+
-              "        @help_window.set_text(@help_text)"
-            )
-
-          end
-
-          edit(rows,86) do |s|
-
-            s=one(
-              s,
-              /super\("[^"\n]+"\)/,
-              'super("저장하기")'
-            )
-
-            a=s[
-              /    file = File.open\(filename, "wb"\)\n    write_save_data\(file\)\n    file.close\n    save_file_async\(filename\)/
-            ]
-
-            raise 'Original write block' unless a
-
-            s=one(s,a,<<'SRC'.rstrip)
-              if FileTest.exist?(filename) && @overwrite_filename != filename
-
-                @overwrite_filename = filename
-
-                @help_window.set_text(
-                  "덮어쓸까요?  결정 / 취소"
-                )
-
-                return
-
-              end
-
-              @overwrite_filename = nil
-
-              tmp = filename + '.tmp'
-
-              count = $game_system.save_count
-
-              magic = $game_system.magic_number
-
-              begin
-
-                File.open(tmp, 'wb') do |file|
-                  write_save_data(file)
-                end
-
-                File.rename(tmp, filename)
-
-              rescue StandardError
-
-                File.delete(tmp) if FileTest.exist?(tmp)
-
-                $game_system.save_count = count
-
-                $game_system.magic_number = magic
-
-                @help_window.set_text(
-                  "저장하지 못했습니다."
-                )
-
-                return
-
-              end
-
-              save_file_async(filename)
-          SRC
-
-            s=one(s,"  def on_cancel\n",<<'SRC')
-            def on_cancel
-              if @overwrite_filename
-                @overwrite_filename = nil
-                @help_window.set_text(@help_text)
+          guard=<<'SRC'
+            def on_decision(filename)
+              if @savefile_windows[@file_index].legacy_format
+                @help_window.set_text("구형식 저장 파일은 보존됩니다.")
                 return
               end
           SRC
 
-            s=one(
-              s,
-              'Marshal.dump(characters, file)',
-              'Marshal.dump({:sl_save=>56, :name=>$game_party.actors[0].name, :saved_at=>Time.now.to_i, :characters=>characters}, file)'
-            )
+          [86,87].each do |i|
 
-            s=one(
-              s,
-              'Marshal.dump($game_screen, file)',
-              'Marshal.dump(nil, file)'
-            )
-
-            one(
-              s,
-              'Marshal.dump($game_map, file)',
-              'Marshal.dump($game_map.map_id, file)'
-            )
-
-          end
-
-          edit(rows,87) do |s|
+            s=src[i]
 
             s=one(
               s,
               'for i in 0..0',
               'for i in 0..4'
-            )
-
-            s=one(
-              s,
-              'File.open(filename, "r")',
-              'File.open(filename, "rb")'
-            )
+            ) if i==87
 
             s=one(
               s,
               /super\("[^"\n]+"\)/,
-              'super("이어하기")'
+              i==86 ? 'super("저장하기")' : 'super("이어하기")'
             )
 
             s=one(
               s,
-              '    characters = Marshal.load(file)',
-              '    header = Marshal.load(file)'
+              "  def on_decision(filename)\n",
+              guard
             )
 
-            s=one(
-              s,
-              '    $game_screen        = Marshal.load(file)',
-              "    Marshal.load(file)\n"+
-              "    $game_screen = Game_Screen.new"
-            )
-
-            s=one(
-              s,
-              '    $game_map           = Marshal.load(file)',
-              '    map_record = Marshal.load(file)'
-            )
-
-            one(
-              s,
-              '      $game_map.setup($game_map.map_id)',
-              "      map_id = (header.is_a?(Hash) && header[:sl_save] == 56) ? map_record : map_record.map_id\n"+
-              "      $game_map = Game_Map.new\n"+
-              "      $game_map.setup(map_id)"
-            )
+            put(rows,i,original,s)
 
           end
 
-          edit(rows,113) do |s|
+          [86,87].each do |i|
 
-            pattern=/^class Scene_Save\n.*?^end(?=\n|\z)/m
+            method=i==86 ?
+              'write_save_data' : 'read_save_data'
 
-            raise 'Save scene wrapper' unless
-              s.scan(pattern).size==1 &&
-              s[pattern].include?('create_spriteset') &&
-              s[pattern].include?('dispose_spriteset')
+            pattern=/^  def #{method}\b.*?^  end\s*$/m
 
-            one(
-              s,
-              pattern,
-              ''
-            )
+            updated=raw.call(i).force_encoding(
+              'UTF-8'
+            ).gsub("\r\n","\n")
+
+            raise "Original #{method} altered" unless
+              src[i].scan(pattern).size==1 &&
+              updated.scan(pattern).size==1 &&
+              src[i][pattern]==updated[pattern]
 
           end
 
@@ -501,22 +436,8 @@ jobs:
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise "Unexpected script scope #{changed.inspect}" unless
-            changed==[51,76,85,86,87,113]
-
-          raise 'Original save record count' unless
-            Zlib::Inflate.inflate(
-              rows[86][2]
-            ).scan(
-              /Marshal\.dump\([^\n]+, file\)/
-            ).size==12
-
-          raise 'Original load record count' unless
-            Zlib::Inflate.inflate(
-              rows[87][2]
-            ).scan(
-              'Marshal.load(file)'
-            ).size==12
+          raise "Unexpected scope #{changed.inspect}" unless
+            changed==[51,76,85,86,87]
 
           File.binwrite(
             path,
@@ -528,19 +449,8 @@ jobs:
               File.binread(path)
             )==rows
 
-          puts 'PASS five save slots'
-          puts 'PASS title continue slot detection'
-          puts 'PASS character name'
-          puts 'PASS saved date and time'
-          puts 'PASS up and down selection'
-          puts 'PASS overwrite confirmation'
-          puts 'PASS atomic file replacement'
-          puts 'PASS twelve original save record positions'
-          puts 'PASS map ID instead of serialized map object'
-          puts 'PASS fresh screen effects on load'
-          puts 'PASS legacy save record compatibility'
-          puts 'PASS save screen uses no duplicate map spriteset'
-          puts 'PASS 131 unrelated scripts unchanged'
+          puts "Changed scripts: #{changed.inspect}"
+          puts "Original save record count: #{records.size}"
           RUBY
 
           ruby -c /tmp/sl56.rb
@@ -548,439 +458,39 @@ jobs:
           ruby /tmp/sl56.rb \
             site/knight/gameasync/Data/Scripts.rxdata
 
-      - name: Correct browser save completion
+      - name: Update original cache references and verify V5.6
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PYTHON'
+          python3 - <<'PY'
           from pathlib import Path
-          import re
-
-          path=Path('site/knight/js/drive.js')
-
-          original=path.read_text('utf8')
-
-          pattern=(
-              r'window\.saveFile = function\(filename, localOnly\) '
-              r'\{.*?\n\};'
-              r'(?=\nwindow\.restoreLocalFilesBeforeRun=)'
-          )
-
-          hits=list(
-              re.finditer(
-                  pattern,
-                  original,
-                  re.S
-              )
-          )
-
-          assert len(hits)==1
-
-          old=hits[0].group(0)
-
-          assert 'localforage.setItem(namespace+filename,buf)' in old
-          assert 'localforage.setItem(namespace,folder)' in old
-          assert 'slSaveQueue' not in original
-          assert 'slSaveNotice' not in original
-
-          new=r'''let slSaveQueue=Promise.resolve();
-
-          function slSaveNotice(filename, ok) {
-
-            if(!/^Save[1-5]\.rxdata$/.test(filename))return;
-
-            let el=document.getElementById('sl-save-notice');
-
-            if(!el){
-
-              el=document.createElement('div');
-
-              el.id='sl-save-notice';
-
-              el.style.cssText='position:fixed;top:18%;left:50%;transform:translateX(-50%);z-index:999998;padding:8px 18px;background:#292727;border:1px solid #706c66;color:#fff;font:15px sans-serif;pointer-events:none;white-space:nowrap';
-
-              (document.getElementById('main')||document.body).appendChild(el);
-
-            }
-
-            clearTimeout(el.slTimer);
-
-            el.textContent=ok
-              ? '저장되었습니다.'
-              : '저장하지 못했습니다.';
-
-            el.style.display='block';
-
-            el.slTimer=setTimeout(()=>{
-              el.style.display='none';
-            },1800);
-
-          }
-
-          window.saveFile = function(filename, localOnly) {
-
-            const fpath='/game/'+filename;
-
-            if(!FS.analyzePath(fpath).exists){
-
-              slSaveNotice(filename,false);
-
-              return Promise.resolve(false);
-
-            }
-
-            const buf=FS.readFile(fpath);
-
-            const t=Number(FS.stat(fpath).mtime);
-
-            slSaveQueue=slSaveQueue
-
-              .then(()=>
-                localforage.setItem(
-                  namespace+filename,buf
-                )
-              )
-
-              .then(()=>
-                localforage.getItem(namespace)
-              )
-
-              .then(folder=>{
-
-                folder=folder||{};
-
-                folder[filename]={t:t};
-
-                return localforage.setItem(
-                  namespace,folder
-                );
-
-              })
-
-              .then(()=>{
-
-                if(!localOnly){
-                  (window.saveCloudFile||(()=>{}))(filename,buf);
-                }
-
-                slSaveNotice(filename,true);
-
-                return true;
-
-              })
-
-              .catch(e=>{
-
-                console.error('SLSAVEERR|'+e);
-
-                slSaveNotice(filename,false);
-
-                return false;
-
-              });
-
-            return slSaveQueue;
-
-          };'''
-
-          updated=original.replace(
-              old,new,1
-          )
-
-          assert updated.replace(
-              new,old,1
-          )==original
-
-          assert updated.count(
-              'window.restoreLocalFilesBeforeRun=function()'
-          )==1
-
-          assert updated.count(
-              'window.saveFile = function(filename, localOnly)'
-          )==1
-
-          path.write_text(
-              updated,
-              'utf8'
-          )
-
-          Path(
-              '/tmp/sl56-save-fragment.js'
-          ).write_text(
-              new,
-              'utf8'
-          )
-
-          print('PASS original browser save namespace retained')
-          print('PASS original file restore function unchanged')
-          print('PASS sequential writes for independent slots')
-          print('PASS completion notice after persistent storage')
-          PYTHON
-
-          node --check \
-            site/knight/js/drive.js
-
-      - name: Verify browser save slot independence
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          node <<'NODE'
-          const assert=require('node:assert/strict');
-          const vm=require('node:vm');
-          const fs=require('node:fs');
-
-          (async()=>{
-
-            const data={};
-            const dom={};
-            const files={};
-
-            let timers=[];
-
-            const c={
-
-              console,
-
-              namespace:'test:',
-
-              FS:{
-
-                analyzePath:p=>({
-                  exists:p in files
-                }),
-
-                readFile:p=>files[p],
-
-                stat:p=>({
-                  mtime:1700000000000
-                })
-
-              },
-
-              localforage:{
-
-                async setItem(k,v){
-
-                  await Promise.resolve();
-
-                  data[k]=JSON.parse(
-                    JSON.stringify(v)
-                  );
-
-                  return v;
-
-                },
-
-                async getItem(k){
-
-                  await Promise.resolve();
-
-                  return data[k]
-                    ?JSON.parse(JSON.stringify(data[k]))
-                    :null;
-
-                }
-
-              },
-
-              document:{
-
-                getElementById:k=>dom[k],
-
-                createElement:()=>({
-                  style:{}
-                }),
-
-                body:{
-
-                  appendChild:e=>{
-                    dom[e.id]=e;
-                  }
-
-                }
-
-              },
-
-              clearTimeout(){},
-
-              setTimeout(f){
-
-                timers.push(f);
-
-                return timers.length;
-
-              }
-
-            };
-
-            c.window=c;
-
-            vm.createContext(c);
-
-            vm.runInContext(
-              fs.readFileSync(
-                '/tmp/sl56-save-fragment.js',
-                'utf8'
-              ),
-              c
-            );
-
-            for(let i=1;i<=5;i++){
-
-              files[
-                '/game/Save'+i+'.rxdata'
-              ]=[i];
-
-            }
-
-            const saved=Promise.all(
-
-              Array.from(
-                {length:5},
-                (_,i)=>c.saveFile(
-                  'Save'+(i+1)+'.rxdata',
-                  true
-                )
-              )
-
-            );
-
-            assert.equal(
-              dom['sl-save-notice'],
-              undefined
-            );
-
-            assert.deepEqual(
-              await saved,
-              [true,true,true,true,true]
-            );
-
-            assert.equal(
-              Object.keys(data['test:']).length,
-              5
-            );
-
-            for(let i=1;i<=5;i++){
-
-              assert.deepEqual(
-                data['test:Save'+i+'.rxdata'],
-                [i]
-              );
-
-            }
-
-            files['/game/Save3.rxdata']=[33];
-
-            assert.equal(
-              await c.saveFile(
-                'Save3.rxdata',
-                true
-              ),
-              true
-            );
-
-            assert.deepEqual(
-              data['test:Save3.rxdata'],
-              [33]
-            );
-
-            for(const i of [1,2,4,5]){
-
-              assert.deepEqual(
-                data['test:Save'+i+'.rxdata'],
-                [i]
-              );
-
-            }
-
-            assert.equal(
-              await c.saveFile(
-                'Save0.rxdata',
-                true
-              ),
-              false
-            );
-
-            console.log(
-              'PASS five independent browser slots'
-            );
-
-            console.log(
-              'PASS concurrent storage ordering'
-            );
-
-            console.log(
-              'PASS overwrite preserves other four slots'
-            );
-
-            console.log(
-              'PASS no completion notice before storage'
-            );
-
-          })().catch(e=>{
-
-            console.error(e);
-
-            process.exit(1);
-
-          });
-          NODE
-
-      - name: Update original cache references and V5.6
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import hashlib
-          import json
-          import re
+          import hashlib,json,re
 
           root=Path('site')
           game=root/'knight/gameasync'
 
           before=json.loads(
-              Path('/tmp/sl56-before.json').read_text('utf8')
+              Path('/tmp/sl56-before.json').read_text()
           )
 
-          scripts=game/'Data/Scripts.rxdata'
-
-          mapper=game/'mapping.js'
-
-          drive=root/'knight/js/drive.js'
-
-          loader=root/'knight/js/sl-assets-v229r115.js'
-
-          page=root/'knight/index.html'
-
-          landing=root/'index.html'
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
 
           def one(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
 
-              assert s.count(a)==1,(
-                  a,s.count(a)
-              )
+          scripts=game/'Data/Scripts.rxdata'
+          mapper=game/'mapping.js'
 
-              result=s.replace(a,b,1)
+          loader=root/'knight/js/sl-assets-v229r115.js'
+          drive=root/'knight/js/drive.js'
 
-              assert result.replace(
-                  b,a,1
-              )==s
+          page=root/'knight/index.html'
+          landing=root/'index.html'
 
-              return result
-
-          def sha(data):
-
-              return hashlib.sha256(
-                  data
-              ).hexdigest()[:16]
-
-          old_md5=before[
-              'knight/gameasync/Data/Scripts.rxdata'
-          ]['md5']
+          old_md5=Path('/tmp/sl56-md5').read_text()
 
           new_md5=hashlib.md5(
               scripts.read_bytes()
@@ -988,21 +498,13 @@ jobs:
 
           assert old_md5!=new_md5
 
-          mapping=mapper.read_text('utf8')
-
           mapping=one(
-              mapping,
+              mapper.read_text('utf8'),
               'Data/Scripts.rxdata?h='+old_md5,
               'Data/Scripts.rxdata?h='+new_md5
           )
 
-          loader_text=loader.read_text('utf8')
-
-          assert loader_text.count(
-              "var version='V5.5';"
-          )==1
-
-          loader_text=loader_text.replace(
+          loader_text=loader.read_text('utf8').replace(
               'V5.5','V5.6'
           ).replace(
               'v5.5','v5.6'
@@ -1015,64 +517,43 @@ jobs:
           html=page.read_text('utf8')
 
           for p,url,content in [
-
-              (
-                  mapper,
-                  'gameasync/mapping.js',
-                  mapping
-              ),
-
-              (
-                  loader,
-                  'js/sl-assets-v229r115.js',
-                  loader_text
-              )
-
+              (mapper,'gameasync/mapping.js',mapping),
+              (loader,'js/sl-assets-v229r115.js',loader_text)
           ]:
 
               old_hash=before[
                   p.relative_to(root).as_posix()
-              ]['sha256'][:16]
+              ][:16]
 
-              pattern=re.compile(
-                  re.escape(url)+
-                  r'\?v=([vV])5\.5&h='+
-                  old_hash
+              hits=list(
+                  re.finditer(
+                      re.escape(url)+
+                      r'\?v=([vV])5\.5&h='+old_hash,
+                      html
+                  )
               )
 
-              matches=list(
-                  pattern.finditer(html)
-              )
-
-              assert len(matches)==1,(
-                  url,len(matches)
-              )
-
-              hit=matches[0]
+              assert len(hits)==1,url
 
               html=one(
                   html,
-                  hit.group(0),
-                  url+'?v='+hit.group(1)+
-                  '5.6&h='+
-                  sha(content.encode('utf8'))
+                  hits[0].group(0),
+                  url+'?v='+hits[0].group(1)+
+                  '5.6&h='+sha(content.encode('utf8'))[:16]
               )
 
-          pattern=re.compile(
-              r'(?<=src=")js/drive\.js(?:\?[^"]*)?(?=")'
-          )
-
-          hits=list(
-              pattern.finditer(html)
+          hits=re.findall(
+              r'(?<=src=")js/drive\.js(?:\?[^"]*)?(?=")',
+              html
           )
 
           assert len(hits)==1
 
           html=one(
               html,
-              hits[0].group(0),
+              hits[0],
               'js/drive.js?v=v5.6&h='+
-              sha(drive.read_bytes())
+              sha(drive.read_bytes())[:16]
           )
 
           html=html.replace(
@@ -1081,190 +562,77 @@ jobs:
               'v5.5','v5.6'
           )
 
-          top=landing.read_text('utf8')
-
-          assert (
-              'V5.5' in top
-              or 'v5.5' in top
-          )
-
-          top=top.replace(
+          top=landing.read_text('utf8').replace(
               'V5.5','V5.6'
           ).replace(
               'v5.5','v5.6'
           )
 
-          mapper.write_text(
-              mapping,'utf8'
-          )
+          for p,s in [
+              (mapper,mapping),
+              (loader,loader_text),
+              (page,html),
+              (landing,top)
+          ]:
 
-          loader.write_text(
-              loader_text,'utf8'
-          )
-
-          page.write_text(
-              html,'utf8'
-          )
-
-          landing.write_text(
-              top,'utf8'
-          )
-
-          print('PASS original script checksum')
-          print('PASS original mapping checksum')
-          print('PASS browser save script cache')
-          print('PASS V5.6 version')
-          PYTHON
-
-          node --check \
-            site/knight/gameasync/mapping.js
-
-          node --check \
-            site/knight/js/sl-assets-v229r115.js
-
-          node --check \
-            site/knight/js/drive.js
-
-      - name: Verify exact V5.6 modification scope
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import hashlib
-          import json
-
-          root=Path('site')
-          game=root/'knight/gameasync'
-
-          before=json.loads(
-              Path('/tmp/sl56-before.json').read_text('utf8')
-          )
+              p.write_text(s,'utf8')
 
           after={
               p.relative_to(root).as_posix():
-              hashlib.sha256(
-                  p.read_bytes()
-              ).hexdigest()
+              sha(p.read_bytes())
               for p in root.rglob('*')
               if p.is_file()
           }
 
-          assert len(before)==6095
           assert len(after)==6095
-
           assert set(before)==set(after)
 
           expected={
-
               'index.html',
-
               'knight/index.html',
-
               'knight/gameasync/Data/Scripts.rxdata',
-
               'knight/gameasync/mapping.js',
-
-              'knight/js/drive.js',
-
               'knight/js/sl-assets-v229r115.js'
-
           }
 
           changed={
-              name for name in before
-              if before[name]['sha256']!=after[name]
+              k for k in before
+              if before[k]!=after[k]
           }
 
           assert changed==expected,sorted(
               changed^expected
           )
 
-          for name in before:
-
-              if name not in expected:
-
-                  assert (
-                      before[name]['sha256']
-                      ==
-                      after[name]
-                  ),name
-
-          scripts=game/'Data/Scripts.rxdata'
-
-          mapper=game/'mapping.js'
-
-          loader=root/'knight/js/sl-assets-v229r115.js'
-
-          drive=root/'knight/js/drive.js'
-
-          page=(
-              root/'knight/index.html'
-          ).read_text('utf8')
+          assert after['knight/js/drive.js']==(
+              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
+          )
 
           assert mapper.read_text('utf8').count(
-              'Data/Scripts.rxdata?h='+
-              hashlib.md5(
-                  scripts.read_bytes()
-              ).hexdigest()
+              'Data/Scripts.rxdata?h='+new_md5
           )==1
 
           for p,url in [
-
-              (
-                  mapper,
-                  'gameasync/mapping.js'
-              ),
-
-              (
-                  loader,
-                  'js/sl-assets-v229r115.js'
-              ),
-
-              (
-                  drive,
-                  'js/drive.js'
-              )
-
+              (mapper,'gameasync/mapping.js'),
+              (loader,'js/sl-assets-v229r115.js'),
+              (drive,'js/drive.js')
           ]:
 
-              digest=hashlib.sha256(
-                  p.read_bytes()
-              ).hexdigest()[:16]
+              digest=sha(p.read_bytes())[:16]
 
-              assert (
-                  url+'?v=v5.6&h='+digest in page
-                  or
-                  url+'?v=V5.6&h='+digest in page
+              assert any(
+                  url+'?v='+v+'5.6&h='+digest in html
+                  for v in ['v','V']
               ),url
 
-          assert loader.read_text('utf8').count(
-              "var version='V5.6';"
-          )==1
+          print('Static scope: 5 changed files, 6090 unchanged files')
+          PY
 
-          assert 'slContinueBitmapLoad' not in page
+          node --check site/knight/gameasync/mapping.js
 
-          assert 'SLLOAD|' not in page
+          node --check site/knight/js/sl-assets-v229r115.js
 
-          assert 'slLoadStage' not in page
-
-          print('PASS original character creation')
-          print('PASS original combat')
-          print('PASS original equipment')
-          print('PASS original inventory')
-          print('PASS original warehouse')
-          print('PASS original hotbar')
-          print('PASS original elf wafer')
-          print('PASS original maps and collision')
-          print('PASS original NPCs and monsters')
-          print('PASS original windowskins')
-          print('PASS original images and resource packs')
-          print('PASS original WASM engine')
-          print('PASS 6089 files unchanged')
-          print('PASS exactly six files modified')
-          print('PASS V5.6 static verification')
-          PYTHON
+          node --check site/knight/js/drive.js
 
       - name: Upload V5.6 candidate
         uses: actions/upload-pages-artifact@v5
