@@ -48,7 +48,6 @@ jobs:
           import json
 
           root=Path('site')
-          game=root/'knight/gameasync'
 
           before={
               p.relative_to(root).as_posix():{
@@ -71,23 +70,6 @@ jobs:
               b"var version='V5.4';"
           )==1
 
-          assert (
-              game/'Graphics/Icons/와퍼.png'
-          ).is_file()
-
-          scripts=game/'Data/Scripts.rxdata'
-
-          mapping=(
-              game/'mapping.js'
-          ).read_text('utf8')
-
-          assert mapping.count(
-              'Data/Scripts.rxdata?h='+
-              hashlib.md5(
-                  scripts.read_bytes()
-              ).hexdigest()
-          )==1
-
           Path('/tmp/sl55-before.json').write_text(
               json.dumps(before,sort_keys=True),
               'utf8'
@@ -96,12 +78,12 @@ jobs:
           print('PASS original V5.4')
           PYTHON
 
-      - name: Correct existing saved game restoration
+      - name: Correct save preview and trace original load path
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl55-load.rb <<'RUBY'
+          cat > /tmp/sl55-patch.rb <<'RUBY'
           # encoding: UTF-8
 
           require 'zlib'
@@ -112,222 +94,634 @@ jobs:
             File.binread(path)
           )
 
-          raise 'Original script count' unless
+          raise 'Script count' unless
             rows.size==137
 
           before=rows.map{
-            |row|Marshal.dump(row)
+            |r|Marshal.dump(r)
           }
 
-          ids=rows.each_index.select{
-            |i|rows[i][1].to_s=='Scene_Load'
-          }
+          def one(s,a,b)
 
-          raise 'Original Scene_Load' unless
-            ids==[87]
+            raise "Anchor #{a.inspect}: #{s.scan(a).size}" unless
+              s.scan(a).size==1
 
-          raw=Zlib::Inflate.inflate(
-            rows[87][2]
-          )
+            s.sub(a){b}
 
-          s=raw.dup.force_encoding(
-            'UTF-8'
-          ).gsub(
-            "\r\n","\n"
-          )
+          end
 
-          raise 'Invalid encoding' unless
-            s.valid_encoding?
+          def edit(rows,i,name)
 
-          raise 'Unexpected save format' unless
-            s.scan('Marshal.load(file)').size==12
+            raise "Script #{i}" unless
+              rows[i][1].to_s==name
 
-          raise 'Unexpected early map update' if
-            s.include?(
-              "    $game_map.update\n"
+            raw=Zlib::Inflate.inflate(
+              rows[i][2]
             )
 
-          a='    $game_map           = Marshal.load(file)'
-
-          b='    saved_map_id       = Marshal.load(file).map_id'
-
-          c=(
-            "      $game_map.setup($game_map.map_id)\n"+
-            "      $game_player.center($game_player.x, $game_player.y)\n"+
-            "    # 파티 멤버를 리프레쉬\n"+
-            "    $game_party.refresh"
-          )
-
-          d=(
-            "    $game_map = Game_Map.new\n"+
-            "    $game_party.refresh\n"+
-            "    $game_system.instance_variable_set(:@map_interpreter, Interpreter.new(0, true))\n"+
-            "    $game_map.setup(saved_map_id)\n"+
-            "    $game_player.center($game_player.x, $game_player.y)"
-          )
-
-          raise 'Original saved map anchor' unless
-            s.scan(a).size==1
-
-          raise 'Original map restore anchor' unless
-            s.scan(c).size==1
-
-          t=s.sub(a){b}.sub(c){d}
-
-          raise 'Unexpected modification' unless
-            t.sub(d){c}.sub(b){a}==s
-
-          raise 'Save format changed' unless
-            t.scan('Marshal.load(file)').size==12
-
-          raise 'Player restore changed' unless
-            t.include?(
-              '$game_player        = Marshal.load(file)'
+            s=raw.dup.force_encoding(
+              'UTF-8'
+            ).gsub(
+              "\r\n","\n"
             )
 
-          raise 'Party restore changed' unless
-            t.include?(
-              '$game_party         = Marshal.load(file)'
+            raise "Encoding #{name}" unless
+              s.valid_encoding?
+
+            t=yield(s)
+
+            raise "No change #{name}" if
+              t==s
+
+            RubyVM::InstructionSequence.compile(t)
+
+            t=t.gsub("\n","\r\n") if
+              raw.include?("\r\n")
+
+            rows[i][2]=Zlib::Deflate.deflate(t.b)
+
+          end
+
+          edit(rows,51,'Window_SaveFile') do |s|
+
+            a="      @game_system = Marshal.load(file)\n"+
+              "      @game_switches = Marshal.load(file)\n"+
+              "      @game_variables = Marshal.load(file)\n"
+
+            t=one(s,a,'')
+
+            raise 'Preview record count' unless
+              t.scan('Marshal.load(file)').size==2
+
+            one(
+              t,
+              'File.open(@filename, "r")',
+              'File.open(@filename, "rb")'
             )
 
-          RubyVM::InstructionSequence.compile(t)
+          end
 
-          t=t.gsub("\n","\r\n") if
-            raw.include?("\r\n")
+          edit(rows,87,'Scene_Load') do |s|
 
-          rows[87][2]=Zlib::Deflate.deflate(t.b)
+            raise 'Save record count' unless
+              s.scan('Marshal.load(file)').size==12
+
+            raise 'Unexpected V5.4 early update' if
+              s.include?(
+                "    $game_map.update\n"
+              )
+
+            t=one(
+              s,
+              "    # 맵 화면으로 전환해\n",
+              "    $game_map.update\n"+
+              "    # 맵 화면으로 전환해\n"
+            )
+
+            [
+              [
+                '    read_save_data(file)',
+                'READ'
+              ],
+              [
+                '    $game_system.bgm_play($game_system.playing_bgm)',
+                'BGM'
+              ],
+              [
+                '    $game_system.bgs_play($game_system.playing_bgs)',
+                'BGS'
+              ],
+              [
+                '    $game_map.update',
+                'MAP_UPDATE'
+              ],
+              [
+                '    $scene = Scene_Map.new',
+                'MAP_SCENE'
+              ],
+              [
+                '    $game_screen        = Marshal.load(file)',
+                'SCREEN'
+              ],
+              [
+                '    $game_map           = Marshal.load(file)',
+                'MAP_RECORD'
+              ],
+              [
+                '      $game_map.setup($game_map.map_id)',
+                'MAP_SETUP'
+              ],
+              [
+                '      $game_player.center($game_player.x, $game_player.y)',
+                'PLAYER_CENTER'
+              ],
+              [
+                '    $game_party.refresh',
+                'PARTY_REFRESH'
+              ]
+            ].each do |line,stage|
+
+              indent=line[/\A +/]
+
+              t=one(
+                t,
+                line+"\n",
+                indent+
+                "puts('SLLOAD|#{stage}|BEGIN')\n"+
+                line+"\n"+
+                indent+
+                "puts('SLLOAD|#{stage}|END')\n"
+              )
+
+            end
+
+            raise 'Save format changed' unless
+              t.scan('Marshal.load(file)').size==12
+
+            t
+
+          end
+
+          edit(rows,78,'Scene_Map') do |s|
+
+            start=s.index("  def main\n")
+
+            finish=s.index(
+              '    # 메인 루프',
+              start || 0
+            )
+
+            raise 'Scene_Map main bounds' unless
+              start && finish
+
+            part=s[start...finish]
+
+            [
+              [
+                '    SLV14Skills.prepare',
+                'SKILL_PREPARE'
+              ],
+              [
+                '    @spriteset = Spriteset_Map.new',
+                'SPRITESET'
+              ],
+              [
+                '    @message_window = Window_Message.new',
+                'MESSAGE_WINDOW'
+              ],
+              [
+                '    Graphics.transition',
+                'TRANSITION'
+              ],
+              [
+                '    $KeyIcon = IconShow.new',
+                'ICON_NEW'
+              ],
+              [
+                '    Guage.show',
+                'GAUGE'
+              ],
+              [
+                '    $KeyIcon.ShowIcon',
+                'ICON_SHOW'
+              ]
+            ].each do |line,stage|
+
+              part=one(
+                part,
+                line+"\n",
+                "    puts('SLLOAD|#{stage}|BEGIN') if $prev_scene.is_a?(Scene_Load)\n"+
+                line+"\n"+
+                "    puts('SLLOAD|#{stage}|END') if $prev_scene.is_a?(Scene_Load)\n"
+              )
+
+            end
+
+            s[0...start]+part+s[finish..-1]
+
+          end
 
           changed=rows.each_index.select{
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise "Unexpected scripts #{changed.inspect}" unless
-            changed==[87]
+          raise "Script scope #{changed.inspect}" unless
+            changed==[51,78,87]
 
           File.binwrite(
             path,
             Marshal.dump(rows)
           )
 
-          raise 'Script roundtrip failed' unless
+          raise 'Roundtrip' unless
             Marshal.load(File.binread(path))==rows
 
-          puts 'PASS original twelve save records'
-          puts 'PASS saved player and coordinates retained'
-          puts 'PASS original party inventory retained'
-          puts 'PASS fresh native map initialization'
-          puts 'PASS fresh map interpreter'
-          puts 'PASS 136 unrelated scripts unchanged'
+          puts 'PASS preview uses only two displayed header records'
+          puts 'PASS all twelve save records retained'
+          puts 'PASS original map restore sequence'
+          puts 'PASS load-only diagnostic markers'
+          puts 'PASS 134 unrelated scripts unchanged'
           RUBY
 
-          ruby -c /tmp/sl55-load.rb
+          ruby -c /tmp/sl55-patch.rb
 
-          ruby /tmp/sl55-load.rb \
+          ruby /tmp/sl55-patch.rb \
             site/knight/gameasync/Data/Scripts.rxdata
 
-      - name: Update existing script cache references
+      - name: Apply exact existing inventory background and frame
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PYTHON'
+          python3 -m venv \
+            --system-site-packages /tmp/sl55-venv
+
+          /tmp/sl55-venv/bin/python -c "import PIL" || \
+            /tmp/sl55-venv/bin/python -m pip install \
+              --quiet \
+              --disable-pip-version-check \
+              'Pillow>=11,<13'
+
+          /tmp/sl55-venv/bin/python - <<'PYTHON'
           from pathlib import Path
+          from PIL import Image
           import hashlib
           import json
+          import struct
+          import base64
+          import io
           import re
 
           root=Path('site')
           game=root/'knight/gameasync'
+          assets=root/'knight/assets'
 
           before=json.loads(
-              Path('/tmp/sl55-before.json').read_text(
-                  'utf8'
-              )
+              Path('/tmp/sl55-before.json').read_text('utf8')
           )
 
-          scripts=game/'Data/Scripts.rxdata'
+          sha=lambda b:hashlib.sha256(b).hexdigest()[:16]
+          md5=lambda b:hashlib.md5(b).hexdigest()
+
+          def one(s,a,b,n=1):
+              assert s.count(a)==n,(
+                  a,s.count(a),n
+              )
+              return s.replace(a,b)
+
+          rel='Graphics/Windowskins/스킨.png'
+          ref_rel='Graphics/Windowskins/SLInventory.png'
+
+          key=rel[:-4].lower()
+          ref_key=ref_rel[:-4].lower()
+
+          target=game/rel
+          reference=game/ref_rel
+
+          raw=target.read_bytes()
+          ref=reference.read_bytes()
+
+          old=Image.open(
+              io.BytesIO(raw)
+          ).convert('RGBA')
+
+          style=Image.open(
+              io.BytesIO(ref)
+          ).convert('RGBA')
+
+          assert old.size==style.size==(192,128)
+
+          background=(0,0,128,128)
+
+          assert set(
+              style.crop(background).getdata()
+          )=={
+              (41,39,39,255)
+          }
+
+          frame=[
+              (128,0,192,16),
+              (128,48,192,64),
+              (128,16,144,48),
+              (176,16,192,48)
+          ]
+
+          for rect in frame:
+
+              assert (
+                  old.crop(rect).tobytes()
+                  ==
+                  style.crop(rect).tobytes()
+              ),rect
+
+          new=old.copy()
+
+          new.paste(
+              style.crop(background),
+              background[:2]
+          )
+
+          assert new.tobytes()!=old.tobytes()
+
+          assert (
+              new.crop(background).tobytes()
+              ==
+              style.crop(background).tobytes()
+          )
+
+          assert (
+              new.crop((128,0,192,128)).tobytes()
+              ==
+              old.crop((128,0,192,128)).tobytes()
+          )
+
+          buf=io.BytesIO()
+
+          new.save(buf,format='PNG')
+
+          result=buf.getvalue()
+
+          pack=assets/'shared-v229r115.pack'
           mapper=game/'mapping.js'
+          bitmap=game/'bitmap-map.js'
           loader=root/'knight/js/sl-assets-v229r115.js'
           page=root/'knight/index.html'
           landing=root/'index.html'
 
-          sha=lambda b:hashlib.sha256(b).hexdigest()[:16]
+          locations={
+              key:[],
+              ref_key:[]
+          }
 
-          def one(s,a,b):
-              assert s.count(a)==1,(
-                  a,s.count(a)
+          for p in sorted(assets.glob('*.pack')):
+
+              with p.open('rb') as f:
+
+                  size=struct.unpack(
+                      '<I',f.read(4)
+                  )[0]
+
+                  assert 0<size<p.stat().st_size-4
+
+                  index=json.loads(f.read(size))
+
+              for k,o,n in index['files']:
+
+                  if k in locations:
+
+                      locations[k].append(p)
+
+          assert all(
+              v==[pack]
+              for v in locations.values()
+          ),locations
+
+          original_pack=pack.read_bytes()
+
+          size=struct.unpack_from(
+              '<I',original_pack
+          )[0]
+
+          header=json.loads(
+              original_pack[4:4+size]
+          )
+
+          payload=original_pack[4+size:]
+
+          assert header['kind']=='shared'
+
+          rows=header['files']
+
+          assert len({
+              r[0] for r in rows
+          })==len(rows)
+
+          offset=0
+
+          for k,o,n in rows:
+
+              assert o==offset and n>0
+
+              offset+=n
+
+          assert offset==len(payload)
+
+          entries={
+              k:payload[o:o+n]
+              for k,o,n in rows
+              if k in locations
+          }
+
+          assert entries=={
+              key:raw,
+              ref_key:ref
+          }
+
+          new_rows=[]
+          chunks=[]
+          offset=0
+
+          for k,o,n in rows:
+
+              chunk=(
+                  result
+                  if k==key
+                  else payload[o:o+n]
               )
-              t=s.replace(a,b,1)
-              assert t.replace(b,a,1)==s
-              return t
 
-          old_md5=before[
+              new_rows.append([
+                  k,offset,len(chunk)
+              ])
+
+              chunks.append(chunk)
+
+              offset+=len(chunk)
+
+          new_payload=b''.join(chunks)
+
+          for (k,o,n),(k2,o2,n2) in zip(
+              rows,new_rows
+          ):
+
+              assert k==k2
+
+              assert new_payload[o2:o2+n2]==(
+                  result
+                  if k==key
+                  else payload[o:o+n]
+              )
+
+          header['files']=new_rows
+
+          head=json.dumps(
+              header,
+              ensure_ascii=False,
+              separators=(',',':')
+          ).encode('utf8')
+
+          new_pack=(
+              struct.pack('<I',len(head))
+              +head
+              +new_payload
+          )
+
+          mapping=mapper.read_text('utf8')
+
+          mapping=one(
+              mapping,
+              rel+'?h='+md5(raw),
+              rel+'?h='+md5(result)
+          )
+
+          script=game/'Data/Scripts.rxdata'
+
+          old_script=before[
               'knight/gameasync/Data/Scripts.rxdata'
           ]['md5']
 
-          new_md5=hashlib.md5(
-              scripts.read_bytes()
-          ).hexdigest()
-
-          assert old_md5!=new_md5
-
-          original_mapping=mapper.read_text('utf8')
-
-          mapping=one(
-              original_mapping,
-              'Data/Scripts.rxdata?h='+old_md5,
-              'Data/Scripts.rxdata?h='+new_md5
+          new_script=md5(
+              script.read_bytes()
           )
 
-          original_loader=loader.read_text('utf8')
+          assert old_script!=new_script
+
+          mapping=one(
+              mapping,
+              'Data/Scripts.rxdata?h='+old_script,
+              'Data/Scripts.rxdata?h='+new_script
+          )
+
+          assert ref_rel+'?h='+md5(ref) in mapping
+
+          source=bitmap.read_text('utf8')
+
+          pattern=re.compile(
+              r'("'+re.escape(key)+
+              r'":\s*\[192,\s*128,\s*"data:image/png;base64,)'+
+              r'([A-Za-z0-9+/=]+)("\])'
+          )
+
+          hits=list(pattern.finditer(source))
+
+          assert len(hits)==1
+
+          m=hits[0]
+
+          assert base64.b64decode(m[2])==raw
+
+          b64=base64.b64encode(
+              result
+          ).decode('ascii')
+
+          new_bitmap=(
+              source[:m.start(2)]
+              +b64
+              +source[m.end(2):]
+          )
+
+          loader_text=loader.read_text('utf8')
 
           loader_text=one(
-              original_loader,
+              loader_text,
+              'shared-v229r115.pack?v=V5.4&h='+
+              sha(original_pack),
+              'shared-v229r115.pack?v=V5.5&h='+
+              sha(new_pack)
+          )
+
+          loader_text=one(
+              loader_text,
               "var version='V5.4';",
               "var version='V5.5';"
           )
 
           html=page.read_text('utf8')
 
-          for p,url,content in [
+          for p,url,content,count in [
               (
                   mapper,
                   'gameasync/mapping.js',
-                  mapping
+                  mapping,
+                  1
+              ),
+              (
+                  bitmap,
+                  'gameasync/bitmap-map.js',
+                  new_bitmap,
+                  2
               ),
               (
                   loader,
                   'js/sl-assets-v229r115.js',
-                  loader_text
+                  loader_text,
+                  1
               )
           ]:
 
-              rel=p.relative_to(root).as_posix()
+              old_hash=before[
+                  p.relative_to(root).as_posix()
+              ]['sha256'][:16]
 
-              old_hash=before[rel]['sha256'][:16]
-
-              new_hash=sha(content.encode('utf8'))
-
-              pattern=re.compile(
+              pat=re.compile(
                   re.escape(url)
                   +r'\?v=([vV])5\.4&h='
                   +old_hash
               )
 
-              hits=list(pattern.finditer(html))
+              matches=list(pat.finditer(html))
 
-              assert len(hits)==1,(
-                  url,len(hits)
+              assert len(matches)==count,(
+                  url,len(matches),count
               )
 
-              match=hits[0]
-
-              html=one(
-                  html,
-                  match.group(0),
-                  url+'?v='+match.group(1)
-                  +'5.5&h='+new_hash
+              html=pat.sub(
+                  lambda a:
+                  url+'?v='+a[1]+'5.5&h='
+                  +sha(content.encode('utf8')),
+                  html
               )
+
+          html=one(
+              html,
+              "var slLastError='',slErrorTrace=[];",
+              "var slLastError='',slErrorTrace=[],slLoadStage='';"
+          )
+
+          html=one(
+              html,
+              "var a=[].slice.call(arguments),t=a.join(' ');",
+              "var a=[].slice.call(arguments),t=a.join(' ');\n"
+              "    if(t.indexOf('SLLOAD|')===0)slLoadStage=t;"
+          )
+
+          old_error=(
+              "window.addEventListener('error',function(e){"
+              "var m=String((e&&e.message)||'');"
+              "if(/^Uncaught \\d+$/.test(m))return;"
+              "err('JS ERROR | '+m);});"
+          )
+
+          new_error="""window.addEventListener('error',function(e){
+              var m=String((e&&e.message)||'');
+              if(/^Uncaught \\d+$/.test(m))return;
+              err('JS ERROR | '+m);
+              if(slLoadStage)errTrace(slLoadStage);
+              var stack=String((e&&e.error&&e.error.stack)||'');
+              stack.split('\\n').slice(0,7).forEach(function(line){
+                  if(line)errTrace(line);
+              });
+              var p=document.getElementById('slerr');
+              if(p){
+                  p.dataset.expanded='1';
+                  renderSlError();
+              }
+          });"""
+
+          html=one(
+              html,
+              old_error,
+              new_error
+          )
 
           assert 'V5.4' in html
 
@@ -348,15 +742,49 @@ jobs:
               'v5.4','v5.5'
           )
 
-          mapper.write_text(mapping,'utf8')
-          loader.write_text(loader_text,'utf8')
-          page.write_text(html,'utf8')
-          landing.write_text(top,'utf8')
+          target.write_bytes(result)
 
-          print('PASS existing script checksum')
-          print('PASS existing mapping checksum')
-          print('PASS existing loader version')
-          print('PASS V5.5 version labels')
+          pack.write_bytes(new_pack)
+
+          for p,t in [
+              (mapper,mapping),
+              (bitmap,new_bitmap),
+              (loader,loader_text),
+              (page,html),
+              (landing,top)
+          ]:
+
+              p.write_text(t,'utf8')
+
+          assert reference.read_bytes()==ref
+
+          scripts=re.findall(
+              r'<script>(.*?)</script>',
+              html,
+              re.S
+          )
+
+          error_scripts=[
+              s for s in scripts
+              if 'slLoadStage' in s
+          ]
+
+          assert len(error_scripts)==1
+
+          Path(
+              '/tmp/sl55-error-handler.js'
+          ).write_text(
+              error_scripts[0],
+              'utf8'
+          )
+
+          print('PASS inventory background applied')
+          print('PASS original one-pixel frame retained')
+          print('PASS original cursor and indicators retained')
+          print('PASS original inventory skin unchanged')
+          print('PASS all unrelated packed assets unchanged')
+          print('PASS save error stack display')
+          print('PASS exact resource cache references')
           PYTHON
 
       - name: Verify exact V5.5 modification scope
@@ -364,18 +792,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          python3 - <<'PYTHON'
+          /tmp/sl55-venv/bin/python - <<'PYTHON'
           from pathlib import Path
+          from PIL import Image
           import hashlib
           import json
+          import struct
 
           root=Path('site')
           game=root/'knight/gameasync'
 
           before=json.loads(
-              Path('/tmp/sl55-before.json').read_text(
-                  'utf8'
-              )
+              Path('/tmp/sl55-before.json').read_text('utf8')
           )
 
           after={
@@ -391,17 +819,20 @@ jobs:
           assert len(after)==6095
           assert set(before)==set(after)
 
-          changed={
-              name for name in before
-              if before[name]['sha256']!=after[name]
-          }
-
           expected={
               'index.html',
               'knight/index.html',
               'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/Graphics/Windowskins/스킨.png',
               'knight/gameasync/mapping.js',
+              'knight/gameasync/bitmap-map.js',
+              'knight/assets/shared-v229r115.pack',
               'knight/js/sl-assets-v229r115.js'
+          }
+
+          changed={
+              name for name in before
+              if before[name]['sha256']!=after[name]
           }
 
           assert changed==expected,sorted(
@@ -416,8 +847,7 @@ jobs:
               'knight/gameasync/Data/'+prefix+'Items.rxdata',
               'knight/gameasync/Data/'+prefix+'CommonEvents.rxdata',
               'knight/gameasync/Graphics/Icons/와퍼.png',
-              'knight/gameasync/bitmap-map.js',
-              'knight/assets/shared-v229r115.pack',
+              'knight/gameasync/Graphics/Windowskins/SLInventory.png',
               'knight/js/dpad.js',
               'knight/js/drive.js',
               'knight/mkxp.js',
@@ -425,68 +855,127 @@ jobs:
           ]
 
           for name in protected:
+
               assert name in before,name
-              assert before[name]['sha256']==after[name],name
 
-          for name in before:
+              assert (
+                  before[name]['sha256']
+                  ==
+                  after[name]
+              ),name
 
-              if name.startswith(
-                  'knight/assets/'
-              ):
+          skin=game/'Graphics/Windowskins/스킨.png'
 
-                  assert before[name]['sha256']==after[name],name
+          inventory=(
+              game/'Graphics/Windowskins/SLInventory.png'
+          )
 
-              if name.startswith(
-                  'knight/gameasync/Graphics/'
-              ):
+          a=Image.open(skin).convert('RGBA')
+          b=Image.open(inventory).convert('RGBA')
 
-                  assert before[name]['sha256']==after[name],name
+          assert (
+              a.crop((0,0,128,128)).tobytes()
+              ==
+              b.crop((0,0,128,128)).tobytes()
+          )
 
-              if name.startswith(
-                  'knight/gameasync/Data/'
-              ) and name not in expected:
+          for rect in [
+              (128,0,192,16),
+              (128,48,192,64),
+              (128,16,144,48),
+              (176,16,192,48)
+          ]:
 
-                  assert before[name]['sha256']==after[name],name
-
-          scripts=game/'Data/Scripts.rxdata'
-
-          digest=hashlib.md5(
-              scripts.read_bytes()
-          ).hexdigest()
+              assert (
+                  a.crop(rect).tobytes()
+                  ==
+                  b.crop(rect).tobytes()
+              )
 
           mapping=(
               game/'mapping.js'
           ).read_text('utf8')
 
-          assert mapping.count(
-              'Data/Scripts.rxdata?h='+digest
-          )==1
+          for rel in [
+              'Data/Scripts.rxdata',
+              'Graphics/Windowskins/스킨.png'
+          ]:
+
+              digest=hashlib.md5(
+                  (game/rel).read_bytes()
+              ).hexdigest()
+
+              assert mapping.count(
+                  rel+'?h='+digest
+              )==1
+
+          pack=root/'knight/assets/shared-v229r115.pack'
+
+          raw=pack.read_bytes()
+
+          size=struct.unpack_from(
+              '<I',raw
+          )[0]
+
+          header=json.loads(
+              raw[4:4+size]
+          )
+
+          payload=raw[4+size:]
+
+          hits=[
+              row for row in header['files']
+              if row[0]=='graphics/windowskins/스킨'
+          ]
+
+          assert len(hits)==1
+
+          _,offset,length=hits[0]
+
+          assert (
+              payload[offset:offset+length]
+              ==
+              skin.read_bytes()
+          )
 
           loader=(
               root/'knight/js/sl-assets-v229r115.js'
           ).read_text('utf8')
 
+          digest=hashlib.sha256(raw).hexdigest()[:16]
+
+          assert loader.count(
+              'shared-v229r115.pack?v=V5.5&h='+digest
+          )==1
+
           assert loader.count(
               "var version='V5.5';"
           )==1
 
+          print('PASS common window background and border')
           print('PASS original character creation')
           print('PASS original elf wafer')
           print('PASS original hotbar')
           print('PASS original warehouse')
-          print('PASS original map and collision')
+          print('PASS original maps and collision')
           print('PASS original monster data')
           print('PASS original engine')
-          print('PASS 6090 original files unchanged')
-          print('PASS exactly five modified files')
-          print('PASS V5.5')
+          print('PASS 6087 original files unchanged')
+          print('PASS exactly eight modified files')
+          print('PASS V5.5 static verification')
           PYTHON
 
           node --check \
             site/knight/gameasync/mapping.js
 
           node --check \
+            site/knight/gameasync/bitmap-map.js
+
+          node --check \
             site/knight/js/sl-assets-v229r115.js
+
+          node --check \
+            /tmp/sl55-error-handler.js
 
       - name: Upload V5.5 candidate
         uses: actions/upload-pages-artifact@v5
