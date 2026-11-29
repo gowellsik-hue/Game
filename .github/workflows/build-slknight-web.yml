@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Verify current V4.18 deployment
+      - name: Verify existing V4.18 deployment
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -47,7 +47,18 @@ jobs:
                 )]
               | length==1'
 
-      - name: Restore current V4.18
+          gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/46173986179/artifacts" \
+            | jq -e \
+            '[.artifacts[]
+              | select(
+                  .name=="github-pages"
+                  and .expired==false
+                  and .size_in_bytes>0
+                )]
+              | length==1'
+
+      - name: Restore existing V4.18
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
@@ -56,32 +67,14 @@ jobs:
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Restore original SPR audit
-        uses: actions/download-artifact@v4
-        with:
-          repository: gowellsik-hue/Game
-          run-id: 45347986505
-          name: audit-sanctuary-monsters-v46-all-spr-audit
-          github-token: ${{ github.token }}
-          path: audit
-
-      - name: Restore original action definitions
-        uses: actions/download-artifact@v4
-        with:
-          repository: gowellsik-hue/Game
-          run-id: 43244856128
-          name: sanctuary-original-name-candidates
-          github-token: ${{ github.token }}
-          path: motion-source
-
-      - name: Verify existing game
+      - name: Verify original game
         shell: bash
         run: |
           set -euo pipefail
 
           test -s baseline/artifact.tar
 
-          mkdir -p site downloads original
+          mkdir -p site
 
           tar -xf baseline/artifact.tar -C site
 
@@ -123,25 +116,39 @@ jobs:
               'SL417|TITLE|',
               'sl418CreationViewport'
           ):
+
               assert marker in html,marker
 
           Path('/tmp/sl418-before.json').write_text(
               json.dumps(before,sort_keys=True),
               'utf8'
           )
+
+          print('PASS original 6086 game files')
+          print('PASS existing V4.18')
           PYTHON
 
-          ruby - <<'RUBY'
+      - name: Correct existing walking frame selection
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl418-walking.rb <<'RUBY'
+          # encoding: UTF-8
+
           require 'zlib'
-          require 'json'
+
+          path='site/knight/gameasync/Data/Scripts.rxdata'
 
           rows=Marshal.load(
-            File.binread(
-              'site/knight/gameasync/Data/Scripts.rxdata'
-            )
+            File.binread(path)
           )
 
           raise 'Script count' unless rows.size==137
+
+          before=rows.map{
+            |r|Marshal.dump(r)
+          }
 
           sources=rows.map do |r|
 
@@ -151,14 +158,35 @@ jobs:
 
           end
 
-          raise 'Failed frame override remains' if
-            sources[28].include?('SL418_ORIGINS')
+          movement=rows.each_index.select do |i|
 
-          RubyVM::InstructionSequence.compile(
-            sources[28]
-          )
+            rows[i][1].to_s.match?(
+              /\AGame_Character(?:\s|\z)/
+            )
 
-          motions=sources.select do |s|
+          end.map{
+            |i|sources[i]
+          }.join("\n")
+
+          raise 'Original movement source missing' if
+            movement.empty?
+
+          raise 'Original stop counter missing' unless
+            movement.match?(
+              /@stop_count\s*=\s*0\b/
+            )
+
+          raise 'Original stop update missing' unless
+            movement.match?(
+              /^\s*def update_stop\b/
+            )
+
+          raise 'Original stop counter update missing' unless
+            movement.match?(
+              /@stop_count\s*\+=\s*1\b/
+            )
+
+          motion_sources=sources.select do |s|
 
             s.include?('module SL411') &&
               s.include?('MOTIONS=') &&
@@ -166,855 +194,385 @@ jobs:
 
           end
 
-          raise 'Motion metadata source' unless
-            motions.size==1
+          raise 'Original motion source count' unless
+            motion_sources.size==1
 
-          pairs=motions[0].scan(
-            /\["(SL411_\d+_[a-z]+)",\s*\d+,\s*\d+,\s*(\d+)\]/
-          )
+          motions=motion_sources[0].scan(
+            /\["(SL411_\d+_[a-z]+)",\s*\d+,\s*\d+,\s*\d+\]/
+          ).flatten
 
-          raise "Motion count #{pairs.size}" unless
-            pairs.size==44
-
-          grounds=pairs.to_h.transform_values{
-            |v|Integer(v)
-          }
+          raise 'Original motion count' unless
+            motions.size==44
 
           raise 'Duplicate motions' unless
-            grounds.size==44
+            motions.uniq.size==44
 
-          File.write(
-            '/tmp/sl418-walk-grounds.json',
-            JSON.generate(grounds)
+          knights=motions.select do |name|
+
+            name.match?(
+              /\ASL411_(3213|3215)_/
+            )
+
+          end
+
+          targets=motions-knights
+
+          raise 'Knight motion count' unless
+            knights.size==12
+
+          raise 'Target motion count' unless
+            targets.size==32
+
+          raise 'Target character identities' unless
+            targets.map{
+              |name|name.split('_')[1].to_i
+            }.uniq.sort==[
+              2786,2796,3217,3221,3474,3476
+            ]
+
+          source=sources.fetch(28)
+
+          raise 'Invalid sprite source encoding' unless
+            source.valid_encoding?
+
+          raise 'Original Sprite_Character missing' unless
+            source.include?(
+              'class Sprite_Character < RPG::Sprite'
+            )
+
+          raise 'Failed origin override retained' if
+            source.include?('SL418_ORIGINS')
+
+          raise 'Original graphic selection missing' unless
+            source.include?(
+              'graphic=v ? v[0] : @character.character_name'
+            )
+
+          old='(v[1] || (@character.moving? ? @character.pattern % 4 : 13))*@cw'
+
+          replacement='(v[1] || ((@character.moving? || (graphic =~ /\ASL411_(?:3217|3474|3476|3221|2786|2796)_[a-z]+\z/ && @character.instance_variable_get(:@stop_count)==0)) ? @character.pattern % 4 : 13))*@cw'
+
+          raise 'Original walking selection count' unless
+            source.scan(old).size==1
+
+          updated=source.sub(old){
+            replacement
+          }
+
+          raise 'Unexpected sprite modification' unless
+            updated.sub(replacement){
+              old
+            }==source
+
+          RubyVM::InstructionSequence.compile(
+            updated
           )
 
-          puts 'PASS original renderer'
-          puts 'PASS 44 existing walking motion definitions'
+          class WalkingFixture
+
+            attr_reader :pattern
+
+            def initialize(pattern,moving,stopped)
+
+              @pattern=pattern
+              @moving=moving
+              @stop_count=stopped
+
+            end
+
+            def moving?
+
+              @moving
+
+            end
+
+          end
+
+          @cw=100
+
+          tested=0
+
+          motions.each do |graphic|
+
+            (0..7).each do |pattern|
+
+              [true,false].each do |moving|
+
+                [0,1,10].each do |stopped|
+
+                  @character=WalkingFixture.new(
+                    pattern,
+                    moving,
+                    stopped
+                  )
+
+                  ([nil]+(0..13).to_a).each do |fixed|
+
+                    v=[
+                      graphic,
+                      fixed,
+                      14,
+                      17
+                    ]
+
+                    previous=eval(
+                      old,
+                      binding
+                    )
+
+                    actual=eval(
+                      replacement,
+                      binding
+                    )
+
+                    expected=previous
+
+                    if targets.include?(graphic) &&
+                       !moving &&
+                       stopped==0 &&
+                       fixed.nil?
+
+                      expected=(pattern%4)*@cw
+
+                    end
+
+                    raise [
+                      graphic,
+                      pattern,
+                      moving,
+                      stopped,
+                      fixed,
+                      actual,
+                      expected
+                    ].inspect unless actual==expected
+
+                    tested+=1
+
+                  end
+
+                end
+
+              end
+
+            end
+
+          end
+
+          raise 'Frame selection test count' unless
+            tested==31680
+
+          targets.each do |graphic|
+
+            v=[graphic,nil,14,17]
+
+            sequence=[]
+
+            [
+              [0,true,0],
+              [1,true,0],
+              [2,true,0],
+              [3,false,0],
+              [0,true,0],
+              [1,true,0],
+              [2,true,0],
+              [3,false,0],
+              [3,false,1]
+            ].each do |pattern,moving,stopped|
+
+              @character=WalkingFixture.new(
+                pattern,
+                moving,
+                stopped
+              )
+
+              sequence<<eval(
+                replacement,
+                binding
+              )/@cw
+
+            end
+
+            raise [
+              graphic,
+              sequence
+            ].inspect unless sequence==[
+              0,1,2,3,
+              0,1,2,3,
+              13
+            ]
+
+          end
+
+          rows[28][2]=Zlib::Deflate.deflate(
+            updated
+          )
+
+          changed=rows.each_index.select do |i|
+
+            Marshal.dump(rows[i])!=before[i]
+
+          end
+
+          raise "Unexpected scripts #{changed.inspect}" unless
+            changed==[28]
+
+          File.binwrite(
+            path,
+            Marshal.dump(rows)
+          )
+
+          after=Marshal.load(
+            File.binread(path)
+          )
+
+          raise 'Script count after write' unless
+            after.size==137
+
+          after.each_index do |i|
+
+            next if i==28
+
+            raise "Unrelated script changed #{i}" unless
+              Marshal.dump(after[i])==before[i]
+
+          end
+
+          actual=Zlib::Inflate.inflate(
+            after[28][2]
+          ).force_encoding('UTF-8')
+
+          raise 'Unexpected final sprite source' unless
+            actual==updated
+
+          raise 'Unrelated rendering modification' unless
+            actual.sub(replacement){
+              old
+            }==source
+
+          puts "PASS #{tested} frame selection comparisons"
+          puts 'PASS 32 target motion branches'
+          puts 'PASS 12 original knight motion branches'
+          puts 'PASS continuous four-frame walking sequence'
+          puts 'PASS idle frame after actual stop'
+          puts 'PASS original attack and hit frame selection'
+          puts 'PASS original movement processing'
+          puts 'PASS original 136 other scripts'
           RUBY
 
-      - name: Restore verified original processing
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
+          ruby -c /tmp/sl418-walking.rb
 
-          gh api --method GET \
-            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build-slknight-web.yml" \
-            -f ref=6f8ef0887bbc7ea7817e80ecc921e97cbe68f048 \
-            --jq '.content' \
-            | base64 --decode \
-            > /tmp/sl418-original-workflow.yml
+          ruby /tmp/sl418-walking.rb
 
-          test "$(git hash-object /tmp/sl418-original-workflow.yml)" \
-            = "143db56f03153bb72a062fcb68d7cfafe15d3ec4"
-
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import textwrap
-
-          source=Path(
-              '/tmp/sl418-original-workflow.yml'
-          ).read_text('utf8')
-
-          def run_block(name):
-
-              marker='      - name: '+name+'\n'
-
-              assert source.count(marker)==1,name
-
-              section=source.split(
-                  marker,1
-              )[1].split(
-                  '\n      - name: ',1
-              )[0]
-
-              anchor='        run: |\n'
-
-              assert section.count(anchor)==1,name
-
-              return textwrap.dedent(
-                  section.split(anchor,1)[1]
-              ).rstrip()+'\n'
-
-          decoder=run_block(
-              'Restore verified original sprite decoder'
-          )
-
-          updater=run_block(
-              'Update existing character resource references'
-          )
-
-          start="\nscripts=game/'Data/Scripts.rxdata'\n"
-          end="\nmapper.write_text(mapping,'utf8')"
-
-          assert updater.count(start)==1
-          assert updater.count(end)==1
-
-          left=updater.index(start)
-          right=updater.index(end,left)
-
-          updater=updater[:left]+updater[right:]
-
-          scope=run_block(
-              'Verify exact modification scope'
-          )
-
-          marker="    'knight/gameasync/Data/Scripts.rxdata',\n"
-
-          assert scope.count(marker)==1
-
-          scope=scope.replace(marker,'',1)
-
-          scripts={
-              'sl418-restore-decoder.sh':decoder,
-              'sl418-update-walk-resources.sh':updater,
-              'sl418-verify-walk-scope.sh':scope
-          }
-
-          for name,script in scripts.items():
-
-              assert script.startswith(
-                  'set -euo pipefail\n'
-              ),name
-
-              Path('/tmp/'+name).write_text(
-                  script,'utf8'
-              )
-
-          PYTHON
-
-          for script in \
-            /tmp/sl418-restore-decoder.sh \
-            /tmp/sl418-update-walk-resources.sh \
-            /tmp/sl418-verify-walk-scope.sh
-          do
-            bash -n "$script"
-          done
-
-          bash -euo pipefail \
-            /tmp/sl418-restore-decoder.sh
-
-          test -s /tmp/sl418-original-generator.py
-
-      - name: Correct discontinuous walking frames
+      - name: Update existing script references
         shell: bash
         run: |
           set -euo pipefail
 
           python3 - <<'PYTHON'
           from pathlib import Path
-
-          original=Path(
-              '/tmp/sl418-original-generator.py'
-          ).read_text('utf8')
-
-          marker='def sheet(body,refs,name,walk=False):\n'
-
-          assert original.count(marker)==1
-
-          prefix=original.split(marker,1)[0]
-
-          old='assert len(needed)==1472\n'
-
-          new="""assert len(needed)==1472
-
-          all_needed=needed
-
-          needed={
-              (layer,ref[0]+d)
-              for body,byweapon in plans.items()
-              for refs,total,hit in byweapon.values()
-              for ref in refs[:4]
-              for d in DIRECTIONS
-              for layer in (body,body+1)
-          }
-
-          assert len(needed)==352,len(needed)
-          assert needed<=all_needed
-          """
-
-          assert prefix.count(old)==1
-
-          prefix=prefix.replace(old,new,1)
-
-          Path('/tmp/sl418-walk-fix.py').write_text(
-              prefix.rstrip()+'\n\n',
-              'utf8'
-          )
-
-          PYTHON
-
-          cat >> /tmp/sl418-walk-fix.py <<'PYTHON'
-          from statistics import median
-          from math import floor
-
-          SOURCE_STEPS={
-              5:(0,6),
-              7:(-12,0),
-              3:(12,0),
-              1:(0,-6)
-          }
-
-          KNIGHTS={3213,3215}
-
-          MATCH={
-              3217:3213,
-              3474:3215,
-              3476:3213,
-              3221:3215,
-              2786:3213,
-              2796:3215
-          }
-
-          def walking_base(frames,d):
-
-              assert len(frames)==4
-
-              step_x,step_y=SOURCE_STEPS[d]
-
-              samples=[]
-
-              for col,body_pixels in enumerate(frames):
-
-                  support=[
-                      y
-                      for x,y in body_pixels
-                      if (x+1,y) in body_pixels
-                  ]
-
-                  assert support
-
-                  foot_y=max(support)+1
-
-                  feet=[
-                      x
-                      for x,y in body_pixels
-                      if foot_y-8<=y<foot_y
-                  ]
-
-                  assert feet
-
-                  foot_x=(
-                      min(feet)+max(feet)+1
-                  )//2
-
-                  samples.append((
-                      foot_x-step_x*col,
-                      foot_y-step_y*col
-                  ))
-
-              return tuple(
-                  floor(
-                      median([p[j] for p in samples])+0.5
-                  )
-                  for j in (0,1)
-              )
-
-          def core_positions(body,shadow,dx,dy):
-
-              top=min(y for x,y in body)
-
-              head=[
-                  (x,y)
-                  for x,y in body
-                  if y<top+12
-              ]
-
-              assert head and shadow
-
-              return tuple(
-                  (
-                      floor(
-                          median([p[0] for p in pixels])+0.5
-                      )+dx,
-                      floor(
-                          median([p[1] for p in pixels])+0.5
-                      )+dy
-                  )
-                  for pixels in (head,shadow)
-              )
-
-          def differences(values):
-
-              return [
-                  values[(i+1)%4]-values[i]
-                  for i in range(4)
-              ]
-
-          def excess(tracks,limits,shifts):
-
-              return max(
-                  [0]+[
-                      abs(d)-lim
-                      for t,lim in zip(tracks,limits)
-                      for d in differences(
-                          [x+s for x,s in zip(t,shifts)]
-                      )
-                  ]
-              )
-
-          def minimum_shifts(tracks,limits,bounds):
-
-              zero=(0,0,0,0)
-
-              initial=excess(
-                  tracks,limits,zero
-              )
-
-              if initial==0:
-
-                  return zero,0,0
-
-              transitions=[
-                  differences(t)
-                  for t in tracks
-              ]
-
-              for slack in range(initial+1):
-
-                  caps=[
-                      [
-                          min(
-                              lim+slack,
-                              max(lim,abs(v))
-                          )
-                          for v in d
-                      ]
-                      for d,lim in zip(
-                          transitions,limits
-                      )
-                  ]
-
-                  lo=[
-                      max(
-                          -c[i]-d[i]
-                          for d,c in zip(
-                              transitions,caps
-                          )
-                      )
-                      for i in range(4)
-                  ]
-
-                  hi=[
-                      min(
-                          c[i]-d[i]
-                          for d,c in zip(
-                              transitions,caps
-                          )
-                      )
-                      for i in range(4)
-                  ]
-
-                  if any(
-                      a>b
-                      for a,b in zip(lo,hi)
-                  ):
-
-                      continue
-
-                  best=None
-
-                  for a in range(
-                      bounds[0][0],
-                      bounds[0][1]+1
-                  ):
-
-                      if best is not None and a*a>best[0]:
-
-                          continue
-
-                      for b in range(
-                          max(bounds[1][0],a+lo[0]),
-                          min(bounds[1][1],a+hi[0])+1
-                      ):
-
-                          if (
-                              best is not None
-                              and a*a+b*b>best[0]
-                          ):
-
-                              continue
-
-                          for c in range(
-                              max(bounds[2][0],b+lo[1]),
-                              min(bounds[2][1],b+hi[1])+1
-                          ):
-
-                              d=-a-b-c
-
-                              if not bounds[3][0]<=d<=bounds[3][1]:
-
-                                  continue
-
-                              if not lo[2]<=d-c<=hi[2]:
-
-                                  continue
-
-                              if not lo[3]<=a-d<=hi[3]:
-
-                                  continue
-
-                              v=(a,b,c,d)
-
-                              key=(
-                                  sum(x*x for x in v),
-                                  sum(abs(x) for x in v),
-                                  v
-                              )
-
-                              if best is None or key<best:
-
-                                  best=key
-
-                  if best is not None:
-
-                      v=best[2]
-
-                      after=excess(
-                          tracks,limits,v
-                      )
-
-                      assert sum(v)==0
-
-                      assert after<=initial
-                      assert after<=slack
-
-                      assert all(
-                          a<=x<=b
-                          for x,(a,b) in zip(v,bounds)
-                      )
-
-                      assert all(
-                          abs(new)<=max(lim,abs(old))
-                          for t,lim in zip(tracks,limits)
-                          for old,new in zip(
-                              differences(t),
-                              differences([
-                                  x+y
-                                  for x,y in zip(t,v)
-                              ])
-                          )
-                      )
-
-                      return v,initial,after
-
-              raise AssertionError(
-                  'Original zero shift must be feasible'
-              )
-
-          meta=json.loads(
-              Path('/tmp/sl418-walk-grounds.json').read_text(
+          import hashlib
+          import json
+          import re
+
+          root=Path('site')
+          game=root/'knight/gameasync'
+
+          before=json.loads(
+              Path('/tmp/sl418-before.json').read_text(
                   'utf8'
               )
           )
 
-          assert len(meta)==44
+          scripts=game/'Data/Scripts.rxdata'
 
-          geometry={}
-          records={}
-          originals={}
+          old_md5=before[
+              'knight/gameasync/Data/Scripts.rxdata'
+          ]['md5']
 
-          for body,byweapon in plans.items():
+          new_md5=hashlib.md5(
+              scripts.read_bytes()
+          ).hexdigest()
 
-              for typ,(refs,total,hit) in byweapon.items():
+          assert old_md5!=new_md5
 
-                  assert len(refs)==14
+          mapper=game/'mapping.js'
 
-                  name=f'SL411_{body}_{typ}'
+          source=mapper.read_bytes()
 
-                  path=directory/(name+'.png')
+          marker=b'Data/Scripts.rxdata?h='
 
-                  with Image.open(path) as im:
-
-                      original=im.convert('RGBA')
-
-                  assert original.width%14==0
-                  assert original.height%4==0
-
-                  cw=original.width//14
-                  ch=original.height//4
-
-                  ground=int(meta[name])
-
-                  assert cw%2==0
-                  assert 17<=ground<ch
-
-                  geometry[name]=[
-                      cw,ch,ground
-                  ]
-
-                  originals[name]=original
-
-                  for row,d in enumerate(DIRECTIONS):
-
-                      frames=[
-                          layers(body,ref,d)
-                          for ref in refs[:4]
-                      ]
-
-                      anchor=walking_base(
-                          [b for b,s in frames],
-                          d
-                      )
-
-                      step_x,step_y=SOURCE_STEPS[d]
-
-                      entries=[]
-
-                      for i,(b,s) in enumerate(frames):
-
-                          if body in KNIGHTS:
-
-                              ax,ay=origin(b)
-
-                          else:
-
-                              ax=anchor[0]+step_x*i
-                              ay=anchor[1]+step_y*i
-
-                          dx=cw//2-ax
-                          dy=ch-ground-ay
-
-                          cell=original.crop((
-                              i*cw,
-                              row*ch,
-                              (i+1)*cw,
-                              (row+1)*ch
-                          ))
-
-                          expected=Image.new(
-                              'RGBA',(cw,ch)
-                          )
-
-                          for layer in (s,b):
-
-                              for (x,y),rgba in layer.items():
-
-                                  assert (
-                                      0<=x+dx<cw
-                                      and 0<=y+dy<ch
-                                  ),(
-                                      name,d,i,x,y
-                                  )
-
-                                  expected.putpixel(
-                                      (x+dx,y+dy),
-                                      rgba
-                                  )
-
-                          assert (
-                              cell.tobytes()==expected.tobytes()
-                          ),(
-                              'Deployed walking frame differs',
-                              name,d,i
-                          )
-
-                          box=cell.getbbox()
-
-                          assert box
-
-                          entries.append((
-                              cell,
-                              core_positions(
-                                  b,s,dx,dy
-                              ),
-                              box
-                          ))
-
-                      records[name,d]=entries
-
-          assert len(records)==176
-
-          assert sum(
-              len(v)
-              for v in records.values()
-          )==704
-
-          assert set(meta)==set(geometry)
-
-          print('PASS 44 original walking motions')
-          print('PASS 704 original walking frames')
-
-          changed=[]
-          checked=0
-          corrected=0
-          unresolved=[]
-
-          for body,byweapon in plans.items():
-
-              if body in KNIGHTS:
-
-                  continue
-
-              for typ,(refs,total,hit) in byweapon.items():
-
-                  name=f'SL411_{body}_{typ}'
-
-                  knight=MATCH[body]
-
-                  ref_type=(
-                      typ
-                      if typ in plans[knight]
-                      else 'bare'
-                  )
-
-                  reference=f'SL411_{knight}_{ref_type}'
-
-                  original=originals[name]
-
-                  result=original.copy()
-
-                  cw,ch,_=geometry[name]
-
-                  for row,d in enumerate(DIRECTIONS):
-
-                      entries=records[name,d]
-
-                      ref=records[reference,d]
-
-                      offsets=[]
-
-                      for axis,size in (
-                          (0,cw),
-                          (1,ch)
-                      ):
-
-                          tracks=[
-                              [
-                                  e[1][k][axis]
-                                  for e in entries
-                              ]
-                              for k in (0,1)
-                          ]
-
-                          limits=[
-                              max(
-                                  abs(x)
-                                  for x in differences([
-                                      e[1][k][axis]
-                                      for e in ref
-                                  ])
-                              )
-                              for k in (0,1)
-                          ]
-
-                          bounds=[
-                              (
-                                  -e[2][axis],
-                                  size-e[2][axis+2]
-                              )
-                              for e in entries
-                          ]
-
-                          shifts,before,after=minimum_shifts(
-                              tracks,
-                              limits,
-                              bounds
-                          )
-
-                          offsets.append(shifts)
-
-                          print(
-                              'WALK',
-                              name,
-                              d,
-                              'XY'[axis],
-                              'before',tracks,
-                              'knight limits',limits,
-                              'shift',shifts,
-                              'excess',before,after
-                          )
-
-                          if after>0:
-
-                              unresolved.append((
-                                  name,d,axis,
-                                  before,after
-                              ))
-
-                      assert sum(offsets[0])==0
-                      assert sum(offsets[1])==0
-
-                      for i,(cell,positions,box) in enumerate(entries):
-
-                          dx=offsets[0][i]
-                          dy=offsets[1][i]
-
-                          checked+=1
-
-                          if dx==dy==0:
-
-                              continue
-
-                          shifted=Image.new(
-                              'RGBA',(cw,ch)
-                          )
-
-                          shifted.paste(
-                              cell,(dx,dy)
-                          )
-
-                          newbox=(
-                              box[0]+dx,
-                              box[1]+dy,
-                              box[2]+dx,
-                              box[3]+dy
-                          )
-
-                          assert shifted.getbbox()==newbox,(
-                              name,d,i
-                          )
-
-                          assert (
-                              shifted.crop(newbox).tobytes()
-                              ==cell.crop(box).tobytes()
-                          ),(
-                              name,d,i
-                          )
-
-                          result.paste(
-                              shifted,
-                              (i*cw,row*ch)
-                          )
-
-                          corrected+=1
-
-                  assert result.size==original.size
-
-                  for row in range(4):
-
-                      for i in range(4,14):
-
-                          box=(
-                              i*cw,
-                              row*ch,
-                              (i+1)*cw,
-                              (row+1)*ch
-                          )
-
-                          assert (
-                              result.crop(box).tobytes()
-                              ==original.crop(box).tobytes()
-                          ),(
-                              name,row,i
-                          )
-
-                  if result.tobytes()!=original.tobytes():
-
-                      path=directory/(name+'.png')
-
-                      result.save(
-                          path,optimize=True
-                      )
-
-                      with Image.open(path) as saved:
-
-                          assert (
-                              saved.convert('RGBA').tobytes()
-                              ==result.tobytes()
-                          )
-
-                      changed.append(name)
-
-          assert checked==512
-
-          assert len(changed)==len(set(changed))
-
-          assert 0<corrected<=512
-
-          assert changed
-
-          knight_names={
-              name
-              for name in geometry
-              if int(name.split('_')[1]) in KNIGHTS
-          }
-
-          assert len(knight_names)==12
-
-          assert len(
-              set(geometry)-knight_names
-          )==32
-
-          knight_names.update(
-              f'SL411_{b}_death'
-              for b in KNIGHTS
+          pattern=(
+              re.escape(marker)+
+              rb'[0-9a-f]{32}'
           )
 
-          assert len(knight_names)==14
+          assert re.findall(
+              pattern,source
+          )==[
+              marker+old_md5.encode('ascii')
+          ]
 
-          assert not set(changed)&knight_names
+          old=marker+old_md5.encode('ascii')
 
-          Path('/tmp/sl418-alignment.json').write_text(
-              json.dumps({
-                  'old':geometry,
-                  'new':geometry,
-                  'changed':changed,
-                  'knights':sorted(knight_names)
-              },sort_keys=True),
-              'utf8'
+          new=marker+new_md5.encode('ascii')
+
+          updated=source.replace(
+              old,new,1
           )
 
-          print(
-              'CHECKED WALK FRAMES',
-              checked
+          assert updated.replace(
+              new,old,1
+          )==source
+
+          mapper.write_bytes(updated)
+
+          old_mapping=before[
+              'knight/gameasync/mapping.js'
+          ]['sha256'][:16]
+
+          new_mapping=hashlib.sha256(
+              mapper.read_bytes()
+          ).hexdigest()[:16]
+
+          page=root/'knight/index.html'
+
+          original=page.read_text('utf8')
+
+          old=(
+              'gameasync/mapping.js?v=v4.18&h='+
+              old_mapping
           )
 
-          print(
-              'CORRECTED WALK FRAMES',
-              corrected
+          new=(
+              'gameasync/mapping.js?v=v4.18&h='+
+              new_mapping
           )
 
-          print(
-              'UNCHANGED WALK FRAMES',
-              checked-corrected
+          assert old!=new
+
+          assert original.count(old)==1
+
+          updated=original.replace(
+              old,new,1
           )
 
-          print(
-              'CHANGED SHEETS',
-              len(changed)
-          )
+          assert updated.replace(
+              new,old,1
+          )==original
 
-          print(
-              'REMAINING REFERENCE EXCESS',
-              unresolved
-          )
+          assert updated.count(new)==1
 
-          print('PASS existing image dimensions')
-          print('PASS original non-walking frames')
-          print('PASS original frame pixels')
-          print('PASS body and shadow translated together')
-          print('PASS existing average walking center')
+          page.write_text(updated,'utf8')
 
+          print('PASS existing script reference updated')
+          print('PASS existing mapping cache updated')
+          print('PASS V4.18 retained')
           PYTHON
-
-          /tmp/sl411-venv/bin/python \
-            -m py_compile \
-            /tmp/sl418-walk-fix.py
-
-          /tmp/sl411-venv/bin/python \
-            /tmp/sl418-walk-fix.py
-
-          test -s /tmp/sl418-alignment.json
-
-          rm -rf original
-
-      - name: Update existing character resource references
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          bash -euo pipefail \
-            /tmp/sl418-update-walk-resources.sh
 
       - name: Verify exact V4.18 modification scope
         shell: bash
         run: |
           set -euo pipefail
-
-          bash -euo pipefail \
-            /tmp/sl418-verify-walk-scope.sh
 
           python3 - <<'PYTHON'
           from pathlib import Path
@@ -1029,68 +587,102 @@ jobs:
               )
           )
 
-          alignment=json.loads(
-              Path('/tmp/sl418-alignment.json').read_text(
-                  'utf8'
-              )
+          after={
+              p.relative_to(root).as_posix():
+                  hashlib.sha256(
+                      p.read_bytes()
+                  ).hexdigest()
+              for p in root.rglob('*')
+              if p.is_file()
+          }
+
+          assert len(after)==6086
+
+          assert set(before)==set(after)
+
+          expected={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/mapping.js',
+              'knight/index.html'
+          }
+
+          changed={
+              name
+              for name in before
+              if before[name]['sha256']!=after[name]
+          }
+
+          assert changed==expected,sorted(
+              changed^expected
           )
 
-          changed=set(alignment['changed'])
+          for name in before:
 
-          old=alignment['old']
-          new=alignment['new']
-
-          assert old==new
-
-          assert len(old)==44
-
-          assert all(
-              int(name.split('_')[1]) in {
-                  3217,3474,3476,
-                  3221,2786,2796
-              }
-              for name in changed
-          )
-
-          for relative,record in before.items():
-
-              if relative.startswith(
-                  'knight/gameasync/Data/'
+              if name.startswith(
+                  'knight/gameasync/Graphics/'
               ):
 
-                  assert hashlib.sha256(
-                      (root/relative).read_bytes()
-                  ).hexdigest()==record['sha256'],relative
+                  assert (
+                      before[name]['sha256']==after[name]
+                  ),name
 
-              if relative.startswith(
-                  'knight/gameasync/Graphics/Characters/'
+              if name.startswith(
+                  'knight/assets/'
               ):
 
-                  name=Path(relative).stem
+                  assert (
+                      before[name]['sha256']==after[name]
+                  ),name
 
-                  if name not in changed:
+              if (
+                  name.startswith(
+                      'knight/gameasync/Data/'
+                  )
+                  and name!='knight/gameasync/Data/Scripts.rxdata'
+              ):
 
-                      assert hashlib.sha256(
-                          (root/relative).read_bytes()
-                      ).hexdigest()==record['sha256'],relative
+                  assert (
+                      before[name]['sha256']==after[name]
+                  ),name
 
-          for name in alignment['knights']:
+          protected=[
+              'index.html',
+              'knight/js/dpad.js',
+              'knight/js/drive.js',
+              'knight/js/sl-assets-v229r115.js',
+              'knight/gameasync/bitmap-map.js',
+              'knight/mkxp.js',
+              'knight/mkxp.wasm'
+          ]
 
-              relative=(
-                  'knight/gameasync/Graphics/Characters/'
-                  +name+'.png'
-              )
+          for name in protected:
 
-              assert hashlib.sha256(
-                  (root/relative).read_bytes()
-              ).hexdigest()==before[relative]['sha256'],name
+              assert name in before,name
 
-          print('PASS original Scripts.rxdata unchanged')
-          print('PASS all original game data unchanged')
-          print('PASS original 14 knight sheets')
-          print('PASS original death motions')
+              assert (
+                  before[name]['sha256']==after[name]
+              ),name
+
+          html=(root/'knight/index.html').read_text('utf8')
+
+          for marker in (
+              'SL417|NAME_READY',
+              'SL417|NAME_CLOSE',
+              'SL417|TITLE|',
+              'sl418CreationViewport'
+          ):
+
+              assert marker in html,marker
+
+          print('PASS original character graphics')
+          print('PASS original body and shadow alignment')
           print('PASS original image dimensions')
-          print('PASS only walking frames modified')
+          print('PASS original resource packs')
+          print('PASS original game data')
+          print('PASS original engine')
+          print('PASS original name input')
+          print('PASS original movement and ATK controls')
+          print('PASS 6083 unchanged files')
           print('PASS V4.18')
           PYTHON
 
