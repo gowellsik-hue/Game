@@ -40,13 +40,28 @@ jobs:
           test "$(git hash-object /tmp/sl51-original.yml)" \
             = "f1e5d53c5d25ff50ec12afdff3f9c2c3680ab929"
 
+          gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build-slknight-web.yml" \
+            -f ref=64ca416cc8bf3cac80660b4da46a78e35d1421bb \
+            --jq '.content' \
+            | base64 --decode \
+            > /tmp/sl51-previous.yml
+
+          test "$(git hash-object /tmp/sl51-previous.yml)" \
+            = "d8122501f6b26a9e49b8a623061aeb41136c6aa5"
+
           python3 - <<'PYTHON'
           from pathlib import Path
+          import re
           import textwrap
           import subprocess
 
           source=Path(
               '/tmp/sl51-original.yml'
+          ).read_text('utf8')
+
+          previous=Path(
+              '/tmp/sl51-previous.yml'
           ).read_text('utf8')
 
           wanted={
@@ -60,15 +75,13 @@ jobs:
               'Verify exact V5.1 modification scope':'verify'
           }
 
-          scripts={}
-
-          for name,key in wanted.items():
+          def extract(text,name):
 
               marker='      - name: '+name+'\n'
 
-              assert source.count(marker)==1,name
+              assert text.count(marker)==1,name
 
-              section=source.split(marker,1)[1].split(
+              section=text.split(marker,1)[1].split(
                   '\n      - name: ',1
               )[0]
 
@@ -84,21 +97,35 @@ jobs:
                   'set -euo pipefail\n'
               ),name
 
-              scripts[key]=script
+              return script
 
-          def replace_once(text,old,new):
+          scripts={
+              key:extract(source,name)
+              for name,key in wanted.items()
+          }
 
-              assert text.count(old)==1,old
+          scripts['sprite-preflight']=extract(
+              previous,
+              'Verify every required NPC SPR record'
+          )
 
-              updated=text.replace(old,new,1)
+          def replace_exact(text,old,new,count=1):
+
+              assert text.count(old)==count,(
+                  old,
+                  text.count(old),
+                  count
+              )
+
+              updated=text.replace(old,new)
 
               assert updated.replace(
-                  new,old,1
+                  new,old,count
               )==text
 
               return updated
 
-          original_sprite=scripts['sprites']
+          # Preserve the previously verified SPR correction.
 
           old=(
               "    and (int(r['id']),int(r['sub'])) in needed"
@@ -110,25 +137,49 @@ jobs:
               "    and (int(r['id']),int(r['sub'])) in needed"
           )
 
-          scripts['sprites']=replace_once(
-              original_sprite,
+          scripts['sprites']=replace_exact(
+              scripts['sprites'],
               old,
               new
           )
 
-          old="""lesson=single_list(
-            iv(maps.fetch(28),:@events).fetch(1)
+          # Correct both invalid Ruby heredoc expressions.
+
+          old=(
+              "replacement=<<~'CODE'.lines.map{\n"
+              "    |line|'      '+line\n"
+              "  }.join"
           )
 
-          raise 'Original magic lesson missing' unless
-            lesson.any?{|c|code(c)==318}
+          new=(
+              "replacement=<<~'CODE'.gsub(/^/,'      ')"
+          )
 
-          set_list(
-            events[2],
-            lesson
-          )"""
+          scripts['warehouse']=replace_exact(
+              scripts['warehouse'],
+              old,
+              new,
+              count=2
+          )
 
-          old=textwrap.dedent(old)
+          # Original item names are Marshal binary strings.
+          # Interpret the existing UTF-8 bytes without changing data.
+
+          old="item.name.to_s.match("
+
+          new=(
+              "item.name.to_s.dup."
+              "force_encoding('UTF-8').match("
+          )
+
+          scripts['warehouse']=replace_exact(
+              scripts['warehouse'],
+              old,
+              new
+          )
+
+          # Preserve the previous exclusion of the incompatible
+          # knight-only level-50 magic lesson.
 
           old=(
               "lesson=single_list(\n"
@@ -146,11 +197,17 @@ jobs:
               "puts 'PASS existing Gereng dialogue preserved'"
           )
 
-          scripts['npcs']=replace_once(
+          scripts['npcs']=replace_exact(
               scripts['npcs'],
               old,
               new
           )
+
+          # Validate all executable source blocks before restoring
+          # the large original SPR archive.
+
+          ruby_count=0
+          python_count=0
 
           for key,script in scripts.items():
 
@@ -168,33 +225,73 @@ jobs:
                   check=True
               )
 
-          sprite_script=scripts['sprites']
+              blocks=list(
+                  re.finditer(
+                      r"<<'([A-Z][A-Z0-9_]*)'\n"
+                      r"(.*?)^\1[ \t]*$",
+                      script,
+                      re.M|re.S
+                  )
+              )
 
-          marker="<<'PYTHON'\n"
+              for number,block in enumerate(blocks):
 
-          assert sprite_script.count(marker)==1
+                  tag=block.group(1)
+                  code=block.group(2)
 
-          python_source=sprite_script.split(
-              marker,1
-          )[1].rsplit(
-              '\nPYTHON',1
-          )[0]
+                  if tag.startswith('RUBY'):
 
-          compile(
-              python_source,
-              'sl51-npc-sprites',
-              'exec'
-          )
+                      target=Path(
+                          f'/tmp/sl51-syntax-{key}-{number}.rb'
+                      )
+
+                      target.write_text(
+                          code,
+                          encoding='utf8'
+                      )
+
+                      subprocess.run(
+                          ['ruby','-c',str(target)],
+                          check=True
+                      )
+
+                      ruby_count+=1
+
+                  elif tag.startswith('PY'):
+
+                      compile(
+                          code,
+                          f'sl51-{key}-{number}',
+                          'exec'
+                      )
+
+                      python_count+=1
+
+          assert ruby_count>=3,ruby_count
+          assert python_count>=4,python_count
+
+          assert scripts['warehouse'].count(
+              "replacement=<<~'CODE'.gsub(/^/,'      ')"
+          )==2
+
+          assert scripts['warehouse'].count(
+              "force_encoding('UTF-8').match("
+          )==1
+
+          assert "replacement=<<~'CODE'.lines.map{" not in \
+              scripts['warehouse']
 
           assert scripts['warehouse'].count(
               'module SL51Warehouse'
           )==1
 
-          print('PASS exact previous V5.1 source')
-          print('PASS corrected empty SPR number handling')
-          print('PASS original warehouse implementation retained')
-          print('PASS incompatible level-50 magic lesson excluded')
-          print('PASS eight workflow scripts')
+          print('PASS frozen V5.1 source identities')
+          print('PASS original SPR correction preserved')
+          print('PASS two warehouse heredoc corrections')
+          print('PASS original Korean item name encoding')
+          print('PASS all shell scripts')
+          print('PASS Ruby blocks',ruby_count)
+          print('PASS Python blocks',python_count)
           PYTHON
 
       - name: Verify V4.18 deployed baseline
@@ -247,158 +344,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import csv
-          import re
-          import hashlib
-          import zipfile
-
-          definitions={
-              98:(99,8,0),
-              100:(101,24,0),
-              237:(238,0,0),
-              940:(921,8,6),
-              463:(464,0,0),
-              1768:(1769,0,7),
-              118:(119,0,0),
-              1208:(1209,0,0)
-          }
-
-          directions=(5,7,3,1)
-
-          manifests=list(
-              Path('audit').rglob(
-                  'SPR-record-audit.csv'
-              )
-          )
-
-          assert len(manifests)==1
-
-          with manifests[0].open(
-              encoding='utf-8-sig'
-          ) as f:
-
-              rows=list(csv.DictReader(f))
-
-          assert len(rows)==158040
-
-          invalid=[
-              row for row in rows
-              if not row['id'].isdigit()
-              or not row['sub'].isdigit()
-          ]
-
-          assert len(invalid)==22,len(invalid)
-
-          required={
-              (sid,bank+d)
-              for body,(shadow,bank,frame) in definitions.items()
-              for sid in (body,shadow)
-              for d in directions
-          }
-
-          selected=[
-              row for row in rows
-              if row['pak']=='Sprite.pak'
-              and row['id'].isdigit()
-              and row['sub'].isdigit()
-              and (
-                  int(row['id']),
-                  int(row['sub'])
-              ) in required
-          ]
-
-          records={
-              (
-                  int(row['id']),
-                  int(row['sub'])
-              ):row
-              for row in selected
-          }
-
-          assert len(selected)==64
-          assert len(records)==64
-          assert set(records)==required
-
-          packs=list(
-              Path('motion-source').rglob(
-                  'name-sources-part-01.zip'
-              )
-          )
-
-          assert len(packs)==1
-
-          with zipfile.ZipFile(packs[0]) as archive:
-
-              data=archive.read(
-                  'raw/0058409-loose/TW13032701.txt'
-              )
-
-          assert hashlib.sha256(data).hexdigest()==(
-              'b967a88cd95f00034b7ca3237b470cba37341e6ecdf261f32d9be780df6b2dc6'
-          )
-
-          parts=re.split(
-              r'(?m)^#(\d+)\s',
-              data.decode('cp949','replace')
-          )
-
-          sections=dict(
-              zip(parts[1::2],parts[2::2])
-          )
-
-          verified=set()
-
-          for body,(shadow,bank,frame) in definitions.items():
-
-              section=sections[str(body)]
-
-              assert f'101.shadow({shadow})' in section
-
-              breath=re.search(
-                  r'3\.(?:breath|idle)\([^)]*\)',
-                  section,
-                  re.I
-              )
-
-              assert breath
-              assert f'{bank}.{frame}:' in breath.group()
-
-              for direction in directions:
-
-                  for sid in (body,shadow):
-
-                      key=(sid,bank+direction)
-
-                      record=records[key]
-
-                      assert record['status']=='visible'
-
-                      count=int(record['frames'])
-
-                      assert count>frame
-
-                      verified.add(key)
-
-              print(
-                  'PASS NPC',
-                  body,
-                  'shadow',
-                  shadow,
-                  'bank',
-                  bank,
-                  'frame',
-                  frame
-              )
-
-          assert verified==required
-
-          print('PASS 158040 SPR records inspected')
-          print('PASS 22 nonnumeric records excluded')
-          print('PASS all 64 required records')
-          print('PASS all eight original NPC motion definitions')
-          PYTHON
+          bash -euo pipefail \
+            /tmp/sl51-sprite-preflight.sh
 
       - name: Implement L1J personal warehouse
         shell: bash
@@ -407,6 +354,312 @@ jobs:
 
           bash -euo pipefail \
             /tmp/sl51-warehouse.sh
+
+      - name: Verify warehouse using native inventory methods
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl51-warehouse-test.rb <<'RUBY'
+          # encoding: UTF-8
+
+          require 'zlib'
+
+          ROOT='site/knight/gameasync/Data'
+
+          PRE='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+
+          rows=Marshal.load(
+            File.binread(
+              File.join(ROOT,'Scripts.rxdata')
+            )
+          )
+
+          raise 'Script count mismatch' unless
+            rows.size==137
+
+          read=lambda do |i|
+            Zlib::Inflate.inflate(
+              rows.fetch(i)[2]
+            ).force_encoding('UTF-8').gsub(
+              "\r\n","\n"
+            )
+          end
+
+          def check(result,message)
+
+            raise message unless result
+
+            puts "PASS #{message}"
+          end
+
+          def method_source(source,name)
+
+            nodes=[]
+
+            walk=lambda do |node|
+
+              if node.is_a?(
+                RubyVM::AbstractSyntaxTree::Node
+              )
+
+                if node.type==:DEFN &&
+                   node.children[0]==name.to_sym
+
+                  nodes<<node
+
+                end
+
+                node.children.each{
+                  |child|walk.call(child)
+                }
+              end
+            end
+
+            walk.call(
+              RubyVM::AbstractSyntaxTree.parse(source)
+            )
+
+            raise "Method #{name}: #{nodes.size}" unless
+              nodes.size==1
+
+            n=nodes.first
+
+            source.lines[
+              (n.first_lineno-1)..(n.last_lineno-1)
+            ].join
+          end
+
+          module RPG
+
+            class Item
+              attr_reader :id,:name
+            end
+
+            class Weapon
+              attr_reader :id,:name
+            end
+
+            class Armor
+              attr_reader :id,:name
+            end
+
+          end
+
+          class Game_Party
+            attr_reader :gold
+          end
+
+          base=read.call(19)
+          maximum=read.call(115)
+          warehouse=read.call(110)
+
+          %w[
+            initialize
+            gain_gold
+            lose_gold
+            item_number
+            weapon_number
+            armor_number
+            lose_item
+            lose_weapon
+            lose_armor
+          ].each do |name|
+
+            Game_Party.class_eval(
+              method_source(base,name)
+            )
+
+          end
+
+          %w[
+            gain_item
+            gain_weapon
+            gain_armor
+          ].each do |name|
+
+            Game_Party.class_eval(
+              method_source(maximum,name)
+            )
+
+          end
+
+          native=warehouse[
+            /^class Game_Party[ \t]*\n.*?^end[ \t]*$/m
+          ]
+
+          raise 'Native warehouse data methods missing' unless
+            native
+
+          eval(native)
+
+          runtime=File.read(
+            '/tmp/sl51-warehouse-runtime.rb',
+            encoding:'UTF-8'
+          )
+
+          RubyVM::InstructionSequence.compile(runtime)
+
+          eval(runtime)
+
+          load_db=lambda do |name|
+
+            Marshal.load(
+              File.binread(
+                File.join(
+                  ROOT,
+                  PRE+name+'.rxdata'
+                )
+              )
+            )
+
+          end
+
+          $data_items=load_db.call('Items')
+          $data_weapons=load_db.call('Weapons')
+          $data_armors=load_db.call('Armors')
+
+          $item_maximum=9999
+
+          $game_party=Game_Party.new
+
+          $game_actors={
+            1=>Struct.new(:level).new(5)
+          }
+
+          $game_switches=Hash.new(false)
+
+          $game_map=nil
+
+          p=$game_party
+
+          item=$data_items.fetch(1)
+          weapon=$data_weapons.fetch(1)
+          armor=$data_armors.fetch(1)
+
+          warehouse=SL51Warehouse
+
+          p.gain_gold(1000)
+          p.gain_item(1,100)
+          p.gain_weapon(1,3)
+          p.gain_armor(1,4)
+
+          check(
+            warehouse.move(item,30,0) &&
+            p.item_number(1)==70 &&
+            p.deposit_item_number(1)==30 &&
+            p.gold==1000,
+            'Free item deposit'
+          )
+
+          check(
+            warehouse.move(item,20,1) &&
+            p.item_number(1)==90 &&
+            p.deposit_item_number(1)==10 &&
+            p.gold==970,
+            'Stack withdrawal fee 30'
+          )
+
+          check(
+            warehouse.move(weapon,3,0) &&
+            warehouse.move(weapon,2,1) &&
+            p.weapon_number(1)==2 &&
+            p.deposit_weapon_number(1)==1 &&
+            p.gold==910,
+            'Weapon deposit and withdrawal'
+          )
+
+          check(
+            warehouse.move(armor,4,0) &&
+            warehouse.move(armor,2,1) &&
+            p.armor_number(1)==2 &&
+            p.deposit_armor_number(1)==2 &&
+            p.gold==850,
+            'Armor deposit and withdrawal'
+          )
+
+          check(
+            warehouse.move_gold(200,0) &&
+            p.gold==650 &&
+            p.deposit_gold==200,
+            'Free adena deposit'
+          )
+
+          check(
+            warehouse.move_gold(100,1) &&
+            p.gold==720 &&
+            p.deposit_gold==100,
+            'Adena withdrawal fee'
+          )
+
+          before=Marshal.dump(p)
+
+          check(
+            !warehouse.move(item,0,0) &&
+            !warehouse.move(item,-1,0) &&
+            !warehouse.move(item,999,0) &&
+            !warehouse.move(item,999,1) &&
+            Marshal.dump(p)==before,
+            'Invalid counts rejected without data loss'
+          )
+
+          p.gain_deposit_weapon(1,145)
+
+          check(
+            warehouse.slots==150,
+            'Personal warehouse capacity 150'
+          )
+
+          check(
+            !warehouse.move(weapon,1,0),
+            'Full warehouse rejects additional equipment'
+          )
+
+          check(
+            warehouse.move(item,1,0) &&
+            warehouse.slots==150,
+            'Existing stack accepts additional quantity'
+          )
+
+          $game_actors[1].level=4
+
+          check(
+            !warehouse.move(item,1,1),
+            'Level requirement'
+          )
+
+          $game_actors[1].level=5
+
+          p.lose_gold(p.gold)
+
+          before=Marshal.dump(p)
+
+          check(
+            !warehouse.move(item,1,1) &&
+            Marshal.dump(p)==before,
+            'Insufficient withdrawal fee'
+          )
+
+          restored=Marshal.load(
+            Marshal.dump(p)
+          )
+
+          check(
+            restored.deposit_item_number(1)==11 &&
+            restored.deposit_weapon_number(1)==146 &&
+            restored.deposit_armor_number(1)==2 &&
+            restored.deposit_gold==100,
+            'Existing Marshal save data preserved'
+          )
+
+          puts 'PASS native warehouse arithmetic'
+          puts 'PASS item and equipment conservation'
+          puts 'PASS no changes written by warehouse tests'
+          RUBY
+
+          ruby -c /tmp/sl51-warehouse-test.rb
+
+          ruby /tmp/sl51-warehouse-test.rb
 
       - name: Restore verified original sprite decoder
         shell: bash
