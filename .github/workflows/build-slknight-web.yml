@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Restore latest deployed V5.5
+      - name: Restore original V5.5 before failed loader modification
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
@@ -51,12 +51,17 @@ jobs:
           import json
 
           root=Path('site')
+          game=root/'knight/gameasync'
 
           before={
-              p.relative_to(root).as_posix():
-              hashlib.sha256(
-                  p.read_bytes()
-              ).hexdigest()
+              p.relative_to(root).as_posix():{
+                  'sha256':hashlib.sha256(
+                      p.read_bytes()
+                  ).hexdigest(),
+                  'md5':hashlib.md5(
+                      p.read_bytes()
+                  ).hexdigest()
+              }
               for p in root.rglob('*')
               if p.is_file()
           }
@@ -69,7 +74,11 @@ jobs:
               drive.read_bytes()
           ).hexdigest()==(
               'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
-          ),'Original tested drive.js mismatch'
+          )
+
+          assert 'slContinueBitmapLoad' not in drive.read_text(
+              'utf8'
+          )
 
           loader=root/'knight/js/sl-assets-v229r115.js'
 
@@ -77,31 +86,143 @@ jobs:
               b"var version='V5.5';"
           )==1
 
-          page=(
-              root/'knight/index.html'
+          scripts=game/'Data/Scripts.rxdata'
+
+          mapping=(
+              game/'mapping.js'
           ).read_text('utf8')
 
-          assert page.count(
-              "if(t.indexOf('SLLOAD|')===0)slLoadStage=t;"
+          assert mapping.count(
+              'Data/Scripts.rxdata?h='+
+              hashlib.md5(
+                  scripts.read_bytes()
+              ).hexdigest()
           )==1
-
-          assert 'slContinueBitmapLoad' not in page
-
-          assert 'slContinueBitmapLoad' not in drive.read_text(
-              'utf8'
-          )
 
           Path('/tmp/sl55-before.json').write_text(
               json.dumps(before,sort_keys=True),
               'utf8'
           )
 
-          print('PASS latest V5.5 baseline')
-          print('PASS original tested image loader')
-          print('PASS existing load diagnostics')
+          print('PASS original V5.5')
+          print('PASS original drive.js')
+          print('PASS failed bitmap modification excluded')
           PYTHON
 
-      - name: Correct original bitmap loading during continue
+      - name: Restore original native terrain initialization
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl55-restore.rb <<'RUBY'
+          # encoding: UTF-8
+
+          require 'zlib'
+
+          path=ARGV.fetch(0)
+
+          rows=Marshal.load(
+            File.binread(path)
+          )
+
+          raise 'Script count' unless
+            rows.size==137
+
+          before=rows.map{
+            |row|Marshal.dump(row)
+          }
+
+          ids=rows.each_index.select{
+            |i|rows[i][1].to_s=='SLNativeLayerV241'
+          }
+
+          raise 'Original renderer missing' unless
+            ids==[135]
+
+          raw=Zlib::Inflate.inflate(
+            rows[135][2]
+          )
+
+          source=raw.dup.force_encoding(
+            'UTF-8'
+          ).gsub(
+            "\r\n","\n"
+          )
+
+          raise 'Invalid encoding' unless
+            source.valid_encoding?
+
+          failed=(
+            "    sl_v241_prepare\n"+
+            "    @sl_v241_ready=true\n"+
+            "    4.times do\n"+
+            "      slti_update_terrain\n"+
+            "      sl_v241_refresh\n"+
+            "    end\n"+
+            "  end"
+          )
+
+          original=(
+            "    sl_v241_prepare\n"+
+            "    @sl_v241_ready=true\n"+
+            "    sl_v241_refresh\n"+
+            "  end"
+          )
+
+          raise 'Unexpected renderer source' unless
+            source.scan(failed).size==1
+
+          updated=source.sub(failed){
+            original
+          }
+
+          raise 'Unapproved modification' unless
+            updated.sub(original){
+              failed
+            }==source
+
+          RubyVM::InstructionSequence.compile(
+            updated
+          )
+
+          updated=updated.gsub(
+            "\n","\r\n"
+          ) if raw.include?("\r\n")
+
+          rows[135][2]=Zlib::Deflate.deflate(
+            updated.b
+          )
+
+          changed=rows.each_index.select{
+            |i|Marshal.dump(rows[i])!=before[i]
+          }
+
+          raise "Unexpected scripts #{changed.inspect}" unless
+            changed==[135]
+
+          File.binwrite(
+            path,
+            Marshal.dump(rows)
+          )
+
+          raise 'Script roundtrip' unless
+            Marshal.load(
+              File.binread(path)
+            )==rows
+
+          puts 'PASS original renderer initialization restored'
+          puts 'PASS repeated initialization removed'
+          puts 'PASS original map update retained'
+          puts 'PASS original save scripts retained'
+          puts 'PASS 136 unrelated scripts unchanged'
+          RUBY
+
+          ruby -c /tmp/sl55-restore.rb
+
+          ruby /tmp/sl55-restore.rb \
+            site/knight/gameasync/Data/Scripts.rxdata
+
+      - name: Update existing script cache references
         shell: bash
         run: |
           set -euo pipefail
@@ -109,15 +230,20 @@ jobs:
           python3 - <<'PYTHON'
           from pathlib import Path
           import hashlib
-          import re
+          import json
 
           root=Path('site')
+          game=root/'knight/gameasync'
 
-          drive=root/'knight/js/drive.js'
+          before=json.loads(
+              Path('/tmp/sl55-before.json').read_text(
+                  'utf8'
+              )
+          )
+
+          scripts=game/'Data/Scripts.rxdata'
+          mapper=game/'mapping.js'
           page=root/'knight/index.html'
-
-          original=drive.read_text('utf8')
-          original_html=page.read_text('utf8')
 
           def one(s,a,b):
 
@@ -127,483 +253,60 @@ jobs:
                   a,s.count(a)
               )
 
-              result=s.replace(a,b,1)
+              t=s.replace(a,b,1)
 
-              assert result.replace(b,a,1)==s
+              assert t.replace(b,a,1)==s
 
-              return result
+              return t
 
-          old_condition=(
-              'if (bitmap && bitmapSizeMapping[mappingKey] '
-              '&& mappingKey.indexOf("graphics/tilesets/") !== 0) {'
+          old_md5=before[
+              'knight/gameasync/Data/Scripts.rxdata'
+          ]['md5']
+
+          new_md5=hashlib.md5(
+              scripts.read_bytes()
+          ).hexdigest()
+
+          assert old_md5!=new_md5
+
+          mapping=mapper.read_text('utf8')
+
+          mapping=one(
+              mapping,
+              'Data/Scripts.rxdata?h='+old_md5,
+              'Data/Scripts.rxdata?h='+new_md5
           )
 
-          new_condition=(
-              'if (!window.slContinueBitmapLoad '
-              '&& bitmap && bitmapSizeMapping[mappingKey] '
-              '&& mappingKey.indexOf("graphics/tilesets/") !== 0) {'
-          )
+          old_mapping=before[
+              'knight/gameasync/mapping.js'
+          ]['sha256'][:16]
 
-          old_warning=(
-              "        if (bitmap) {\n"
-              "            console.warn('No sizemap for image', mappingKey);"
-          )
-
-          new_warning=(
-              "        if (bitmap && !window.slContinueBitmapLoad) {\n"
-              "            console.warn('No sizemap for image', mappingKey);"
-          )
-
-          updated=one(
-              original,
-              old_condition,
-              new_condition
-          )
-
-          updated=one(
-              updated,
-              old_warning,
-              new_warning
-          )
-
-          assert updated.replace(
-              new_warning,
-              old_warning,
-              1
-          ).replace(
-              new_condition,
-              old_condition,
-              1
-          )==original
-
-          assert original.count(
-              "Module.cwrap('reloadBitmap', 'number', ['number'])"
-          )==1
-
-          assert updated.count(
-              "Module.cwrap('reloadBitmap', 'number', ['number'])"
-          )==1
-
-          assert updated.count(
-              'reloadBitmap(bitmap);'
-          )==1
-
-          assert updated.count(
-              'window.fileAsyncCache[mappingKey] = 1;'
-          )==original.count(
-              'window.fileAsyncCache[mappingKey] = 1;'
-          )
-
-          old_stage=(
-              "    if(t.indexOf('SLLOAD|')===0)slLoadStage=t;"
-          )
-
-          new_stage=(
-              old_stage+"\n"
-              "    if(t==='SLFRAME|Scene_Load')"
-              "window.slContinueBitmapLoad=true;\n"
-              "    else if(t==='SLLOAD|SPRITESET|END'||"
-              "(t.indexOf('SLFRAME|')===0&&"
-              "t!=='SLFRAME|Scene_Map'))"
-              "window.slContinueBitmapLoad=false;"
-          )
-
-          html=one(
-              original_html,
-              old_stage,
-              new_stage
-          )
-
-          digest=hashlib.sha256(
-              updated.encode('utf8')
+          new_mapping=hashlib.sha256(
+              mapping.encode('utf8')
           ).hexdigest()[:16]
 
-          pattern=re.compile(
-              r'(?<=src=")js/drive\.js(?:\?[^"]*)?(?=")'
-          )
-
-          hits=list(
-              pattern.finditer(html)
-          )
-
-          assert len(hits)==1,len(hits)
-
-          old_url=hits[0].group(0)
-
-          new_url=(
-              'js/drive.js?v=v5.5&h='+
-              digest
-          )
+          html=page.read_text('utf8')
 
           html=one(
               html,
-              old_url,
-              new_url
+              'gameasync/mapping.js?v=v5.5&h='+
+              old_mapping,
+              'gameasync/mapping.js?v=v5.5&h='+
+              new_mapping
           )
 
-          assert html.replace(
-              new_url,
-              old_url,
-              1
-          ).replace(
-              new_stage,
-              old_stage,
-              1
-          )==original_html
-
-          scripts=re.findall(
-              r'<script>(.*?)</script>',
-              html,
-              re.S
-          )
-
-          handlers=[
-              s for s in scripts
-              if 'slContinueBitmapLoad' in s
-          ]
-
-          assert len(handlers)==1
-
-          Path(
-              '/tmp/sl55-load-handler.js'
-          ).write_text(
-              handlers[0],
-              'utf8'
-          )
-
-          Path(
-              '/tmp/sl55-original-drive.js'
-          ).write_text(
-              original,
-              'utf8'
-          )
-
-          drive.write_text(
-              updated,
-              'utf8'
+          mapper.write_text(
+              mapping,'utf8'
           )
 
           page.write_text(
-              html,
-              'utf8'
+              html,'utf8'
           )
 
-          print('PASS original image loading function retained')
-          print('PASS direct original bitmap loading during continue')
-          print('PASS original dummy bitmap path retained outside continue')
-          print('PASS original save handling unchanged')
-          print('PASS exact drive.js cache reference')
+          print('PASS exact script checksum')
+          print('PASS exact mapping checksum')
+          print('PASS V5.5 retained')
           PYTHON
-
-          node --check site/knight/js/drive.js
-
-          node --check /tmp/sl55-load-handler.js
-
-      - name: Verify original loader execution paths
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          node <<'NODE'
-          const assert=require('node:assert/strict');
-          const vm=require('node:vm');
-          const fs=require('node:fs');
-
-          const original=fs.readFileSync(
-            '/tmp/sl55-original-drive.js',
-            'utf8'
-          );
-
-          const modified=fs.readFileSync(
-            'site/knight/js/drive.js',
-            'utf8'
-          );
-
-          const handler=fs.readFileSync(
-            '/tmp/sl55-load-handler.js',
-            'utf8'
-          );
-
-          function environment(source){
-
-            let steps=[];
-
-            const el={
-              style:{},
-              getContext:()=>({
-                drawImage(){}
-              }),
-              toDataURL:()=> 'dummy'
-            };
-
-            const c={
-              console:{
-                log(){},
-                error(){},
-                warn(){}
-              },
-
-              document:{
-                createElement:()=>el,
-                getElementById:()=>el
-              },
-
-              Audio:function(){},
-
-              addEventListener(){},
-
-              setTimeout,
-              clearTimeout,
-              Uint8Array,
-
-              FS:{
-                createPreloadedFile(
-                  dir,file,data,r,w,ok
-                ){
-                  steps.push(
-                    typeof data==='string'
-                      ?'dummy'
-                      :'real'
-                  );
-                  ok();
-                }
-              },
-
-              Module:{
-                cwrap(){
-                  return n=>{
-                    steps.push('reload:'+n);
-                  };
-                }
-              },
-
-              Image:class {
-                set src(v){
-                  steps.push('image');
-                  this.onload();
-                }
-              },
-
-              mapping:{
-                'graphics/characters/test':
-                  'Graphics/Characters/Test.png?h=1',
-
-                'graphics/tilesets/test':
-                  'Graphics/Tilesets/Test.png?h=1',
-
-                'data/test':
-                  'Data/Test.rxdata?h=1'
-              },
-
-              bitmapSizeMapping:{
-                'graphics/characters/test':[
-                  32,32,
-                  'data:image/png;base64,foo'
-                ],
-
-                'graphics/tilesets/test':[
-                  32,32,
-                  'data:image/png;base64,foo'
-                ]
-              }
-            };
-
-            c.window=c;
-
-            vm.createContext(c);
-
-            vm.runInContext(
-              handler,c
-            );
-
-            vm.runInContext(
-              source,c
-            );
-
-            c.getLazyAsset=(
-              url,file,cb
-            )=>{
-              steps.push('fetch');
-
-              cb(
-                new Uint8Array([1,2,3])
-              );
-            };
-
-            c.fileLoadedAsync=()=>{};
-
-            const scene=t=>{
-              c.console.log(t);
-            };
-
-            const request=(file,bitmap)=>{
-
-              steps.length=0;
-
-              c.loadFileAsync(
-                file,
-                bitmap,
-                ()=>steps.push('callback')
-              );
-
-              return steps.slice();
-            };
-
-            return {
-              scene,
-              request
-            };
-          }
-
-          const dummy=[
-            'image',
-            'dummy',
-            'callback',
-            'fetch',
-            'real',
-            'reload:123'
-          ];
-
-          const direct=[
-            'fetch',
-            'real',
-            'callback'
-          ];
-
-          const file='Graphics/Characters/Test.png';
-
-          let e=environment(original);
-
-          e.scene('SLFRAME|Scene_Load');
-
-          e.scene('SLFRAME|Scene_Map');
-
-          e.scene('SLLOAD|SPRITESET|BEGIN');
-
-          assert.deepEqual(
-            e.request(file,123),
-            dummy
-          );
-
-          console.log(
-            'PASS original delayed bitmap replacement reproduced'
-          );
-
-          e=environment(modified);
-
-          e.scene('SLFRAME|Scene_Title');
-
-          assert.deepEqual(
-            e.request(file,123),
-            dummy
-          );
-
-          console.log(
-            'PASS original title loading'
-          );
-
-          e=environment(modified);
-
-          e.scene('SLFRAME|Scene_Load');
-
-          assert.deepEqual(
-            e.request(file,123),
-            direct
-          );
-
-          assert.deepEqual(
-            e.request(file,123),
-            ['callback']
-          );
-
-          console.log(
-            'PASS continue preview and cached file'
-          );
-
-          e=environment(modified);
-
-          e.scene('SLFRAME|Scene_Load');
-
-          e.scene('SLFRAME|Scene_Map');
-
-          e.scene('SLLOAD|SPRITESET|BEGIN');
-
-          assert.deepEqual(
-            e.request(file,123),
-            direct
-          );
-
-          console.log(
-            'PASS actual image installed before continue callback'
-          );
-
-          e=environment(modified);
-
-          e.scene('SLFRAME|Scene_Load');
-
-          e.scene('SLFRAME|Scene_Map');
-
-          e.scene('SLLOAD|SPRITESET|END');
-
-          assert.deepEqual(
-            e.request(file,123),
-            dummy
-          );
-
-          console.log(
-            'PASS original loading restored after sprite initialization'
-          );
-
-          e=environment(modified);
-
-          e.scene('SLFRAME|Scene_Load');
-
-          e.scene('SLFRAME|Scene_Title');
-
-          e.scene('SLFRAME|Scene_Map');
-
-          assert.deepEqual(
-            e.request(file,123),
-            dummy
-          );
-
-          console.log(
-            'PASS cancel and new game'
-          );
-
-          for(const load of [false,true]){
-
-            e=environment(modified);
-
-            if(load){
-              e.scene('SLFRAME|Scene_Load');
-            }
-
-            assert.deepEqual(
-              e.request(
-                'Graphics/Tilesets/Test.png',
-                123
-              ),
-              direct
-            );
-
-            assert.deepEqual(
-              e.request(
-                'Data/Test.rxdata',
-                false
-              ),
-              direct
-            );
-          }
-
-          console.log(
-            'PASS original tileset and data loading'
-          );
-
-          console.log(
-            'PASS all loader execution-path simulations'
-          );
-          NODE
 
       - name: Verify exact V5.5 modification scope
         shell: bash
@@ -614,9 +317,9 @@ jobs:
           from pathlib import Path
           import hashlib
           import json
-          import re
 
           root=Path('site')
+          game=root/'knight/gameasync'
 
           before=json.loads(
               Path('/tmp/sl55-before.json').read_text(
@@ -634,20 +337,20 @@ jobs:
           }
 
           assert len(before)==6095
-
           assert len(after)==6095
 
           assert set(before)==set(after)
 
+          expected={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/mapping.js',
+              'knight/index.html'
+          }
+
           changed={
               name
               for name in before
-              if before[name]!=after[name]
-          }
-
-          expected={
-              'knight/js/drive.js',
-              'knight/index.html'
+              if before[name]['sha256']!=after[name]
           }
 
           assert changed==expected,sorted(
@@ -658,7 +361,6 @@ jobs:
 
           protected=[
               'index.html',
-              'knight/gameasync/Data/Scripts.rxdata',
               'knight/gameasync/Data/'+prefix+'Map007.rxdata',
               'knight/gameasync/Data/'+prefix+'Map047.rxdata',
               'knight/gameasync/Data/'+prefix+'Items.rxdata',
@@ -666,11 +368,11 @@ jobs:
               'knight/gameasync/Graphics/Icons/와퍼.png',
               'knight/gameasync/Graphics/Windowskins/스킨.png',
               'knight/gameasync/Graphics/Windowskins/SLInventory.png',
-              'knight/gameasync/mapping.js',
               'knight/gameasync/bitmap-map.js',
               'knight/assets/shared-v229r115.pack',
               'knight/js/sl-assets-v229r115.js',
               'knight/js/dpad.js',
+              'knight/js/drive.js',
               'knight/mkxp.js',
               'knight/mkxp.wasm'
           ]
@@ -679,68 +381,74 @@ jobs:
 
               assert name in before,name
 
-              assert before[name]==after[name],name
+              assert before[name]['sha256']==after[name],name
 
           for name in before:
 
-              if name.startswith(
-                  'knight/gameasync/'
-              ):
+              if name not in expected:
 
-                  assert before[name]==after[name],name
+                  assert before[name]['sha256']==after[name],name
 
-              if name.startswith(
-                  'knight/assets/'
-              ):
+          scripts=game/'Data/Scripts.rxdata'
 
-                  assert before[name]==after[name],name
+          digest=hashlib.md5(
+              scripts.read_bytes()
+          ).hexdigest()
+
+          mapping=(
+              game/'mapping.js'
+          ).read_text('utf8')
+
+          assert mapping.count(
+              'Data/Scripts.rxdata?h='+digest
+          )==1
+
+          mapper=game/'mapping.js'
+
+          mapping_hash=hashlib.sha256(
+              mapper.read_bytes()
+          ).hexdigest()[:16]
 
           page=(
               root/'knight/index.html'
           ).read_text('utf8')
 
-          drive=root/'knight/js/drive.js'
-
-          digest=hashlib.sha256(
-              drive.read_bytes()
-          ).hexdigest()[:16]
-
           assert page.count(
-              'js/drive.js?v=v5.5&h='+digest
+              'gameasync/mapping.js?v=v5.5&h='+
+              mapping_hash
           )==1
 
-          assert page.count(
-              "window.slContinueBitmapLoad=true;"
+          assert 'slContinueBitmapLoad' not in page
+
+          loader=(
+              root/'knight/js/sl-assets-v229r115.js'
+          ).read_text('utf8')
+
+          assert loader.count(
+              "var version='V5.5';"
           )==1
 
-          assert page.count(
-              "window.slContinueBitmapLoad=false;"
-          )==1
-
-          assert 'SLLOAD|SPRITESET|END' in page
-
-          assert 'slLoadStage' in page
-
-          assert 'V5.5' in page
-
-          print('PASS original save data format unchanged')
-          print('PASS original Ruby scripts unchanged')
-          print('PASS original character creation unchanged')
-          print('PASS original elf wafer unchanged')
-          print('PASS original inventory and windowskins unchanged')
-          print('PASS original hotbar unchanged')
-          print('PASS original warehouse unchanged')
-          print('PASS original maps and collision unchanged')
-          print('PASS original monsters unchanged')
-          print('PASS original resource packs unchanged')
-          print('PASS original WASM engine unchanged')
-          print('PASS original error diagnostics retained')
-          print('PASS exactly two files modified')
-          print('PASS 6093 original files unchanged')
+          print('PASS original character creation')
+          print('PASS original save handling')
+          print('PASS original elf wafer')
+          print('PASS original hotbar')
+          print('PASS original inventory')
+          print('PASS original windowskins')
+          print('PASS original warehouse')
+          print('PASS original map collision')
+          print('PASS original NPC and monster data')
+          print('PASS original image loader')
+          print('PASS original WASM engine')
+          print('PASS exactly three modified files')
+          print('PASS 6092 original files unchanged')
           print('PASS V5.5 static verification')
           PYTHON
 
-          node --check site/knight/js/drive.js
+          node --check \
+            site/knight/gameasync/mapping.js
+
+          node --check \
+            site/knight/js/drive.js
 
       - name: Upload V5.5 candidate
         uses: actions/upload-pages-artifact@v5
