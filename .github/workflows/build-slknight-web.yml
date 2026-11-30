@@ -21,54 +21,49 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+
     steps:
-      - name: Restore V5.5 original save resources
+      - name: Restore V5.6 deployed resources
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46271101857
+          run-id: 46281035973
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify original resources
+      - name: Verify original V5.6
         shell: bash
         run: |
           set -euo pipefail
 
-          test -s baseline/artifact.tar
           mkdir -p site
           tar -xf baseline/artifact.tar -C site
           rm -rf baseline
 
-          python3 - <<'PY'
+          python3 - <<'PYTHON'
           from pathlib import Path
           import hashlib,json
 
           root=Path('site')
+          p=root/'knight/gameasync/Data/Scripts.rxdata'
 
-          before={
-              p.relative_to(root).as_posix():
-              hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in root.rglob('*')
-              if p.is_file()
+          files={
+              f.relative_to(root).as_posix():
+              hashlib.sha256(f.read_bytes()).hexdigest()
+              for f in root.rglob('*')
+              if f.is_file()
           }
 
-          assert len(before)==6095
+          assert len(files)==6095
 
-          assert before['knight/js/drive.js']==(
-              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
-          )
-
-          assert "var version='V5.5';" in (
+          assert "var version='V5.6';" in (
               root/'knight/js/sl-assets-v229r115.js'
           ).read_text('utf8')
 
-          assert (
-              root/'knight/gameasync/Graphics/Windowskins/SLInventory.png'
-          ).is_file()
-
-          p=root/'knight/gameasync/Data/Scripts.rxdata'
+          assert files['knight/js/drive.js']==(
+              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
+          )
 
           md5=hashlib.md5(p.read_bytes()).hexdigest()
 
@@ -79,356 +74,201 @@ jobs:
           )==1
 
           Path('/tmp/sl56-before.json').write_text(
-              json.dumps(before)
+              json.dumps(files),'utf8'
           )
 
-          Path('/tmp/sl56-md5').write_text(md5)
-          PY
+          Path('/tmp/sl56-md5').write_text(
+              md5,'ascii'
+          )
+          PYTHON
 
-      - name: Restore original save format with five slots
+      - name: Load actual saved map before rendering
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl56.rb <<'RUBY'
+          cat > /tmp/sl56_patch.rb <<'RUBY'
           # encoding: UTF-8
 
           require 'zlib'
-          require 'digest'
 
           path=ARGV.fetch(0)
+          rows=Marshal.load(File.binread(path))
 
-          rows=Marshal.load(
-            File.binread(path)
-          )
-
-          raise 'Script count' unless rows.size==137
+          raise 'Unexpected scripts' unless rows.size==137
 
           before=rows.map{|r|Marshal.dump(r)}
 
-          raw=->(i){
-            Zlib::Inflate.inflate(rows[i][2])
+          raw=rows.map{
+            |r|Zlib::Inflate.inflate(r[2])
           }
 
-          hashes={
-            32=>'fa2b80b6b31c1ac4a7a31d24c2ae5d5e6731db70f6332803cba13a94346b1477',
-            51=>'897530c22b4dc7d94d3e5f283561cb669a282dc1fbae144498af1042e1d4dbff',
-            85=>'3ba26aa31d275af8eb95884f09a6de01a6177d13322f7d4e904072e06a57b821',
-            86=>'5d2c7d96956e2fe3ad9a2f88897aaeec2c1d7e6ded39c37eb0bb614238c95b0a',
-            87=>'aee66a2695dd198d00077512e8e6acb51c223c13051550009bd1b8f94709253e',
-            97=>'2da77cae6f97dbfc46e2183c7491ab353a5c6ae40e268d0e0630c835a0c7fcd4',
-            119=>'2df354ca915eb549c2ecab654b5e48a57244aa228df377fe5016b3341fb34251',
-            135=>'bfa846a424d2b327501897c8e0938ff29b38de4d845b878fb4967809775e8ef7'
+          src=raw.map{
+            |s|s.dup.force_encoding('UTF-8').gsub("\r\n","\n")
           }
 
-          hashes.each do |i,h|
-            raise "Original script #{i}" unless
-              Digest::SHA256.hexdigest(raw.call(i))==h
+          raise 'Encoding' unless src.all?(&:valid_encoding?)
+
+          def one(s,a,b)
+            raise "Expected one anchor: #{a.inspect}" unless
+              s.scan(a).size==1
+            s.sub(a){b}
           end
 
-          original=[51,76,85,86,87,113].to_h{
-            |i|[i,raw.call(i).force_encoding('UTF-8')]
-          }
-
-          raise 'Encoding' unless
-            original.values.all?(&:valid_encoding?)
-
-          src=original.transform_values{
-            |s|s.gsub("\r\n","\n")
-          }
-
-          records=src[86].scan(
-            /Marshal\.dump\(([^\n]+), file\)/
-          ).flatten.map(&:strip)
-
-          party_pos=records.index('$game_party')
-          map_pos=records.index('$game_map')
-
-          raise 'Original save records' unless
-            records.size==12 &&
-            records.first=='characters' &&
-            records.include?('$game_screen') &&
-            party_pos &&
-            map_pos &&
-            party_pos>0 &&
-            party_pos<map_pos &&
-            src[87].scan('Marshal.load(file)').size==12
-
-          raise 'Map restore' unless
-            src[87].include?(
-              '$game_map           = Marshal.load(file)'
+          setup=src.select{
+            |s|s.match?(/^class Game_Map\b/)
+          }.flat_map{
+            |s|s.scan(
+              /^  def setup\(map_id\)[^\n]*\n.*?^  end[ \t]*$/m
             )
+          }
 
-          raise 'Save screen wrapper' unless
+          reads=setup.flat_map{
+            |s|s.scan(
+              /^[ \t]*@map[ \t]*=[ \t]*(load_data\([^\n]+\))[ \t]*$/
+            ).flatten
+          }
+
+          raise 'Original Game_Map loader' unless reads.size==1
+
+          expr=reads.first
+
+          pat=/\Aload_data\(\s*(?:sprintf|format)\(\s*(['"])([^'"\n]*Map%03d\.rxdata)\1\s*,\s*(@map_id|map_id)\s*\)\s*\)\z/
+
+          m=expr.match(pat)
+
+          raise "Unsupported original map expression: #{expr}" unless m
+
+          read_expr=expr.sub(
+            /(?<![\w.@])(?:@map_id|map_id)\b(?=\s*\)\s*\)\z)/
+          ){'$game_map.map_id'}
+
+          raise 'Map ID expression' unless read_expr!=expr
+
+          window=one(
+            src[51],
+            ', :legacy_format',
+            ''
+          )
+
+          window=one(
+            window,
+            /^    @legacy_format = false\n/,
+            ''
+          )
+
+          legacy=/^[ \t]*if header\.is_a\?\(Hash\) && header\[:sl_save\] == 56\n.*?^([ \t]*)elsif header\.is_a\?\(Array\)\n/m
+
+          m=window.match(legacy)
+
+          raise 'Unexpected legacy preview' unless m
+
+          window=one(
+            window,
+            legacy,
+            m[1]+"if header.is_a?(Array)\n"
+          )
+
+          legacy_name=/^([ \t]*)@name = @legacy_format \?\n[ \t]*"[^"\n]*" : ("[^"\n]*")\n/
+
+          m=window.match(legacy_name)
+
+          raise 'Unexpected legacy name' unless m
+
+          window=one(
+            window,
+            legacy_name,
+            m[1]+"@name = "+m[2]+"\n"
+          )
+
+          guard=/^  def on_decision\(filename\)\n    if @savefile_windows\[@file_index\]\.legacy_format\n      @help_window\.set_text\("[^"\n]*"\)\n      return\n    end\n/
+
+          save=one(
+            src[86],
+            guard,
+            "  def on_decision(filename)\n"
+          )
+
+          load_scene=one(
+            src[87],
+            guard,
+            "  def on_decision(filename)\n"
+          )
+
+          raise 'Original map record' unless
+            load_scene.scan(
+              '$game_map           = Marshal.load(file)'
+            ).size==1
+
+          player="    $game_player        = Marshal.load(file)\n"
+
+          raise 'Original last record' unless
+            load_scene.scan(player).size==1 &&
+            load_scene.scan(
+              /^[ \t]*.*Marshal\.load\(file\).*$/
+            ).last.strip==player.strip
+
+          statement=(
+            '    $game_map.instance_variable_set(:@map, '+
+            read_expr+
+            ")\n"
+          )
+
+          load_scene=one(
+            load_scene,
+            player,
+            player+statement
+          )
+
+          load_scene=one(
+            load_scene,
+            /^[ \t]*\$game_map\.setup\(\$game_map\.map_id\)[ \t]*\n/,
+            ''
+          )
+
+          raise 'Original save stream changed' unless
+            save.scan(
+              /Marshal\.dump\([^\n]+, file\)/
+            )==src[86].scan(
+              /Marshal\.dump\([^\n]+, file\)/
+            ) &&
+            save.scan(
+              /Marshal\.dump\([^\n]+, file\)/
+            ).size==12
+
+          raise 'Original load stream changed' unless
+            load_scene.scan(
+              /^[ \t]*.*Marshal\.load\(file\).*$/
+            )==src[87].scan(
+              /^[ \t]*.*Marshal\.load\(file\).*$/
+            ) &&
+            load_scene.scan(
+              'Marshal.load(file)'
+            ).size==12
+
+          raise 'Legacy behavior retained' if
+            [window,save,load_scene].any?{
+              |s|s.include?('legacy_format') ||
+              s.include?(':sl_save')
+            }
+
+          raise 'Save wrapper changed' unless
             src[113].include?('class Scene_Save') &&
             src[113].include?('create_spriteset') &&
             src[113].include?('dispose_spriteset')
 
-          raise 'Save window array' unless
-            src[85].include?('@savefile_windows')
+          {
+            51=>window,
+            86=>save,
+            87=>load_scene
+          }.each do |i,s|
 
-          def one(s,a,b)
-            raise "Anchor #{a.inspect}" unless
-              s.scan(a).size==1
-
-            s.sub(a){b}
-          end
-
-          def put(rows,i,original,s)
             RubyVM::InstructionSequence.compile(s)
 
             s=s.gsub("\n","\r\n") if
-              original[i].include?("\r\n")
+              raw[i].include?("\r\n")
 
             rows[i][2]=Zlib::Deflate.deflate(s.b)
-          end
-
-          window=<<'SRC'
-          class Window_SaveFile < Window_Base
-
-            attr_reader :filename, :selected, :legacy_format
-
-            def initialize(file_index, filename)
-
-              super(80, 84 + file_index * 88, 640, 80)
-
-              self.windowskin = RPG::Cache.windowskin('SLInventory')
-
-              self.contents = Bitmap.new(
-                width - 32,
-                height - 32
-              )
-
-              self.contents.font.size = 18
-
-              @file_index = file_index
-              @filename = filename
-              @file_exist = FileTest.exist?(filename)
-
-              @legacy_format = false
-              @name = "빈 슬롯"
-              @date = ''
-
-              if @file_exist
-
-                @name = "기존 저장"
-
-                begin
-
-                  File.open(filename, 'rb') do |file|
-
-                    @date = file.mtime.strftime(
-                      '%Y-%m-%d %H:%M:%S'
-                    )
-
-                    header = Marshal.load(file)
-
-                    if header.is_a?(Hash) && header[:sl_save] == 56
-
-                      @legacy_format = true
-
-                      @name = header[:name].to_s + " [구형식]"
-
-                      @date = Time.at(
-                        header[:saved_at]
-                      ).strftime('%Y-%m-%d %H:%M:%S')
-
-                    elsif header.is_a?(Array)
-
-                      party = nil
-
-                      __PARTY_POSITION__.times {
-                        party = Marshal.load(file)
-                      }
-
-                      actor = party.actors[0]
-
-                      @name = actor.name.to_s if actor
-
-                    end
-
-                  end
-
-                rescue StandardError
-
-                  @name = @legacy_format ?
-                    "구형식 저장" : "기존 저장"
-
-                end
-
-              end
-
-              @selected = false
-
-              refresh
-
-            end
-
-            def refresh
-
-              contents.clear
-
-              contents.font.color = normal_color
-
-              contents.draw_text(
-                4, 8, 48, 32,
-                sprintf('%02d', @file_index + 1)
-              )
-
-              contents.draw_text(
-                60, 8, 272, 32,
-                @name
-              )
-
-              contents.draw_text(
-                340, 8, 264, 32,
-                @date, 2
-              )
-
-            end
-
-            def selected=(selected)
-
-              @selected = selected
-
-              update_cursor_rect
-
-            end
-
-            def update_cursor_rect
-
-              if @selected
-
-                cursor_rect.set(
-                  0, 0,
-                  width - 32,
-                  height - 32
-                )
-
-              else
-
-                cursor_rect.empty
-
-              end
-
-            end
-
-          end
-          SRC
-
-          raise 'Window class' unless
-            src[51].include?(
-              'class Window_SaveFile < Window_Base'
-            )
-
-          put(
-            rows,51,original,
-            window.sub(
-              '__PARTY_POSITION__',
-              party_pos.to_s
-            )
-          )
-
-          put(
-            rows,76,original,
-            one(
-              src[76],
-              'for i in 0..0',
-              'for i in 0..4'
-            )
-          )
-
-          s=one(
-            src[85],
-            'for i in 0..0',
-            'for i in 0..4'
-          )
-
-          s=one(
-            s,
-            '    @help_window = Window_Help.new',
-            "    @help_window = Window_Help.new\n"+
-            "    @help_window.x = 80\n"+
-            "    @help_window.y = 12\n"+
-            "    @help_window.windowskin = RPG::Cache.windowskin('SLInventory')"
-          )
-
-          s=one(
-            s,
-            '    @file_index = $game_temp.last_file_index',
-            '    @file_index = $game_temp.last_file_index.to_i % 5'
-          )
-
-          s=one(
-            s,
-            '@file_index < 0',
-            '@file_index < 4'
-          )
-
-          raise 'Slot movement' unless
-            s.scan('(@file_index + 1) % 1').size==2
-
-          s=s.sub('(@file_index + 1) % 1'){
-            '(@file_index + 1) % 5'
-          }
-
-          s=one(
-            s,
-            '(@file_index + 1) % 1',
-            '(@file_index - 1) % 5'
-          )
-
-          put(rows,85,original,s)
-
-          guard=<<'SRC'
-            def on_decision(filename)
-              if @savefile_windows[@file_index].legacy_format
-                @help_window.set_text("구형식 저장 파일은 보존됩니다.")
-                return
-              end
-          SRC
-
-          [86,87].each do |i|
-
-            s=src[i]
-
-            s=one(
-              s,
-              'for i in 0..0',
-              'for i in 0..4'
-            ) if i==87
-
-            s=one(
-              s,
-              /super\("[^"\n]+"\)/,
-              i==86 ? 'super("저장하기")' : 'super("이어하기")'
-            )
-
-            s=one(
-              s,
-              "  def on_decision(filename)\n",
-              guard
-            )
-
-            put(rows,i,original,s)
-
-          end
-
-          [86,87].each do |i|
-
-            method=i==86 ?
-              'write_save_data' : 'read_save_data'
-
-            pattern=/^  def #{method}\b.*?^  end\s*$/m
-
-            updated=raw.call(i).force_encoding(
-              'UTF-8'
-            ).gsub("\r\n","\n")
-
-            raise "Original #{method} altered" unless
-              src[i].scan(pattern).size==1 &&
-              updated.scan(pattern).size==1 &&
-              src[i][pattern]==updated[pattern]
 
           end
 
@@ -436,203 +276,113 @@ jobs:
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise "Unexpected scope #{changed.inspect}" unless
-            changed==[51,76,85,86,87]
+          raise 'Unexpected script change' unless
+            changed==[51,86,87]
 
           File.binwrite(
             path,
             Marshal.dump(rows)
           )
 
-          raise 'Script roundtrip' unless
-            Marshal.load(
-              File.binread(path)
-            )==rows
+          raise 'Script archive mismatch' unless
+            Marshal.load(File.binread(path))==rows
 
-          puts "Changed scripts: #{changed.inspect}"
-          puts "Original save record count: #{records.size}"
+          puts 'Original: '+expr
+          puts 'New: '+statement.strip
+          puts 'Changed: '+changed.inspect
           RUBY
 
-          ruby -c /tmp/sl56.rb
+          ruby -c /tmp/sl56_patch.rb
 
-          ruby /tmp/sl56.rb \
+          ruby /tmp/sl56_patch.rb \
             site/knight/gameasync/Data/Scripts.rxdata
 
-      - name: Update original cache references and verify V5.6
+      - name: Update cache and verify only approved files
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
+          python3 - <<'PYTHON'
           from pathlib import Path
-          import hashlib,json,re
+          import hashlib,re,json
 
           root=Path('site')
-          game=root/'knight/gameasync'
+          p=root/'knight/gameasync/Data/Scripts.rxdata'
+          mapper=p.parent.parent/'mapping.js'
+          page=root/'knight/index.html'
 
           before=json.loads(
-              Path('/tmp/sl56-before.json').read_text()
+              Path('/tmp/sl56-before.json').read_text('utf8')
           )
 
-          def sha(b):
-              return hashlib.sha256(b).hexdigest()
+          old=Path('/tmp/sl56-md5').read_text('ascii')
 
-          def one(s,a,b):
-              assert s.count(a)==1,(a,s.count(a))
-              return s.replace(a,b,1)
-
-          scripts=game/'Data/Scripts.rxdata'
-          mapper=game/'mapping.js'
-
-          loader=root/'knight/js/sl-assets-v229r115.js'
-          drive=root/'knight/js/drive.js'
-
-          page=root/'knight/index.html'
-          landing=root/'index.html'
-
-          old_md5=Path('/tmp/sl56-md5').read_text()
-
-          new_md5=hashlib.md5(
-              scripts.read_bytes()
+          new=hashlib.md5(
+              p.read_bytes()
           ).hexdigest()
 
-          assert old_md5!=new_md5
+          assert old!=new
 
-          mapping=one(
-              mapper.read_text('utf8'),
-              'Data/Scripts.rxdata?h='+old_md5,
-              'Data/Scripts.rxdata?h='+new_md5
-          )
+          m=mapper.read_text('utf8')
 
-          loader_text=loader.read_text('utf8').replace(
-              'V5.5','V5.6'
-          ).replace(
-              'v5.5','v5.6'
-          )
-
-          assert loader_text.count(
-              "var version='V5.6';"
+          assert m.count(
+              'Data/Scripts.rxdata?h='+old
           )==1
 
-          html=page.read_text('utf8')
-
-          for p,url,content in [
-              (mapper,'gameasync/mapping.js',mapping),
-              (loader,'js/sl-assets-v229r115.js',loader_text)
-          ]:
-
-              old_hash=before[
-                  p.relative_to(root).as_posix()
-              ][:16]
-
-              hits=list(
-                  re.finditer(
-                      re.escape(url)+
-                      r'\?v=([vV])5\.5&h='+old_hash,
-                      html
-                  )
-              )
-
-              assert len(hits)==1,url
-
-              html=one(
-                  html,
-                  hits[0].group(0),
-                  url+'?v='+hits[0].group(1)+
-                  '5.6&h='+sha(content.encode('utf8'))[:16]
-              )
-
-          hits=re.findall(
-              r'(?<=src=")js/drive\.js(?:\?[^"]*)?(?=")',
-              html
+          m=m.replace(
+              'Data/Scripts.rxdata?h='+old,
+              'Data/Scripts.rxdata?h='+new,
+              1
           )
 
-          assert len(hits)==1
+          mapper.write_text(m,'utf8')
 
-          html=one(
-              html,
-              hits[0],
-              'js/drive.js?v=v5.6&h='+
-              sha(drive.read_bytes())[:16]
+          old_hash=before[
+              mapper.relative_to(root).as_posix()
+          ][:16]
+
+          new_hash=hashlib.sha256(
+              mapper.read_bytes()
+          ).hexdigest()[:16]
+
+          s=page.read_text('utf8')
+
+          pattern=(
+              r'(gameasync/mapping\.js\?v=[vV]5\.6&h=)'
+              +old_hash
           )
 
-          html=html.replace(
-              'V5.5','V5.6'
-          ).replace(
-              'v5.5','v5.6'
+          s,n=re.subn(
+              pattern,
+              lambda m:m[1]+new_hash,
+              s
           )
 
-          top=landing.read_text('utf8').replace(
-              'V5.5','V5.6'
-          ).replace(
-              'v5.5','v5.6'
-          )
+          assert n==1
 
-          for p,s in [
-              (mapper,mapping),
-              (loader,loader_text),
-              (page,html),
-              (landing,top)
-          ]:
-
-              p.write_text(s,'utf8')
+          page.write_text(s,'utf8')
 
           after={
-              p.relative_to(root).as_posix():
-              sha(p.read_bytes())
-              for p in root.rglob('*')
-              if p.is_file()
+              f.relative_to(root).as_posix():
+              hashlib.sha256(f.read_bytes()).hexdigest()
+              for f in root.rglob('*')
+              if f.is_file()
           }
 
-          assert len(after)==6095
+          assert len(before)==len(after)==6095
           assert set(before)==set(after)
 
-          expected={
-              'index.html',
-              'knight/index.html',
-              'knight/gameasync/Data/Scripts.rxdata',
-              'knight/gameasync/mapping.js',
-              'knight/js/sl-assets-v229r115.js'
-          }
-
-          changed={
+          assert {
               k for k in before
               if before[k]!=after[k]
+          }=={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/mapping.js',
+              'knight/index.html'
           }
-
-          assert changed==expected,sorted(
-              changed^expected
-          )
-
-          assert after['knight/js/drive.js']==(
-              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
-          )
-
-          assert mapper.read_text('utf8').count(
-              'Data/Scripts.rxdata?h='+new_md5
-          )==1
-
-          for p,url in [
-              (mapper,'gameasync/mapping.js'),
-              (loader,'js/sl-assets-v229r115.js'),
-              (drive,'js/drive.js')
-          ]:
-
-              digest=sha(p.read_bytes())[:16]
-
-              assert any(
-                  url+'?v='+v+'5.6&h='+digest in html
-                  for v in ['v','V']
-              ),url
-
-          print('Static scope: 5 changed files, 6090 unchanged files')
-          PY
+          PYTHON
 
           node --check site/knight/gameasync/mapping.js
-
-          node --check site/knight/js/sl-assets-v229r115.js
-
-          node --check site/knight/js/drive.js
 
       - name: Upload V5.6 candidate
         uses: actions/upload-pages-artifact@v5
