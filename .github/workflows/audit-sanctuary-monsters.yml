@@ -1,6 +1,5 @@
 # FILE: .github/workflows/audit-sanctuary-monsters.yml
-# V53 | All 8233 numeric SPR IDs / 158040 original files / all 17 packs.
-# No L1J filter, no direction or bank filter, no game build.
+# V53 - All original SPR records, all directions and banks.
 name: "audit-sanctuary-monsters.yml | V53 | Complete Sanctuary SPR extraction"
 run-name: "V53 | All 8233 IDs / all 158040 source SPR records"
 
@@ -20,31 +19,44 @@ concurrency:
 
 jobs:
   extract:
-    name: "V53 | Original source direct extraction"
     runs-on: ubuntu-24.04
     timeout-minutes: 350
-
+    env:
+      V53_MORE: "true"
+      V53_READY: "false"
     steps:
-      - name: "Restore and validate original release once"
+      - name: "Prepare original extraction dependencies"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p downloads original reports work output
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full python3-pil
+          /usr/bin/python3 -c 'from PIL import Image,GifImagePlugin;print(Image.__version__)'
+          df -h .
+
+      - name: "Download original release once"
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p downloads original reports
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq p7zip-full python3-pil
-          df -h .
           gh release download v1.0.0 -R "$GITHUB_REPOSITORY" --pattern 'Sanctuary.of.Aden.-.Copy.*' -D downloads
-          python3 - <<'PY_PARTS'
+          /usr/bin/python3 - <<'PY_PARTS'
           from pathlib import Path
           base='Sanctuary.of.Aden.-.Copy'
           expected={f'{base}.z{i:02d}':100000000 for i in range(1,46)}
           expected[f'{base}.zip']=38808950
           found={p.name:p.stat().st_size for p in Path('downloads').iterdir() if p.is_file()}
-          assert found==expected, ('Original release parts differ',found)
+          assert found==expected,('Original release mismatch',found)
+          print('VERIFIED',len(found),'parts',sum(found.values()),'bytes')
           PY_PARTS
+
+      - name: "Extract original IDX and PAK files"
+        shell: bash
+        run: |
+          set -euo pipefail
           if ! 7z x downloads/Sanctuary.of.Aden.-.Copy.zip 'Sanctuary of Aden - Copy/Sprite*.idx' 'Sanctuary of Aden - Copy/Sprite*.pak' "-o${PWD}/original" -y > reports/original-extract.log 2>&1; then
             tail -n 100 reports/original-extract.log
             exit 1
@@ -52,1194 +64,591 @@ jobs:
           rm -rf downloads
           df -h .
 
-      - name: "Prepare artifact client used for variable-size output parts"
+      - name: "Install original-format decoder and verify full catalogue"
         shell: bash
         run: |
           set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/sanctuary-artifact" --no-audit --no-fund --no-package-lock @actions/artifact@2.3.2
-          node -e 'const a=require(process.env.RUNNER_TEMP+"/sanctuary-artifact/node_modules/@actions/artifact"); if(typeof a.DefaultArtifactClient!=="function")process.exit(1)'
-
-      - name: "Write original SPR extractor"
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > sanctuary-full.py <<'PY_FULL'
-          import csv, hashlib, io, json, os, re, struct, sys, zipfile
-          from concurrent.futures import ProcessPoolExecutor
-          from collections import Counter, defaultdict
+          cat > sanctuary-v53.py <<'PY_FULL'
+          import csv,hashlib,io,json,os,pickle,re,struct,sys,zipfile
           from pathlib import Path
-          from PIL import Image, GifImagePlugin
+          from collections import Counter
+          from concurrent.futures import ProcessPoolExecutor
+          from PIL import Image,GifImagePlugin
 
-          EXPECTED = (17, 172369, 158040, 157978, 8233, 62)
-          LIMIT = 320 * 1024**2
-          ROOT = Path('original/Sanctuary of Aden - Copy')
-          REPORT = Path('reports')
+          ROOT=Path('original/Sanctuary of Aden - Copy')
+          R=Path('reports');W=Path('work');O=Path('output')
+          EXPECTED=(17,172369,158040,157978,8233,62)
+          CATALOG='4d5b0e708df49ee70bc9d56619705c17d46cd6158cced7e3ac9bc001d89f502f'
+          LIMIT=320*1024**2
+          HARD=480*1024**2
 
-          def digest(raw): return hashlib.sha256(raw).hexdigest()
-          def dump(obj): return json.dumps(obj, ensure_ascii=True, separators=(',', ':')).encode()
+          def require(ok,msg):
+              if not ok:raise RuntimeError(str(msg))
+          def digest(raw):return hashlib.sha256(raw).hexdigest()
+          def dump(obj):return json.dumps(obj,ensure_ascii=True,separators=(',',':')).encode()
+          def read(p):return json.loads(Path(p).read_bytes())
+          def write(p,obj):
+              p=Path(p);p.parent.mkdir(parents=True,exist_ok=True)
+              t=p.with_suffix(p.suffix+'.tmp');t.write_bytes(dump(obj));t.replace(p)
+          def csv_write(p,rows):
+              with Path(p).open('w',encoding='utf-8-sig',newline='') as f:
+                  if not rows:return
+                  w=csv.DictWriter(f,fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
+                  w.writeheader();w.writerows(rows)
+          def env(**values):
+              with open(os.environ['GITHUB_ENV'],'a',encoding='utf8') as f:
+                  for k,v in values.items():f.write(f'{k}={v}\n')
 
-          def require(ok, msg):
-              if not ok: raise RuntimeError(str(msg))
-
-          def write_json(path, obj):
-              Path(path).parent.mkdir(parents=True, exist_ok=True)
-              path=Path(path);tmp=path.with_suffix(path.suffix+'.tmp')
-              tmp.write_bytes(dump(obj));tmp.replace(path)
-
-          def read_json(path):
-              return json.loads(Path(path).read_bytes())
-
-          def write_csv(path, rows):
-              Path(path).parent.mkdir(parents=True, exist_ok=True)
-              with Path(path).open('w', encoding='utf-8-sig', newline='') as f:
-                  if rows:
-                      fields = list(dict.fromkeys(k for row in rows for k in row))
-                      w = csv.DictWriter(f, fieldnames=fields)
-                      w.writeheader()
-                      w.writerows(rows)
-
-          def scan(root, expected=EXPECTED):
-              idxs = sorted(root.glob('Sprite*.idx'))
-              paks = sorted(root.glob('Sprite*.pak'))
-              require(
-                  {p.stem for p in idxs} == {p.stem for p in paks},
-                  'IDX/PAK pair mismatch'
-              )
-
-              rows, total, regular, ids = [], 0, 0, set()
-
+          def scan(root=ROOT,expected=EXPECTED,expected_hash=CATALOG):
+              idxs=sorted(root.glob('Sprite*.idx'));paks=sorted(root.glob('Sprite*.pak'))
+              require({p.stem for p in idxs}=={p.stem for p in paks},'IDX/PAK pair mismatch')
+              rows=[];total=regular=0;actors=set()
               for idx in idxs:
-                  pak = idx.with_suffix('.pak')
-                  size = pak.stat().st_size
-                  data = idx.read_bytes()
-
-                  require(len(data) >= 4, 'Truncated IDX ' + idx.name)
-
-                  count = struct.unpack_from('<I', data)[0]
-
-                  require(
-                      len(data) == 4+28*count,
-                      'IDX size mismatch ' + idx.name
-                  )
-
-                  for i in range(count):
-                      off, name_bytes, n = struct.unpack_from(
-                          '<I20sI', data, 4+28*i
-                      )
-
-                      name = name_bytes.split(b'\0',1)[0].decode(
-                          'cp949',errors='replace'
-                      )
-
-                      require(
-                          n > 0 and off+n <= size,
-                          ('Bad PAK bounds', idx.name, i, name)
-                      )
-
-                      total += 1
-
-                      if not name.lower().endswith('.spr'):
-                          continue
-
-                      require(
-                          '/' not in name and '\\' not in name
-                          and name not in ('.','..'),
-                          'Unsafe SPR filename'
-                      )
-
-                      m = re.fullmatch(r'(\d+)-(\d+)\.spr',name,re.I)
-
-                      if m:
-                          a,s = map(int,m.groups())
-                          ids.add(a)
-                          regular += 1
-                      else:
-                          a=s=None
-
-                      key = f'{idx.stem}/{i:06d}'
-
-                      rows.append(dict(
-                          key=key,
-                          pak=idx.stem,
-                          idx_record=i,
-                          filename=name,
-                          offset=off,
-                          bytes=n,
-                          actor=a,
-                          sub=s,
+                  pak=idx.with_suffix('.pak');size=pak.stat().st_size;data=idx.read_bytes()
+                  require(len(data)>=4,('Truncated IDX',idx.name))
+                  n=struct.unpack_from('<I',data)[0]
+                  require(len(data)==4+28*n,('IDX size mismatch',idx.name))
+                  for i in range(n):
+                      off,raw,b=struct.unpack_from('<I20sI',data,4+28*i)
+                      name=raw.split(b'\0',1)[0].decode('cp949','replace');total+=1
+                      require(b>0 and off+b<=size,('Invalid PAK range',idx.name,i,name))
+                      if not name.lower().endswith('.spr'):continue
+                      require('/' not in name and '\\' not in name,('Invalid filename',name))
+                      m=re.fullmatch(r'(\d+)-(\d+)\.spr',name,re.I)
+                      a=s=None
+                      if m:a,s=map(int,m.groups());actors.add(a);regular+=1
+                      rows.append(dict(key=f'{pak.stem}/{i:06d}',pak=pak.stem,filename=name,
+                          idx_record=i,offset=off,bytes=b,actor=a,sub=s,
                           bank=s//8*8 if s is not None else None,
-                          direction=s%8 if s is not None else None
-                      ))
+                          direction=s%8 if s is not None else None))
+              counts=(len(idxs),total,len(rows),regular,len(actors),len(rows)-regular)
+              require(counts==expected,('Original source count mismatch',counts,expected))
+              require(len({r['key'] for r in rows})==len(rows),'Duplicate IDX key')
+              cat=sorted((r['pak'],r['filename'].lower(),r['offset'],r['bytes']) for r in rows)
+              require(digest(dump(cat))==expected_hash,'Original catalogue SHA256 mismatch')
+              rows.sort(key=lambda r:(r['actor']!=57,r['pak'],r['offset'],r['idx_record']))
+              return rows
 
-              counts = (
-                  len(idxs),
-                  total,
-                  len(rows),
-                  regular,
-                  len(ids),
-                  len(rows)-regular
-              )
-
-              require(
-                  counts == expected,
-                  ('Original source counts differ', counts, expected)
-              )
-
-              require(
-                  len({r['key'] for r in rows}) == len(rows),
-                  'Duplicate original entry key'
-              )
-
-              return rows, counts
+          def prepare():
+              for d in (R,W,O,R/'parts'):d.mkdir(parents=True,exist_ok=True)
+              rows=scan();orc=[r for r in rows if r['actor']==57]
+              require(len(orc)==48 and {r['sub'] for r in orc}==set(range(48))
+                  and {r['pak'] for r in orc}=={'Sprite'}
+                  and sum(r['bytes'] for r in orc)==374641,'Original SPR 57 mismatch')
+              write(R/'source.json',rows);csv_write(R/'source.csv',rows)
+              write(R/'state.json',dict(cursor=0,parts=[]))
+              print('SOURCE VERIFIED',EXPECTED,'SPR57',len(orc),flush=True)
 
           class Reader:
-              def __init__(self,data):
-                  self.data=data
-                  self.pos=0
-
+              # Existing Sanctuary block decoder, with data-derived bounds and original frame origins.
+              def __init__(self,data): self.data=data;self.pos=0
               def read(self,fmt):
                   n=struct.calcsize(fmt)
-
-                  require(
-                      self.pos+n<=len(self.data),
-                      'Truncated SPR'
-                  )
-
-                  out=struct.unpack_from(fmt,self.data,self.pos)
-                  self.pos+=n
-
+                  require(self.pos+n<=len(self.data),'Truncated SPR')
+                  out=struct.unpack_from(fmt,self.data,self.pos);self.pos+=n
                   return out[0] if len(out)==1 else out
-
               def decode(self):
-                  count=self.read('<B')
-                  palette=None
-
+                  count=self.read('<B'); palette=None
                   if count==255:
-                      n=self.read('<B') or 256
-                      palette=[self.read('<H') for _ in range(n)]
-                      count=self.read('<B')
-
-                  frames=[]
-                  header=[]
-
+                      n=self.read('<B') or 256;palette=[self.read('<H') for _ in range(n)];count=self.read('<B')
+                  frames=[];header=[]
                   for _ in range(count):
-                      box=self.read('<hhhh')
-                      dims=self.read('<HH')
-                      n=self.read('<H')
-
-                      require(
-                          n*5<=len(self.data)-self.pos,
-                          'Truncated frame block list'
-                      )
-
-                      frames.append([
-                          self.read('<bbBH') for _ in range(n)
-                      ])
-
+                      box=self.read('<hhhh');dims=self.read('<HH');n=self.read('<H')
+                      require(n*5<=len(self.data)-self.pos,'Truncated frame block list')
+                      frames.append([self.read('<bbBH') for _ in range(n)])
                       header.append([*box,*dims,n])
-
                   nb=self.read('<i')
-
-                  require(
-                      0<=nb and nb*4+4<=len(self.data)-self.pos,
-                      'Invalid block table'
-                  )
-
-                  offsets=[self.read('<i') for _ in range(nb)]
-                  self.read('<i')
-                  start=self.pos
-
+                  require(0<=nb and nb*4+4<=len(self.data)-self.pos,'Invalid block table')
+                  offsets=[self.read('<i') for _ in range(nb)];self.read('<i');start=self.pos
                   if count==0:
-                      require(
-                          nb==0 and start==len(self.data),
-                          'Invalid zero-frame SPR structure'
-                      )
-                      return (1,1),(0,0),[],[],0
-
-                  used={
-                      b[3]
-                      for group in frames
-                      for b in group
-                  }
-
-                  require(
-                      all(i<nb for i in used),
-                      'Block ID outside table'
-                  )
-
+                      require(nb==0 and start==len(self.data),'Invalid zero-frame SPR')
+                      return (1,1),(0,0),iter(()),header
+                  used={b[3] for group in frames for b in group}
+                  require(all(i<nb for i in used),'Block ID outside table')
                   pixels={}
-
                   for bi in sorted(used):
-                      p=start+offsets[bi]
-
-                      require(
-                          start<=p and p+4<=len(self.data),
-                          'Invalid block offset'
-                      )
-
+                      p=start+offsets[bi];require(start<=p and p+4<=len(self.data),'Invalid block offset')
                       def byte():
                           nonlocal p
-
-                          require(
-                              p<len(self.data),
-                              'Truncated pixel data'
-                          )
-
-                          v=self.data[p]
-                          p+=1
-                          return v
-
-                      sx=byte()
-                      sy=byte()
-                      byte()
-                      h=byte()
-                      pts=[]
-
+                          require(p<len(self.data),'Truncated pixel data');v=self.data[p];p+=1;return v
+                      sx=byte();sy=byte();byte();h=byte();pts=[]
                       for y in range(h):
                           x=sx
-
                           for _ in range(byte()):
                               x+=byte()//2
-
                               for _ in range(byte()):
-                                  if palette is None:
-                                      c=byte()|(byte()<<8)
+                                  if palette is None: c=byte()|(byte()<<8)
                                   else:
-                                      ix=byte()
-
-                                      require(
-                                          ix<len(palette),
-                                          'Palette outside table'
-                                      )
-
-                                      c=palette[ix]
-
-                                  require(
-                                      x<24 and sy+y<24,
-                                      'Pixel outside block'
-                                  )
-
-                                  if c!=32768:
-                                      pts.append((
-                                          x,
-                                          sy+y,
-                                          (
-                                              ((c>>10)&31)*255//31,
-                                              ((c>>5)&31)*255//31,
-                                              (c&31)*255//31,
-                                              255
-                                          )
-                                      ))
-
+                                      ix=byte();require(ix<len(palette),'Palette outside table');c=palette[ix]
+                                  require(x<24 and sy+y<24,'Pixel outside block')
+                                  if c!=32768: pts.append((x,sy+y,(((c>>10)&31)*255//31,((c>>5)&31)*255//31,(c&31)*255//31,255)))
                                   x+=1
-
                       pixels[bi]=pts
-
                   positioned=[]
-
                   for group in frames:
                       points=[]
-
                       for a,b,kind,bi in group:
                           half=int((a-1 if a<0 else a)/2)
-
-                          points.append((
-                              24*(b+a-half),
-                              12*(b-half),
-                              bi
-                          ))
-
+                          points.append((24*(b+a-half),12*(b-half),bi))
                       positioned.append(points)
-
-                  allpoints=[
-                      (x,y)
-                      for group in positioned
-                      for x,y,_ in group
-                  ]
-
-                  minx=min([0]+[x for x,y in allpoints])
-                  miny=min([0]+[y for x,y in allpoints])
-                  maxx=max([1]+[x+24 for x,y in allpoints])
-                  maxy=max([1]+[y+24 for x,y in allpoints])
-
+                  # Use the same world origin throughout an animation; never recenter each frame.
+                  allpoints=[(x,y) for group in positioned for x,y,_ in group]
+                  minx=min([0]+[x for x,y in allpoints]);miny=min([0]+[y for x,y in allpoints])
+                  maxx=max([1]+[x+24 for x,y in allpoints]);maxy=max([1]+[y+24 for x,y in allpoints])
                   w,h=maxx-minx,maxy-miny
+                  require(w<=65535 and h<=65535,'GIF canvas exceeds format')
+                  def render():
+                      for group in positioned:
+                          if not group:
+                              yield Image.new('RGBA',(1,1)),0,0
+                              continue
+                          x0=min(x for x,y,_ in group);y0=min(y for x,y,_ in group)
+                          x1=max(x+24 for x,y,_ in group);y1=max(y+24 for x,y,_ in group)
+                          image=Image.new('RGBA',(x1-x0,y1-y0));out=image.load()
+                          for x,y,bi in group:
+                              for px,py,c in pixels[bi]:out[x+px-x0,y+py-y0]=c
+                          yield image,x0-minx,y0-miny
+                  return (w,h),(-minx,-miny),render(),header
 
-                  require(
-                      w<=65535 and h<=65535,
-                      'GIF canvas exceeds format'
-                  )
-
-                  images=[]
-                  blank=0
-
-                  for group in positioned:
-                      if not group:
-                          images.append((
-                              Image.new('RGBA',(1,1)),
-                              0,
-                              0
-                          ))
-
-                          blank+=1
-                          continue
-
-                      x0=min(x for x,y,_ in group)
-                      y0=min(y for x,y,_ in group)
-                      x1=max(x+24 for x,y,_ in group)
-                      y1=max(y+24 for x,y,_ in group)
-
-                      image=Image.new('RGBA',(x1-x0,y1-y0))
-                      out=image.load()
-
-                      for x,y,bi in group:
-                          for px,py,c in pixels[bi]:
-                              out[x+px-x0,y+py-y0]=c
-
-                      if not image.getbbox():
-                          blank+=1
-
-                      images.append((
-                          image,
-                          x0-minx,
-                          y0-miny
-                      ))
-
-                  return (
-                      (w,h),
-                      (-minx,-miny),
-                      images,
-                      header,
-                      blank
-                  )
-
-          def gifify(size, images):
-              w,h=size
-              buf=io.BytesIO()
-
-              buf.write(
-                  b'GIF89a'
-                  +struct.pack('<HHBBB',w,h,0xF7,255,0)
-                  +bytes(768)
-              )
-
-              buf.write(
-                  b'\x21\xff\x0bNETSCAPE2.0'
-                  b'\x03\x01\x00\x00\x00'
-              )
-
+          def gifify(size,images,n):
+              w,h=size;buf=io.BytesIO();blank=0;count=0
+              buf.write(b'GIF89a'+struct.pack('<HHBBB',w,h,0xF7,255,0)+bytes(768))
+              buf.write(b'\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00')
               for i,(img,x,y) in enumerate(images):
+                  count+=1
+                  if not img.getbbox():blank+=1
                   if i==0 and (img.size!=size or x or y):
-                      full=Image.new('RGBA',size)
-                      full.paste(img,(x,y))
-                      img=full
-                      x=y=0
-
+                      full=Image.new('RGBA',size);full.paste(img,(x,y));img=full;x=y=0
                   pal=img.convert('RGB').quantize(colors=255)
-
-                  pal.paste(
-                      255,
-                      mask=img.getchannel('A').point(
-                          lambda v:255 if v==0 else 0
-                      )
-                  )
-
-                  colors=pal.getpalette()
-
-                  pal.putpalette(
-                      colors+[0]*(768-len(colors))
-                  )
-
-                  for chunk in GifImagePlugin.getdata(
-                      pal,
-                      offset=(x,y),
-                      duration=150,
-                      disposal=2,
-                      transparency=255,
-                      include_color_table=True
-                  ):
-                      buf.write(chunk)
-
-              buf.write(b';')
-              raw=buf.getvalue()
-
+                  pal.paste(255,mask=img.getchannel('A').point(lambda v:255 if v==0 else 0))
+                  colors=pal.getpalette();pal.putpalette(colors+[0]*(768-len(colors)))
+                  for c in GifImagePlugin.getdata(pal,offset=(x,y),duration=150,disposal=2,
+                          transparency=255,include_color_table=True):buf.write(c)
+              buf.write(b';');raw=buf.getvalue()
+              require(count==n,'Decoder frame count mismatch')
               with Image.open(io.BytesIO(raw)) as check:
-                  require(
-                      check.size==size
-                      and check.n_frames==len(images),
-                      'GIF frame count or size mismatch'
-                  )
+                  require(check.size==size and check.n_frames==n,'GIF frame count mismatch')
+                  for i in range(n):check.seek(i);check.load()
+              return raw,blank
 
-                  for i in range(check.n_frames):
-                      check.seek(i)
-                      check.load()
-
-              return raw
-
-          def viewer(rows):
-              data=json.dumps(
-                  rows,
-                  ensure_ascii=True,
-                  separators=(',',':')
-              ).replace('<','\\u003c')
-
-              return ('''<!doctype html>
-          <html lang="ko">
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width,initial-scale=1">
-          <title>Sanctuary V53</title>
-          <style>
-          body{font:15px system-ui;margin:18px;background:#f5f6f8;color:#17212b}
-          input,select{padding:8px;max-width:95vw}
-          img{image-rendering:pixelated;max-width:95vw;max-height:65vh}
-          pre{white-space:pre-wrap;overflow-wrap:anywhere}
-          section{background:white;padding:14px;margin-top:12px}
-          </style>
-          <h2>Sanctuary original SPR V53</h2>
-          <input id="q" type="search" placeholder="SPR ID / filename">
-          <select id="s"></select>
-          <section>
-          <img id="pic">
-          <pre id="info"></pre>
-          <a id="raw">Original SPR</a>
-          </section>
-          <script id="data" type="application/json">'''+data+'''</script>
-          <script>
-          const D=JSON.parse(document.getElementById('data').textContent),
-          q=document.getElementById('q'),
-          s=document.getElementById('s'),
-          p=document.getElementById('pic'),
-          t=document.getElementById('info'),
-          a=document.getElementById('raw');
-          let v=[];
-          function show(){
-            const r=v[+s.value];
-            if(!r){
-              p.removeAttribute('src');
-              a.removeAttribute('href');
-              t.textContent='No matches';
-              return;
-            }
-            if(r.gif)p.src=r.gif;
-            else p.removeAttribute('src');
-            a.href=r.raw;
-            t.textContent=JSON.stringify(r,null,2);
-          }
-          function filter(){
-            let k=q.value.trim().toLowerCase();
-            v=D.filter(r=>!k||String(r.actor)===k||r.filename.toLowerCase().includes(k));
-            s.replaceChildren(...v.map((r,i)=>new Option(r.filename+' / '+r.pak+' / '+r.status,i)));
-            show();
-          }
-          q.oninput=filter;
-          s.onchange=show;
-          filter();
-          </script>
-          </html>''').encode()
-
-          class Parts:
-              def __init__(self,root,stream=False):
-                  self.root=root
-                  root.mkdir(parents=True,exist_ok=True)
-                  self.stream=stream
-                  self.n=0
-                  self.z=None
-                  self.rows=[]
-                  self.cost=0
-                  self.parts=[]
-
-              def close(self):
-                  if self.z is None:
-                      return
-
-                  self.z.writestr(
-                      'manifest.json',
-                      dump(self.rows)
-                  )
-
-                  self.z.writestr(
-                      'viewer.html',
-                      viewer(self.rows)
-                  )
-
-                  self.z.close()
-                  self.z=None
-                  p=self.path
-
-                  require(
-                      p.stat().st_size<480*1024**2,
-                      ('Part exceeds limit',p.name)
-                  )
-
-                  with zipfile.ZipFile(p) as z:
-                      names=z.namelist()
-
-                      want=(
-                          {'manifest.json','viewer.html'}
-                          |{r['raw'] for r in self.rows}
-                          |{r['gif'] for r in self.rows if r.get('gif')}
-                      )
-
-                      require(
-                          len(names)==len(set(names))
-                          and set(names)==want,
-                          ('ZIP coverage mismatch',p.name)
-                      )
-
-                      require(
-                          json.loads(z.read('manifest.json'))==self.rows,
-                          ('Manifest mismatch',p.name)
-                      )
-
-                      for r in self.rows:
-                          require(
-                              digest(z.read(r['raw']))==r['sha256'],
-                              ('Raw hash mismatch',r['key'])
-                          )
-
-                          if r.get('gif'):
-                              require(
-                                  digest(z.read(r['gif']))==r['gif_sha256'],
-                                  ('GIF hash mismatch',r['key'])
-                              )
-
-                  info=dict(
-                      part=p.name,
-                      bytes=p.stat().st_size,
-                      records=len(self.rows)
-                  )
-
-                  write_json(
-                      REPORT/'part-manifests'/(p.stem+'.json'),
-                      self.rows
-                  )
-
-                  self.parts.append(info)
-
-                  write_json(
-                      REPORT/'parts.json',
-                      self.parts
-                  )
-
-                  print(
-                      'PART VERIFIED',
-                      p.name,
-                      len(self.rows),
-                      p.stat().st_size,
-                      flush=True
-                  )
-
-                  if self.stream:
-                      print(
-                          'PART_READY '+json.dumps(
-                              info,separators=(',',':')
-                          ),
-                          flush=True
-                      )
-
-                      require(
-                          sys.stdin.readline().strip()=='OK',
-                          'Artifact upload not confirmed'
-                      )
-
-                      p.unlink()
-
-              def add(self,r,raw,gif):
-                  cost=(
-                      len(raw)
-                      +len(gif or b'')
-                      +2*len(dump(r))
-                      +8192
-                  )
-
-                  require(
-                      cost<LIMIT,
-                      ('Single file exceeds part limit',r['key'])
-                  )
-
-                  if self.z is None or self.cost+cost>LIMIT:
-                      self.close()
-                      self.n+=1
-
-                      self.path=(
-                          self.root/f'part-{self.n:04d}.zip'
-                      )
-
-                      self.z=zipfile.ZipFile(
-                          self.path,
-                          'w',
-                          zipfile.ZIP_STORED,
-                          allowZip64=True
-                      )
-
-                      self.rows=[]
-                      self.cost=0
-
-                  r['part']=self.path.name
-
-                  self.z.writestr(
-                      r['raw'],
-                      raw,
-                      compress_type=zipfile.ZIP_DEFLATED,
-                      compresslevel=1
-                  )
-
-                  if gif is not None:
-                      self.z.writestr(r['gif'],gif)
-
-                  self.rows.append(r)
-                  self.cost+=cost
-
-          STREAM=None
-
-          def init_worker(path):
-              global STREAM
-              STREAM=open(path,'rb')
-
+          STREAM=None;PACK=None
           def decode_record(r):
-              STREAM.seek(r['offset'])
-              raw=STREAM.read(r['bytes'])
-
-              require(
-                  len(raw)==r['bytes'],
-                  ('Short original read',r['key'])
-              )
-
-              rec=dict(
-                  r,
-                  raw='raw/'+r['key']+'/'+r['filename'],
-                  sha256=digest(raw)
-              )
-
+              global STREAM,PACK
+              if PACK!=r['pak']:
+                  if STREAM is not None:STREAM.close()
+                  STREAM=(ROOT/(r['pak']+'.pak')).open('rb');PACK=r['pak']
+              STREAM.seek(r['offset']);raw=STREAM.read(r['bytes'])
+              require(len(raw)==r['bytes'],('Short original read',r['key']))
+              rec=dict(r,raw='raw/'+r['key']+'/'+r['filename'],sha256=digest(raw))
               gif=None
-
               try:
-                  size,origin,images,headers,blank=Reader(raw).decode()
-
-                  rec.update(
-                      frames=len(images),
-                      blank_frames=blank,
-                      canvas=list(size),
-                      origin=list(origin),
-                      frame_headers=headers
-                  )
-
-                  if not images:
-                      rec.update(status='empty_source')
+                  size,origin,images,headers=Reader(raw).decode();n=len(headers)
+                  rec.update(frames=n,canvas=list(size),origin=list(origin),frame_headers=headers)
+                  if n==0:rec.update(status='empty_source',blank_frames=0)
                   else:
-                      gif=gifify(size,images)
-
-                      rec.update(
-                          status=(
-                              'decoded_blank'
-                              if blank==len(images)
-                              else 'decoded'
-                          ),
-                          gif=(
-                              'gifs/'+r['key']+'/'
-                              +Path(r['filename']).stem+'.gif'
-                          ),
-                          gif_sha256=digest(gif)
-                      )
-
-              except Exception as exc:
-                  rec.update(
-                      status='decode_failed',
-                      error=f'{type(exc).__name__}: {exc}'
-                  )
-
-                  gif=None
-                  rec.pop('gif',None)
-                  rec.pop('gif_sha256',None)
-
+                      gif,blank=gifify(size,images,n)
+                      rec.update(status='decoded_blank' if blank==n else 'decoded',
+                          blank_frames=blank,gif='gifs/'+r['key']+'/'+Path(r['filename']).stem+'.gif',
+                          gif_sha256=digest(gif))
+              except Exception as e:
+                  gif=None;rec.update(status='decode_failed',error=f'{type(e).__name__}: {e}')
+                  rec.pop('gif',None);rec.pop('gif_sha256',None)
               return rec,raw,gif
 
-          def extract(stream=False):
-              rows,counts=scan(ROOT)
+          def viewer(records):
+              data=dump(records).decode().replace('<','\\u003c')
+              return ('''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Sanctuary V53</title><style>body{font:15px system-ui;margin:16px}img{max-width:95vw;max-height:65vh;image-rendering:pixelated}select,input{max-width:95vw;padding:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+          <h2>Sanctuary SPR V53</h2><input id="q" placeholder="SPR ID / filename"><select id="s"></select><p><img id="p"></p><a id="a">Original SPR</a><pre id="t"></pre>
+          <script id="data" type="application/json">'''+data+'''</script><script>
+          const D=JSON.parse(document.getElementById('data').textContent),q=document.getElementById('q'),s=document.getElementById('s'),p=document.getElementById('p'),a=document.getElementById('a'),t=document.getElementById('t');let V=[];
+          function show(){let r=V[Number(s.value)];if(!r){p.removeAttribute('src');a.removeAttribute('href');t.textContent='No matches';return}if(r.gif)p.src=r.gif;else p.removeAttribute('src');a.href=r.raw;t.textContent=JSON.stringify(r,null,2)}
+          function filter(){let k=q.value.trim().toLowerCase();V=D.filter(r=>!k||String(r.actor)===k||r.filename.toLowerCase().includes(k));s.replaceChildren();for(let i=0;i<V.length;i++)s.add(new Option(V[i].filename+' / '+V[i].status,i));show()}q.oninput=filter;s.onchange=show;filter();</script>''').encode()
 
-              expected_hash=(
-                  '4d5b0e708df49ee70bc9d56619705c17d46'
-                  'cd6158cced7e3ac9bc001d89f502f'
-              )
+          def make():
+              source=read(R/'source.json');state=read(R/'state.json')
+              start=pos=state['cursor'];number=len(state['parts'])+1
+              require(not (W/'pending.json').exists(),'Uncommitted output part')
+              if pos==len(source):env(V53_MORE='false',V53_READY='false');return
+              part=f'part-{number:04d}';path=O/'current.zip';records=[];cost=0
+              spool=W/'overflow.pkl';buffer=[]
+              if spool.exists():
+                  with spool.open('rb') as f:buffer=pickle.load(f)
+                  require([r[0]['key'] for r in buffer]==[r['key'] for r in source[pos:pos+len(buffer)]],
+                      'Buffered source keys differ')
+              workers=min(2,max(1,os.cpu_count() or 1))
+              with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as z, ProcessPoolExecutor(max_workers=workers) as pool:
+                  while pos<len(source):
+                      if not buffer:buffer=list(pool.map(decode_record,source[pos:pos+8],chunksize=1))
+                      r,raw,gif=buffer[0]
+                      n=len(raw)+len(gif or b'')+2*len(dump(r))+4096
+                      require(n<LIMIT,('Single decoded SPR exceeds part limit',r['key'],n))
+                      if records and cost+n>LIMIT:break
+                      buffer.pop(0)
+                      require(r['key']==source[pos]['key'],'Output source order mismatch')
+                      r['part']=part
+                      z.writestr(r['raw'],raw)
+                      if gif is not None:z.writestr(r['gif'],gif)
+                      records.append(r);pos+=1;cost+=n
+                      if pos%1000==0:print('PROGRESS',pos,len(source),flush=True)
+                  require(bool(records),'Empty output part')
+                  z.writestr('manifest.json',dump(records));z.writestr('viewer.html',viewer(records))
+              require(path.stat().st_size<HARD,('Output part exceeds limit',path.stat().st_size))
+              with zipfile.ZipFile(path) as z:
+                  names=z.namelist();wanted={'manifest.json','viewer.html'}
+                  for r in records:
+                      wanted.add(r['raw']);require(digest(z.read(r['raw']))==r['sha256'],('Raw SHA mismatch',r['key']))
+                      if r.get('gif'):
+                          wanted.add(r['gif']);require(digest(z.read(r['gif']))==r['gif_sha256'],('GIF SHA mismatch',r['key']))
+                  require(len(names)==len(set(names)) and set(names)==wanted,'ZIP member mismatch')
+                  require(json.loads(z.read('manifest.json'))==records,'ZIP manifest mismatch')
+              if buffer:
+                  with spool.open('wb') as f:pickle.dump(buffer,f,protocol=4)
+              elif spool.exists():spool.unlink()
+              write(W/'pending.json',dict(part=part,start=start,end=pos,bytes=path.stat().st_size,records=records))
+              env(V53_READY='true',V53_PART=part)
+              print('PART VERIFIED',part,'records',len(records),'bytes',path.stat().st_size,flush=True)
 
-              catalog=sorted(
-                  (
-                      r['pak'],
-                      r['filename'].lower(),
-                      r['offset'],
-                      r['bytes']
-                  )
-                  for r in rows
-              )
+          def commit():
+              p=read(W/'pending.json');state=read(R/'state.json');source=read(R/'source.json')
+              require(p['start']==state['cursor'] and p['end']>p['start'],'Part cursor mismatch')
+              path=O/'current.zip';require(path.stat().st_size==p['bytes'],'Part size changed')
+              write(R/'parts'/(p['part']+'.json'),p['records'])
+              state['parts'].append({k:v for k,v in p.items() if k!='records'})
+              state['cursor']=p['end'];write(R/'state.json',state)
+              path.unlink();(W/'pending.json').unlink()
+              env(V53_READY='false',V53_MORE='true' if state['cursor']<len(source) else 'false')
+              print('PART UPLOADED',p['part'],state['cursor'],len(source),flush=True)
 
-              require(
-                  digest(dump(catalog))==expected_hash,
-                  'Original catalogue hash mismatch'
-              )
-
-              require(
-                  sum(r['actor']==57 for r in rows)==48,
-                  'SPR 57 original count mismatch'
-              )
-
-              write_json(REPORT/'source.json',rows)
-              write_csv(REPORT/'source.csv',rows)
-
-              print('SOURCE VERIFIED',counts,flush=True)
-
-              groups=defaultdict(list)
-
-              for r in rows:
-                  groups[r['pak']].append(r)
-
-              parts=Parts(Path('output/parts'),stream)
-              processed=0
-
-              workers=min(4,max(1,os.cpu_count() or 1))
-
-              for pak,group in sorted(groups.items()):
-                  path=ROOT/(pak+'.pak')
-
-                  group.sort(key=lambda r:(
-                      r['actor'] is None,
-                      r['actor'] if r['actor'] is not None else 0,
-                      r['sub'] if r['sub'] is not None else -1,
-                      r['idx_record']
-                  ))
-
-                  with ProcessPoolExecutor(
-                      max_workers=workers,
-                      initializer=init_worker,
-                      initargs=(str(path),)
-                  ) as pool:
-
-                      for start in range(0,len(group),64):
-
-                          for rec,raw,gif in pool.map(
-                              decode_record,
-                              group[start:start+64],
-                              chunksize=2
-                          ):
-                              parts.add(rec,raw,gif)
-                              processed+=1
-
-                          if start%1024==0:
-                              print(
-                                  'PROGRESS',
-                                  pak,
-                                  min(start+64,len(group)),
-                                  len(group),
-                                  processed,
-                                  flush=True
-                              )
-
-                  parts.close()
-
-                  path.unlink()
-                  (ROOT/(pak+'.idx')).unlink()
-
-              parts.close()
-
-              require(
-                  processed==len(rows),
-                  'Processed count mismatch'
-              )
-
-          def verify(require_upload=True):
-              source=read_json(REPORT/'source.json')
-
-              parts=(
-                  read_json(REPORT/'parts.json')
-                  if (REPORT/'parts.json').is_file()
-                  else []
-              )
-
-              results=[]
-              manifest_errors=[]
-
-              for p in parts:
-                  f=(
-                      REPORT/'part-manifests'
-                      /(Path(p['part']).stem+'.json')
-                  )
-
-                  if not f.is_file():
-                      manifest_errors.append(p['part'])
-                      continue
-
-                  rows=read_json(f)
-
-                  if (
-                      len(rows)!=p['records']
-                      or any(r['part']!=p['part'] for r in rows)
-                  ):
-                      manifest_errors.append(p['part'])
-
-                  results.extend(rows)
-
-              bykey={r['key']:r for r in source}
-              seen=Counter(r['key'] for r in results)
-
-              missing=sorted(set(bykey)-set(seen))
-              extra=sorted(set(seen)-set(bykey))
-
-              duplicates=sorted(
-                  k for k,n in seen.items() if n!=1
-              )
-
-              inconsistent=[
-                  r['key']
-                  for r in results
-                  if r['key'] in bykey
-                  and any(
-                      r.get(k)!=v
-                      for k,v in bykey[r['key']].items()
-                  )
-              ]
-
-              accepted={
-                  'decoded',
-                  'decoded_blank',
-                  'empty_source'
-              }
-
-              good=[
-                  r for r in results
-                  if r['status'] in accepted
-              ]
-
-              failed=[
-                  r for r in results
-                  if r['status'] not in accepted
-              ]
-
-              expected=Counter(
-                  r['actor']
-                  for r in source
-                  if r['actor'] is not None
-              )
-
-              completed=Counter(
-                  r['actor']
-                  for r in good
-                  if r['actor'] is not None
-              )
-
-              incomplete=sorted(
-                  a for a,n in expected.items()
-                  if completed[a]!=n
-              )
-
-              manifest_counts=Counter(
-                  r['part'] for r in results
-              )
-
-              part_counts={
-                  p['part']:p['records']
-                  for p in parts
-              }
-
-              part_ok=(
-                  not manifest_errors
-                  and len(part_counts)==len(parts)
-                  and dict(manifest_counts)==part_counts
-              )
-
-              uploads=(
-                  read_json(REPORT/'uploads.json')
-                  if (REPORT/'uploads.json').is_file()
-                  else []
-              )
-
-              uploaded={
-                  p['part']:p
-                  for p in uploads
-                  if p.get('id')
-                  and p.get('status')=='uploaded'
-              }
-
-              upload_ok=(
-                  len(uploaded)==len(uploads)==len(parts)
-                  and set(uploaded)==set(part_counts)
-                  and all(
-                      uploaded[p['part']]['bytes']==p['bytes']
-                      for p in parts
-                  )
-              )
-
-              summary=dict(
-                  source_records=len(source),
-                  processed=len(results),
-                  raw_archived=len(results),
-                  visible_decoded=sum(
-                      r['status']=='decoded' for r in results
-                  ),
-                  blank_decoded=sum(
-                      r['status']=='decoded_blank' for r in results
-                  ),
-                  empty_source=sum(
-                      r['status']=='empty_source' for r in results
-                  ),
-                  decode_failed=len(failed),
-                  missing=len(missing),
-                  extra=len(extra),
-                  duplicates=len(duplicates),
-                  inconsistent=len(inconsistent),
-                  source_actors=len(expected),
-                  complete_actors=len(expected)-len(incomplete),
-                  incomplete_actors=len(incomplete),
-                  source_57=expected[57],
-                  complete_57=completed[57],
-                  parts=len(parts),
-                  parts_verified=part_ok,
-                  uploaded_parts=len(uploaded),
-                  upload_complete=upload_ok,
-                  frames=sum(r.get('frames',0) for r in good)
-              )
-
-              ok=(
-                  len(source)==len(results)==len(good)==EXPECTED[2]
-                  and len(expected)==EXPECTED[4]
-                  and not any((
-                      missing,
-                      extra,
-                      duplicates,
-                      inconsistent,
-                      failed,
-                      incomplete
-                  ))
-                  and part_ok
-                  and expected[57]==completed[57]==48
-                  and (upload_ok or not require_upload)
-              )
-
-              summary['complete']=ok
-
-              summary['actors_with_visible']=len({
-                  r['actor']
-                  for r in good
-                  if r['actor'] is not None
-                  and r['status']=='decoded'
-              })
-
-              summary['visible_57']=sum(
-                  r['actor']==57 and r['status']=='decoded'
-                  for r in good
-              )
-
-              write_json(
-                  REPORT/'summary.json',
-                  summary
-              )
-
-              write_csv(
-                  REPORT/'failed.csv',
-                  failed
-              )
-
-              write_csv(
-                  REPORT/'all-results.csv',
-                  [
-                      {
-                          k:v for k,v in r.items()
-                          if k!='frame_headers'
-                      }
-                      for r in results
-                  ]
-              )
-
-              write_csv(
-                  REPORT/'actor-coverage.csv',
-                  [
-                      dict(
-                          actor=a,
-                          expected=n,
-                          complete=completed[a],
-                          missing_or_failed=n-completed[a]
-                      )
-                      for a,n in sorted(expected.items())
-                  ]
-              )
-
-              write_json(
-                  REPORT/'coverage-errors.json',
-                  dict(
-                      missing=missing,
-                      extra=extra,
-                      duplicates=duplicates,
-                      inconsistent=inconsistent,
-                      incomplete=incomplete,
-                      manifest_errors=manifest_errors
-                  )
-              )
-
+          def report():
+              R.mkdir(exist_ok=True)
+              if not (R/'source.json').is_file():
+                  write(R/'summary.json',dict(complete=False,reason='Original source preparation did not complete'))
+                  return
+              source=read(R/'source.json');state=read(R/'state.json') if (R/'state.json').is_file() else dict(cursor=0,parts=[])
+              results=[];part_errors=[];pos=0
+              for p in state['parts']:
+                  f=R/'parts'/(p['part']+'.json')
+                  if not f.exists():part_errors.append(p['part']);continue
+                  rs=read(f)
+                  if p['start']!=pos or p['end']-p['start']!=len(rs) or any(r['part']!=p['part'] for r in rs):part_errors.append(p['part'])
+                  pos=p['end'];results.extend(rs)
+              expected={r['key']:r for r in source};seen=Counter(r['key'] for r in results)
+              missing=sorted(set(expected)-set(seen));extra=sorted(set(seen)-set(expected));dupes=sorted(k for k,n in seen.items() if n!=1)
+              inconsistent=[r['key'] for r in results if r['key'] in expected and any(r.get(k)!=v for k,v in expected[r['key']].items())]
+              fail=[r for r in results if r['status']=='decode_failed'];good=[r for r in results if r['status'] in ('decoded','decoded_blank','empty_source')]
+              wanted=Counter(r['actor'] for r in source if r['actor'] is not None)
+              done=Counter(r['actor'] for r in good if r['actor'] is not None)
+              incomplete=sorted(a for a,n in wanted.items() if done[a]!=n)
+              raw_complete=(len(source)==len(results)==EXPECTED[2] and state['cursor']==pos==len(source) and not any((missing,extra,dupes,inconsistent,part_errors)))
+              complete=raw_complete and len(good)==len(source) and not fail and not incomplete and len(wanted)==EXPECTED[4] and wanted[57]==done[57]==48
+              summary=dict(complete=complete,raw_complete=raw_complete,source_records=len(source),uploaded_records=len(results),source_actors=len(wanted),complete_actors=len(wanted)-len(incomplete),decoded_visible=sum(r['status']=='decoded' for r in results),decoded_blank=sum(r['status']=='decoded_blank' for r in results),empty_source=sum(r['status']=='empty_source' for r in results),decode_failed=len(fail),missing=len(missing),extra=len(extra),duplicates=len(dupes),inconsistent=len(inconsistent),parts=len(state['parts']),part_errors=part_errors,source_57=wanted[57],decoded_57=done[57],visible_57=sum(r['actor']==57 and r['status']=='decoded' for r in results),frames=sum(r.get('frames',0) for r in good))
+              if (W/'pending.json').exists():
+                  pending=read(W/'pending.json');summary['pending_part']={k:v for k,v in pending.items() if k!='records'}
+              write(R/'summary.json',summary)
+              write(R/'coverage-errors.json',dict(missing=missing,extra=extra,duplicates=dupes,inconsistent=inconsistent,incomplete_actors=incomplete,part_errors=part_errors))
+              csv_write(R/'failed.csv',fail)
+              csv_write(R/'results.csv',[{k:v for k,v in r.items() if k!='frame_headers'} for r in results])
+              csv_write(R/'actor-coverage.csv',[dict(actor=a,source=n,decoded=done[a],missing_or_failed=n-done[a]) for a,n in sorted(wanted.items())])
               print(json.dumps(summary,indent=2),flush=True)
 
-              require(
-                  ok,
-                  'V53 incomplete: inspect coverage and failure reports'
-              )
-
           if __name__=='__main__':
-              if sys.argv[1]=='extract':
-                  extract('--stream' in sys.argv[2:])
-              elif sys.argv[1]=='verify':
-                  verify()
-              else:
-                  raise RuntimeError('Unknown command')
+              {'prepare':prepare,'make':make,'commit':commit,'report':report}[sys.argv[1]]()
           PY_FULL
+          /usr/bin/python3 -m py_compile sanctuary-v53.py
+          /usr/bin/python3 sanctuary-v53.py prepare
 
-          python3 -m py_compile sanctuary-full.py
+      # Part 1
+      - &make
+        name: "Decode next bounded output part"
+        if: ${{ success() && env.V53_MORE == 'true' }}
+        shell: bash
+        run: /usr/bin/python3 sanctuary-v53.py make
 
-      - name: "Decode and upload each verified part; never upload intermediate PAKs"
-        uses: actions/github-script@v7
+      - &upload
+        name: "Upload verified output part"
+        if: ${{ success() && env.V53_READY == 'true' }}
+        uses: actions/upload-artifact@v4
         with:
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-            const {spawn} = require('child_process');
-            const readline = require('readline');
+          name: sanctuary-v53-${{ env.V53_PART }}
+          path: output/current.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
 
-            const {DefaultArtifactClient} = require(
-              path.join(
-                process.env.RUNNER_TEMP,
-                'sanctuary-artifact/node_modules/@actions/artifact'
-              )
-            );
+      - &commit
+        name: "Commit uploaded part and advance cursor"
+        if: ${{ success() && env.V53_READY == 'true' }}
+        shell: bash
+        run: /usr/bin/python3 sanctuary-v53.py commit
 
-            const client = new DefaultArtifactClient();
-            const dir = path.resolve('output/parts');
-            const receipts = [];
+      # Parts 2-10
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-            const child = spawn(
-              'python3',
-              [
-                '-u',
-                'sanctuary-full.py',
-                'extract',
-                '--stream'
-              ],
-              {
-                stdio:['pipe','pipe','inherit']
-              }
-            );
+      # Parts 11-20
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-            const finished = new Promise(resolve => {
-              child.once(
-                'error',
-                err => resolve({error:String(err)})
-              );
+      # Parts 21-30
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-              child.once(
-                'close',
-                (code,signal) => resolve({code,signal})
-              );
-            });
+      # Parts 31-40
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-            child.stdin.on(
-              'error',
-              err => console.error(String(err))
-            );
+      # Parts 41-50
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-            const lines = readline.createInterface({
-              input:child.stdout,
-              crlfDelay:Infinity
-            });
+      # Parts 51-60
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-            let failure = null;
+      # Parts 61-70
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-            for await (const line of lines) {
-              if (!line.startsWith('PART_READY ')) {
-                console.log(line);
-                continue;
-              }
+      # Parts 71-80
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
+      - *make
+      - *upload
+      - *commit
 
-              try {
-                const p = JSON.parse(line.slice(11));
-
-                if (!/^part-\d{4}\.zip$/.test(p.part)) {
-                  throw Error('Invalid part name');
-                }
-
-                const file = path.join(dir,p.part);
-
-                if (
-                  fs.statSync(file).size!==p.bytes
-                  || p.bytes>=480*1024**2
-                ) {
-                  throw Error('Part size mismatch');
-                }
-
-                const result = await client.uploadArtifact(
-                  'sanctuary-v53-'+p.part.slice(0,-4),
-                  [file],
-                  dir,
-                  {
-                    compressionLevel:0,
-                    retentionDays:30
-                  }
-                );
-
-                if (
-                  !result.id
-                  || !(result.size>0)
-                  || result.size>=512*1024**2
-                ) {
-                  throw Error('Artifact upload receipt invalid');
-                }
-
-                receipts.push({
-                  ...p,
-                  id:result.id,
-                  artifact_bytes:result.size,
-                  status:'uploaded'
-                });
-
-                fs.writeFileSync(
-                  'reports/uploads.json.tmp',
-                  JSON.stringify(receipts)
-                );
-
-                fs.renameSync(
-                  'reports/uploads.json.tmp',
-                  'reports/uploads.json'
-                );
-
-                child.stdin.write('OK\n');
-
-              } catch (err) {
-                failure=err;
-                child.stdin.end('STOP\n');
-                break;
-              }
-            }
-
-            const done=await finished;
-
-            if (failure) throw failure;
-
-            if (done.error || done.code!==0) {
-              throw Error(
-                'Extraction failed: '+JSON.stringify(done)
-              );
-            }
-
-      - name: "Exact full-coverage verification"
-        if: ${{ always() && hashFiles('reports/source.json') != '' }}
+      - name: "Write exact extraction and upload coverage"
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
-
-          rc=0
-
-          python3 sanctuary-full.py verify || rc=$?
-
-          if [ -s reports/summary.json ]; then
-            cat reports/summary.json >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p reports
+          if [ -f sanctuary-v53.py ]; then
+            /usr/bin/python3 sanctuary-v53.py report
+          else
+            printf '%s\n' '{"complete":false,"reason":"Workflow stopped before decoder preparation"}' > reports/summary.json
           fi
+          cat reports/summary.json >> "$GITHUB_STEP_SUMMARY"
 
-          exit "$rc"
-
-      - name: "Upload source catalogue, manifests, coverage and errors"
+      - name: "Upload complete coverage, manifests and errors"
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -1248,3 +657,18 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 6
+
+      - name: "Final full-coverage gate"
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY_GATE'
+          import json
+          from pathlib import Path
+          p=Path('reports/summary.json')
+          assert p.is_file(),'Coverage report not generated; inspect failed step above'
+          s=json.loads(p.read_text())
+          print(json.dumps(s,indent=2))
+          assert s.get('complete') is True,'V53 incomplete; inspect uploaded coverage and failed.csv'
+          PY_GATE
