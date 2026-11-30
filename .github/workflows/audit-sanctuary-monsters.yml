@@ -1,798 +1,812 @@
-name: "audit-sanctuary-monsters.yml | V46 | Full SPR Representative Images"
-run-name: "audit-sanctuary-monsters.yml | V46 | Full SPR Representative Images"
+# FILE: .github/workflows/audit-sanctuary-monsters.yml
+# V53 | ALL 8233 numeric SPR IDs, ALL 158040 original SPR files, all 17 packs.
+# No L1J NPC filter, no cardinal-only filter, no bank filter, no game build.
+name: "audit-sanctuary-monsters.yml | V53 | Complete Sanctuary SPR extraction"
+run-name: "V53 | All 8233 IDs / all 158040 source SPR records"
 
 "on":
   workflow_dispatch:
   push:
     branches: [main]
     paths: [".github/workflows/audit-sanctuary-monsters.yml"]
-
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: sanctuary-original-spr-all-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  original-text:
-    name: "V46 | All original SPR IDs"
+  prepare:
+    name: "V53 | Download once and index every original SPR record"
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    env:
-      GH_TOKEN: ${{ github.token }}
-
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Prepare existing original SPR decoder
+      - name: "Restore original release once"
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          mkdir -p downloads original reports
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo apt-get update -qq
-          sudo apt-get install -y -qq p7zip-full python3-pil python3-yaml
-
-          mkdir -p downloads original reports packages representatives
-
-          git show 6777026ae76858dfffbf510a6539c76e2bc217e6:.github/workflows/extract-sanctuary-magic-casts-review.yml > /tmp/verified-v18.yml
-
-          python3 - <<'PY'
-          import ast,yaml
+          sudo apt-get install -y -qq p7zip-full python3-pil
+          gh release download v1.0.0 -R "$GITHUB_REPOSITORY" --pattern 'Sanctuary.of.Aden.-.Copy.*' -D downloads
+          python3 - <<'PY_PARTS'
           from pathlib import Path
-
-          wf=yaml.safe_load(
-              Path('/tmp/verified-v18.yml').read_text('utf-8')
-          )
-
-          marker="cat > /tmp/sanctuary_extract.py <<'PY'\n"
-
-          matches=[
-              s['run']
-              for s in wf['jobs']['extract']['steps']
-              if marker in s.get('run','')
-          ]
-
-          assert len(matches)==1
-
-          source=matches[0].split(
-              marker,1
-          )[1].split('\nPY\n',1)[0]
-
-          classes=[
-              n for n in ast.parse(source).body
-              if isinstance(n,ast.ClassDef)
-              and n.name=='Reader'
-          ]
-
-          assert len(classes)==1
-
-          reader=ast.get_source_segment(
-              source,classes[0]
-          )
-
-          assert reader and 'def decode(self)' in reader
-
-          Path('/tmp/verified_spr_reader.py').write_text(
-              'import struct\nfrom PIL import Image\n'
-              +reader+'\n',
-              'utf-8'
-          )
-          PY
-
-          python3 -m py_compile /tmp/verified_spr_reader.py
-
-      - name: Restore original Sprite IDX and PAK files from release
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          for attempt in 1 2 3; do
-            if gh release download v1.0.0 \
-                --repo "$GITHUB_REPOSITORY" \
-                --pattern 'Sanctuary.of.Aden.-.Copy.*' \
-                --dir downloads; then
-              break
-            fi
-
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-
-            rm -rf downloads
-            mkdir -p downloads
-            sleep 3
-          done
-
-          python3 - <<'PY'
-          from pathlib import Path
-
           base='Sanctuary.of.Aden.-.Copy'
-
-          expected={
-              f'{base}.z{i:02d}':100000000
-              for i in range(1,46)
-          }
-
+          expected={f'{base}.z{i:02d}':100000000 for i in range(1,46)}
           expected[f'{base}.zip']=38808950
-
-          found={
-              p.name:p.stat().st_size
-              for p in Path('downloads').iterdir()
-              if p.is_file()
-          }
-
-          assert found==expected,(
-              'Original release volumes incomplete',
-              found
-          )
-
-          assert sum(found.values())==4538808950
-          PY
-
-          7z x 'downloads/Sanctuary.of.Aden.-.Copy.zip' \
-            'Sanctuary of Aden - Copy/Sprite*.idx' \
-            'Sanctuary of Aden - Copy/Sprite*.pak' \
-            "-o${PWD}/original" -y \
-            > reports/original-extract.log 2>&1 || {
-              tail -n 100 reports/original-extract.log
-              exit 1
-            }
-
-          tail -n 15 reports/original-extract.log
-
+          found={p.name:p.stat().st_size for p in Path('downloads').iterdir() if p.is_file()}
+          assert found==expected, ('Original release parts differ',found)
+          PY_PARTS
+          7z x downloads/Sanctuary.of.Aden.-.Copy.zip 'Sanctuary of Aden - Copy/Sprite*.idx' 'Sanctuary of Aden - Copy/Sprite*.pak' "-o${PWD}/original" -y > reports/original-extract.log
           rm -rf downloads
-
-          df -h .
-
-      - name: Inspect every SPR record and generate one PNG per ID
+      - name: "Create full source extractor and validate code"
         shell: bash
         run: |
           set -euo pipefail
-
-          cat > /tmp/v46_extract.py <<'PY'
-          import base64,csv,hashlib,json,re,struct
+          cat > sanctuary-full.py <<'PY_FULL'
+          import base64, csv, hashlib, html, io, json, math, re, struct, sys, zipfile
+          from collections import Counter, defaultdict
           from pathlib import Path
-          from collections import Counter,defaultdict
-          from PIL import Image
-          from verified_spr_reader import Reader
-
-          ROOT=Path('original/Sanctuary of Aden - Copy')
-          REPORT=Path('reports')
-          PNG=Path('representatives')
-          OUT=Path('packages')
-
-          stems=['Sprite']+[
-              f'Sprite{i:02d}'
-              for i in range(16)
-          ]
-
-          expected={
-              f'{stem}.{ext}'
-              for stem in stems
-              for ext in ('idx','pak')
-          }
-
-          actual={
-              p.name
-              for p in ROOT.iterdir()
-              if p.is_file()
-              and re.fullmatch(
-                  r'Sprite(?:\d+)?\.(idx|pak)',
-                  p.name,
-                  re.I
-              )
-          }
-
-          assert actual==expected,(
-              'Sprite archive mismatch',
-              sorted(actual^expected)
-          )
-
-          groups={}
-          ids=set()
-          regular_ids=set()
-
-          index_total=regular=irregular=0
-
-          for stem in stems:
-
-              idx=ROOT/f'{stem}.idx'
-              pak=ROOT/f'{stem}.pak'
-
-              raw=idx.read_bytes()
-              pak_size=pak.stat().st_size
-
-              count=struct.unpack_from('<I',raw)[0]
-
-              assert len(raw)==4+28*count,idx.name
-
-              rows=[]
-
-              for entry in range(count):
-
-                  pos=4+28*entry
-
-                  offset=struct.unpack_from(
-                      '<I',raw,pos
-                  )[0]
-
-                  name=raw[pos+4:pos+24].split(
-                      b'\0',1
-                  )[0].decode('cp949','replace')
-
-                  size=struct.unpack_from(
-                      '<I',raw,pos+24
-                  )[0]
-
-                  assert 0<size and offset+size<=pak_size,(
-                      idx.name,entry,name
-                  )
-
-                  index_total+=1
-
-                  if not name.lower().endswith('.spr'):
-                      continue
-
-                  match=re.fullmatch(
-                      r'(\d+)(?:-(\d+)_?)?\.spr',
-                      name,
-                      re.I
-                  )
-
-                  assert match,(
-                      'Unhandled SPR filename',
-                      name
-                  )
-
-                  aid=int(match[1])
-
-                  sub=(
-                      int(match[2])
-                      if match[2] is not None
-                      else None
-                  )
-
-                  ids.add(aid)
-
-                  if re.fullmatch(
-                      r'\d+-\d+\.spr',
-                      name,
-                      re.I
-                  ):
-                      regular+=1
-                      regular_ids.add(aid)
-                  else:
-                      irregular+=1
-
-                  rows.append(
-                      (offset,entry,size,name,aid,sub)
-                  )
-
-              groups[pak]=sorted(rows)
-
-          assert (
-              index_total,
-              regular,
-              irregular
-          )==(172369,157978,62)
-
-          assert len(regular_ids)==8233
-          assert len(ids)==8234
-
-          targets=sorted(ids-{0})
-
-          assert len(targets)==8233
-          assert targets[0]==1
-          assert targets[-1]==13269
-
-          total=sum(
-              len(rows)
-              for rows in groups.values()
-          )
-
-          assert total==158040
-
-          best={}
-          states=Counter()
-          per_id=defaultdict(Counter)
-
-          frames_total=0
-
-          with (REPORT/'SPR-record-audit.csv').open(
-              'w',
-              encoding='utf-8-sig',
-              newline=''
-          ) as f:
-
-              writer=csv.writer(f)
-
-              writer.writerow([
-                  'pak',
-                  'entry',
-                  'filename',
-                  'id',
-                  'sub',
-                  'offset',
-                  'bytes',
-                  'sha256',
-                  'frames',
-                  'visible_frames',
-                  'status',
-                  'error'
-              ])
-
-              for pak,rows in groups.items():
-
-                  with pak.open('rb') as stream:
-
-                      for offset,entry,size,name,aid,sub in rows:
-
-                          stream.seek(offset)
-                          raw=stream.read(size)
-
-                          assert len(raw)==size,(
-                              pak.name,entry,name
-                          )
-
-                          digest=hashlib.sha256(
-                              raw
-                          ).hexdigest()
-
-                          n=visible=0
-                          error=''
-                          candidate=None
-                          rank=None
-
-                          try:
-
-                              frames=Reader(raw).decode()
-
-                              n=len(frames)
-                              frames_total+=n
-
-                              for frame,im in enumerate(frames):
-
-                                  if im is None:
-                                      continue
-
-                                  alpha=im.getchannel('A')
-                                  bbox=alpha.getbbox()
-
-                                  if bbox is None:
-                                      continue
-
-                                  visible+=1
-
-                                  score=(
-                                      int(
-                                          sub is not None
-                                          and 0<=sub<8
-                                      ),
-                                      sum(alpha.histogram()[1:]),
-                                      -(
-                                          sub
-                                          if sub is not None
-                                          else 999999
-                                      ),
-                                      -frame
-                                  )
-
-                                  if rank is None or score>rank:
-
-                                      rank=score
-                                      candidate=(im,bbox,frame)
-
-                              state=(
-                                  'visible'
-                                  if candidate is not None
-                                  else 'empty'
-                              )
-
-                          except (
-                              ValueError,
-                              IndexError,
-                              OverflowError,
-                              struct.error,
-                              OSError
-                          ) as exc:
-
-                              state='decode_error'
-                              error=str(exc)
-                              candidate=None
-
-                          if (
-                              candidate is not None
-                              and aid!=0
-                              and (
-                                  aid not in best
-                                  or rank>best[aid]['rank']
-                              )
-                          ):
-
-                              im,bbox,frame=candidate
-
-                              image=im.crop(bbox)
-
-                              image.save(
-                                  PNG/f'{aid}.png',
-                                  format='PNG',
-                                  compress_level=6
-                              )
-
-                              best[aid]={
-                                  'rank':rank,
-                                  'pak':pak.name,
-                                  'entry':entry,
-                                  'filename':name,
-                                  'sub':sub,
-                                  'frame':frame,
-                                  'width':image.width,
-                                  'height':image.height,
-                                  'source_sha256':digest
-                              }
-
-                          states[state]+=1
-                          per_id[aid][state]+=1
-
-                          writer.writerow([
-                              pak.name,
-                              entry,
-                              name,
-                              aid,
-                              sub,
-                              offset,
-                              size,
-                              digest,
-                              n,
-                              visible,
-                              state,
-                              error
-                          ])
-
-                  print(
-                      'Processed',
-                      pak.name,
-                      sum(states.values()),
-                      '/',
-                      total,
-                      'PNG IDs',
-                      len(best),
-                      flush=True
-                  )
-
-          assert sum(states.values())==total
-          assert set(per_id)==ids
-
-          missing=sorted(
-              set(targets)-set(best)
-          )
-
-          assert {
-              int(p.stem)
-              for p in PNG.glob('*.png')
-          }==set(best)
-
-          assert len(best)+len(missing)==len(targets)
-
-          html=OUT/'SLKnight_SPR_Representative_Images.html'
-
-          with html.open(
-              'w',
-              encoding='utf-8'
-          ) as out, (REPORT/'SPR-ID-manifest.csv').open(
-              'w',
-              encoding='utf-8-sig',
-              newline=''
-          ) as f:
-
-              w=csv.writer(f)
-
-              w.writerow([
-                  'id',
-                  'pak',
-                  'entry',
-                  'filename',
-                  'sub',
-                  'frame',
-                  'width',
-                  'height',
-                  'source_sha256',
-                  'png_sha256',
-                  'visible_records',
-                  'empty_records',
-                  'decode_errors',
-                  'status'
-              ])
-
-              out.write('''<!doctype html>
-          <html lang="ko">
-          <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width,initial-scale=1">
-          <title>SPR</title>
-          <style>
-          *{box-sizing:border-box}
-          body{
-              margin:0;
-              background:#20242b;
-              color:#fff;
-              font:14px system-ui,sans-serif
-          }
-          main{
-              display:grid;
-              grid-template-columns:repeat(auto-fill,minmax(110px,1fr));
-              gap:6px;
-              padding:8px
-          }
-          article{
-              min-height:138px;
-              background:#303741;
-              border:1px solid #48505c;
-              border-radius:4px;
-              padding:6px;
-              display:flex;
-              flex-direction:column;
-              align-items:center;
-              justify-content:center;
-              gap:4px
-          }
-          img{
-              max-width:100%;
-              max-height:110px;
-              object-fit:contain;
-              image-rendering:pixelated;
-              cursor:zoom-in
-          }
-          article[hidden]{display:none}
-          header{
-              position:sticky;
-              top:0;
-              background:#20242b;
-              z-index:2;
-              padding:8px;
-              display:flex;
-              gap:10px;
-              align-items:center
-          }
-          dialog{
-              background:#303741;
-              color:#fff;
-              border:1px solid #667;
-              padding:12px;
-              text-align:center
-          }
-          dialog img{
-              max-width:85vw;
-              max-height:80vh;
-              width:auto;
-              height:auto;
-              cursor:default
-          }
-          dialog::backdrop{background:#000b}
-          </style>
-          </head>
-          <body>
-          <header>
-          <input id="search" type="search" placeholder="SPR ID">
-          <span id="count"></span>
-          </header>
-          <main id="grid">''')
-
-              for aid in targets:
-
-                  counts=per_id[aid]
-
-                  if aid not in best:
-
-                      w.writerow(
-                          [aid]+['']*9+[
-                              counts['visible'],
-                              counts['empty'],
-                              counts['decode_error'],
-                              'no_image'
-                          ]
-                      )
-
-                      out.write(
-                          f'<article data-id="{aid}">'
-                          f'<span>추출 실패</span>'
-                          f'<b>{aid}</b>'
-                          f'</article>\n'
-                      )
-
-                      continue
-
-                  m=best[aid]
-
-                  p=PNG/f'{aid}.png'
-
-                  with Image.open(p) as im:
-
-                      im.load()
-
-                      assert im.format=='PNG'
-                      assert im.mode=='RGBA'
-                      assert im.getchannel('A').getbbox()
-
-                      assert im.size==(
-                          m['width'],
-                          m['height']
-                      )
-
-                  data=p.read_bytes()
-
-                  b64=base64.b64encode(
-                      data
-                  ).decode('ascii')
-
-                  w.writerow([
-                      aid,
-                      m['pak'],
-                      m['entry'],
-                      m['filename'],
-                      m['sub'],
-                      m['frame'],
-                      m['width'],
-                      m['height'],
-                      m['source_sha256'],
-                      hashlib.sha256(data).hexdigest(),
-                      counts['visible'],
-                      counts['empty'],
-                      counts['decode_error'],
-                      'ok'
-                  ])
-
-                  out.write(
-                      f'<article data-id="{aid}">'
-                      f'<img loading="lazy" decoding="async" '
-                      f'src="data:image/png;base64,{b64}" '
-                      f'alt="SPR {aid}">'
-                      f'<b>{aid}</b>'
-                      f'</article>\n'
-                  )
-
-              out.write('''
-          </main>
-          <dialog id="zoom">
-          <b id="zoomid"></b>
-          <p><img id="zoomimg" alt=""></p>
-          <button id="close">닫기</button>
-          </dialog>
-          <script>
-          const cards=[
-              ...document.querySelectorAll('article[data-id]')
-          ];
-          const q=document.getElementById('search');
-          const count=document.getElementById('count');
-          const zoom=document.getElementById('zoom');
-          const zoomimg=document.getElementById('zoomimg');
-          const zoomid=document.getElementById('zoomid');
-
-          function filter(){
-              let n=0;
-              for(const card of cards){
-                  card.hidden=!card.dataset.id.includes(
-                      q.value.trim()
-                  );
-                  if(!card.hidden)n++;
-              }
-              count.textContent=n+' / '+cards.length;
-          }
-
-          q.addEventListener('input',filter);
-
-          filter();
-
-          document.getElementById('grid').addEventListener(
-              'click',e=>{
-                  if(e.target.tagName==='IMG'){
-                      zoomimg.src=e.target.src;
-                      zoomid.textContent=e.target.closest(
-                          'article'
-                      ).dataset.id;
-                      zoom.showModal();
-                  }
-              }
-          );
-
-          document.getElementById('close').addEventListener(
-              'click',()=>zoom.close()
-          );
-          </script>
-          </body>
-          </html>''')
-
-          body=html.read_bytes()
-
-          assert body.count(
-              b'<article data-id='
-          )==len(targets)
-
-          assert body.count(
-              b'src="data:image/png;base64,'
-          )==len(best)
-
-          summary={
-              'indexed_records':index_total,
-              'spr_records':total,
-              'regular_spr':regular,
-              'irregular_spr':irregular,
-              'ids_including_zero':len(ids),
-              'target_ids':len(targets),
-              'processed_records':sum(states.values()),
-              'record_status':dict(states),
-              'decoded_frames':frames_total,
-              'representative_images':len(best),
-              'ids_without_image':missing,
-              'complete':not missing
-          }
-
-          (REPORT/'summary.json').write_text(
-              json.dumps(
-                  summary,
-                  ensure_ascii=False,
-                  indent=2
-              ),
-              'utf-8'
-          )
-
-          print(
-              json.dumps(
-                  summary,
-                  ensure_ascii=False
-              ),
-              flush=True
-          )
-          PY
-
-          python3 -m py_compile /tmp/v46_extract.py
-
-          python3 /tmp/v46_extract.py
-
-      - name: Upload single-scroll representative HTML
-        if: always()
+          from PIL import Image, GifImagePlugin
+
+          EXPECTED = (17, 172369, 158040, 157978, 8233, 62)
+          SHARDS = 32
+          LIMIT = 350 * 1024**2
+          ROOT = Path('original/Sanctuary of Aden - Copy')
+          REPORT = Path('reports')
+
+          def digest(raw): return hashlib.sha256(raw).hexdigest()
+          def dump(obj): return json.dumps(obj, ensure_ascii=True, separators=(',', ':')).encode()
+          def require(ok, msg):
+              if not ok: raise RuntimeError(str(msg))
+          def write_json(path, obj):
+              Path(path).parent.mkdir(parents=True, exist_ok=True)
+              Path(path).write_bytes(dump(obj))
+          def read_json(path): return json.loads(Path(path).read_bytes())
+          def write_csv(path, rows):
+              Path(path).parent.mkdir(parents=True, exist_ok=True)
+              with Path(path).open('w', encoding='utf-8-sig', newline='') as f:
+                  if rows:
+                      fields = list(dict.fromkeys(k for row in rows for k in row))
+                      w = csv.DictWriter(f, fieldnames=fields); w.writeheader(); w.writerows(rows)
+
+          def scan(root, expected=EXPECTED):
+              # Original index format from the existing V1.5 extractor: u32 count + 28 bytes per entry.
+              idxs = sorted(root.glob('Sprite*.idx'))
+              paks = sorted(root.glob('Sprite*.pak'))
+              require({p.stem for p in idxs} == {p.stem for p in paks}, 'IDX/PAK pair mismatch')
+              rows, total, regular, ids = [], 0, 0, set()
+              for idx in idxs:
+                  pak = idx.with_suffix('.pak'); size = pak.stat().st_size; data = idx.read_bytes()
+                  require(len(data) >= 4, 'Truncated IDX ' + idx.name)
+                  count = struct.unpack_from('<I', data)[0]
+                  require(len(data) == 4+28*count, 'IDX size mismatch ' + idx.name)
+                  for i in range(count):
+                      off, name_bytes, n = struct.unpack_from('<I20sI', data, 4+28*i)
+                      name = name_bytes.split(b'\0',1)[0].decode('cp949',errors='replace')
+                      require(n > 0 and off+n <= size, ('Bad PAK bounds', idx.name, i, name))
+                      total += 1
+                      if not name.lower().endswith('.spr'): continue
+                      require('/' not in name and '\\' not in name and name not in ('.','..'),'Unsafe SPR filename')
+                      m = re.fullmatch(r'(\d+)-(\d+)\.spr',name,re.I)
+                      if m:
+                          a,s = map(int,m.groups()); ids.add(a); regular += 1
+                      else: a=s=None
+                      # Each original IDX entry is distinct; never deduplicate identical images or names.
+                      key = f'{idx.stem}/{i:06d}'
+                      rows.append(dict(key=key,pak=idx.stem,idx_record=i,filename=name,offset=off,bytes=n,
+                                       actor=a,sub=s,bank=s//8*8 if s is not None else None,
+                                       direction=s%8 if s is not None else None))
+              counts = (len(idxs),total,len(rows),regular,len(ids),len(rows)-regular)
+              require(counts == expected, ('Original source counts differ', counts, expected))
+              require(len({r['key'] for r in rows}) == len(rows), 'Duplicate original entry key')
+              return rows, counts
+
+          def prepare():
+              rows, counts = scan(ROOT)
+              expected_catalog='4d5b0e708df49ee70bc9d56619705c17d46cd6158cced7e3ac9bc001d89f502f'
+              catalog=sorted((r['pak'],r['filename'].lower(),r['offset'],r['bytes']) for r in rows)
+              require(digest(dump(catalog))==expected_catalog,'Original 158040-record catalogue differs from verified inventory')
+              # Every source entry is assigned once. Keep pack/name/offset/hash; include irregular files.
+              # Sorting by actor puts related motion files together. Shards are balanced by bytes and count.
+              rows.sort(key=lambda r:(r['actor'] is None,r['actor'] if r['actor'] is not None else 0,r['pak'],r['sub'] if r['sub'] is not None else -1,r['idx_record']))
+              weights=[r['bytes']+12000 for r in rows]; total=sum(weights); groups=[[] for _ in range(SHARDS)]
+              acc=0
+              for r,w in zip(rows,weights):
+                  i=min(SHARDS-1,acc*SHARDS//total); r['shard']=i+1; groups[i].append(r); acc+=w
+              require(all(groups),'Empty shard')
+              out=Path('source-parts');out.mkdir(exist_ok=True)
+              opened={}
+              try:
+                  for i,group in enumerate(groups,1):
+                      dest=out/f'source-{i:02d}.zip'
+                      with zipfile.ZipFile(dest,'w',zipfile.ZIP_STORED,allowZip64=True) as z:
+                          for r in group:
+                              if r['pak'] not in opened: opened[r['pak']]=(ROOT/(r['pak']+'.pak')).open('rb')
+                              f=opened[r['pak']]; f.seek(r['offset']); raw=f.read(r['bytes'])
+                              require(len(raw)==r['bytes'],('Short source read',r['key']))
+                              r['sha256']=digest(raw); z.writestr('raw/'+r['key']+'/'+r['filename'],raw)
+                          z.writestr('source.json',dump(group))
+                      require(dest.stat().st_size < 480*1024**2, ('Source artifact too large',dest.name))
+                      with zipfile.ZipFile(dest) as z:
+                          require(z.testzip() is None,('Source ZIP CRC failure',dest.name))
+                          require(len(z.namelist())==len(group)+1,('Source ZIP count mismatch',dest.name))
+                      print('SOURCE',i,len(group),dest.stat().st_size,flush=True)
+              finally:
+                  for f in opened.values(): f.close()
+              write_json(REPORT/'source.json',rows);write_csv(REPORT/'source.csv',rows)
+              write_json(REPORT/'source-summary.json',dict(paks=counts[0],idx_entries=counts[1],spr=counts[2],numeric=counts[3],actors=counts[4],irregular=counts[5],shards=SHARDS))
+              print('SOURCE ALL',counts,flush=True)
+
+          class Reader:
+              # Existing Sanctuary block decoder, with data-derived bounds and original frame origins.
+              def __init__(self,data): self.data=data;self.pos=0
+              def read(self,fmt):
+                  n=struct.calcsize(fmt)
+                  require(self.pos+n<=len(self.data),'Truncated SPR')
+                  out=struct.unpack_from(fmt,self.data,self.pos);self.pos+=n
+                  return out[0] if len(out)==1 else out
+              def decode(self):
+                  count=self.read('<B'); palette=None
+                  if count==255:
+                      n=self.read('<B') or 256;palette=[self.read('<H') for _ in range(n)];count=self.read('<B')
+                  require(count>0,'Zero declared frames')
+                  frames=[];header=[]
+                  for _ in range(count):
+                      box=self.read('<hhhh');dims=self.read('<HH');n=self.read('<H')
+                      require(n*5<=len(self.data)-self.pos,'Truncated frame block list')
+                      frames.append([self.read('<bbBH') for _ in range(n)])
+                      header.append([*box,*dims,n])
+                  nb=self.read('<i')
+                  require(0<=nb and nb*4+4<=len(self.data)-self.pos,'Invalid block table')
+                  offsets=[self.read('<i') for _ in range(nb)];self.read('<i');start=self.pos
+                  used={b[3] for group in frames for b in group}
+                  require(all(i<nb for i in used),'Block ID outside table')
+                  pixels={}
+                  for bi in sorted(used):
+                      p=start+offsets[bi];require(start<=p and p+4<=len(self.data),'Invalid block offset')
+                      def byte():
+                          nonlocal p
+                          require(p<len(self.data),'Truncated pixel data');v=self.data[p];p+=1;return v
+                      sx=byte();sy=byte();byte();h=byte();pts=[]
+                      for y in range(h):
+                          x=sx
+                          for _ in range(byte()):
+                              x+=byte()//2
+                              for _ in range(byte()):
+                                  if palette is None: c=byte()|(byte()<<8)
+                                  else:
+                                      ix=byte();require(ix<len(palette),'Palette outside table');c=palette[ix]
+                                  require(x<24 and sy+y<24,'Pixel outside block')
+                                  if c!=32768: pts.append((x,sy+y,(((c>>10)&31)*255//31,((c>>5)&31)*255//31,(c&31)*255//31,255)))
+                                  x+=1
+                      pixels[bi]=pts
+                  positioned=[]
+                  for group in frames:
+                      points=[]
+                      for a,b,kind,bi in group:
+                          half=int((a-1 if a<0 else a)/2)
+                          points.append((24*(b+a-half),12*(b-half),bi))
+                      positioned.append(points)
+                  # Use the same world origin throughout an animation; never recenter each frame.
+                  allpoints=[(x,y) for group in positioned for x,y,_ in group]
+                  minx=min([0]+[x for x,y in allpoints]);miny=min([0]+[y for x,y in allpoints])
+                  maxx=max([1]+[x+24 for x,y in allpoints]);maxy=max([1]+[y+24 for x,y in allpoints])
+                  w,h=maxx-minx,maxy-miny
+                  require(w<=65535 and h<=65535,'GIF canvas exceeds format')
+                  images=[];blank=0
+                  for group in positioned:
+                      if not group:
+                          images.append((Image.new('RGBA',(1,1)),0,0));blank+=1;continue
+                      x0=min(x for x,y,_ in group); y0=min(y for x,y,_ in group)
+                      x1=max(x+24 for x,y,_ in group); y1=max(y+24 for x,y,_ in group)
+                      image=Image.new('RGBA',(x1-x0,y1-y0));out=image.load()
+                      for x,y,bi in group:
+                          for px,py,c in pixels[bi]: out[x+px-x0,y+py-y0]=c
+                      if not image.getbbox(): blank+=1
+                      images.append((image,x0-minx,y0-miny))
+                  return (w,h),(-minx,-miny),images,header,blank
+
+          def gifify(size, images):
+              # Independent GIF frames preserve blank and repeated frames (Pillow save_all can merge them).
+              w,h=size; buf=io.BytesIO()
+              buf.write(b'GIF89a'+struct.pack('<HHBBB',w,h,0xF7,255,0)+bytes(768))
+              buf.write(b'\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00')
+              for i,(img,x,y) in enumerate(images):
+                  if i==0 and (img.size!=size or x or y):
+                      full=Image.new('RGBA',size);full.paste(img,(x,y));img=full;x=y=0
+                  pal=img.convert('RGB').quantize(colors=255)
+                  pal.paste(255,mask=img.getchannel('A').point(lambda v:255 if v==0 else 0))
+                  colors=pal.getpalette();pal.putpalette(colors+[0]*(768-len(colors)))
+                  for chunk in GifImagePlugin.getdata(pal,offset=(x,y),duration=150,disposal=2,transparency=255,include_color_table=True): buf.write(chunk)
+              buf.write(b';');raw=buf.getvalue()
+              with Image.open(io.BytesIO(raw)) as check:
+                  require(check.size==size and check.n_frames==len(images),'GIF frame count or size mismatch')
+                  for i in range(check.n_frames): check.seek(i);check.load()
+              return raw
+
+          def viewer(rows):
+              # Self-contained HTML per part; images stay alongside the HTML inside the extracted ZIP.
+              data=json.dumps(rows,ensure_ascii=True,separators=(',',':')).replace('<','\\u003c')
+              return ('''<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sanctuary SPR full extraction</title><style>body{font:15px system-ui;margin:20px;background:#f2f4f7;color:#17212b}input,select{padding:9px;max-width:90vw}img{image-rendering:pixelated;max-width:90vw;max-height:65vh}section{margin-top:12px;padding:16px;background:white;border:1px solid #ccd2d9}pre{white-space:pre-wrap}</style><h2>Sanctuary original SPR</h2><p>Search by SPR ID / filename / pack. Raw image-key, bank and direction are not confirmed action names.</p><input id="q" placeholder="SPR ID / filename" type="search"><select id="sel"></select><section><img id="pic"><pre id="info"></pre><a id="raw">Original SPR</a></section><script id="data" type="application/json">'''+data+'''</script><script>const D=JSON.parse(document.getElementById('data').textContent),q=document.getElementById('q'),s=document.getElementById('sel'),p=document.getElementById('pic'),t=document.getElementById('info'),a=document.getElementById('raw');let v=[];function show(){const r=v[+s.value];if(!r){p.removeAttribute('src');a.removeAttribute('href');t.textContent='No matches';return}if(r.gif)p.src=r.gif;else p.removeAttribute('src');a.href=r.raw;t.textContent=JSON.stringify(r,null,2)}function filter(){const k=q.value.trim().toLowerCase();v=D.filter(r=>!k||(String(r.actor)===k||r.filename.toLowerCase().includes(k)||r.pak.toLowerCase().includes(k)));s.replaceChildren(...v.map((r,i)=>new Option(r.pak+' / '+r.filename+' / '+r.status,i)));show()}q.oninput=filter;s.onchange=show;filter()</script></html>''').encode()
+
+          class Parts:
+              def __init__(self,root): self.root=root;root.mkdir(parents=True,exist_ok=True);self.n=0;self.z=None;self.rows=[];self.bytes=0;self.parts=[]
+              def close(self):
+                  if self.z is None:return
+                  # Per-part viewer and manifest refer only to files included in this part.
+                  self.z.writestr('manifest.json',dump(self.rows));self.z.writestr('viewer.html',viewer(self.rows));self.z.close()
+                  path=self.parts[-1];require(path.stat().st_size < 480*1024**2,('Output part exceeds safe size',path.name))
+                  with zipfile.ZipFile(path) as check:
+                      require(check.testzip() is None,('Output ZIP CRC failure',path.name))
+                      names=check.namelist();require(len(names)==len(set(names)),('Duplicate archive path',path.name))
+                      expected={'manifest.json','viewer.html'}|{r['raw'] for r in self.rows}|{r['gif'] for r in self.rows if r.get('gif')}
+                      require(set(names)==expected,('Archive entries differ',path.name))
+                      for r in self.rows:
+                          require(digest(check.read(r['raw']))==r['sha256'],('Archived raw mismatch',r['key']))
+                          if r.get('gif'):require(digest(check.read(r['gif']))==r['gif_sha256'],('Archived GIF mismatch',r['key']))
+                  self.z=None
+              def add(self,r,raw,gif):
+                  cost=len(raw)+len(gif or b'')+4096
+                  require(cost< LIMIT,('Single sprite exceeds shard size',r['key']))
+                  if self.z is None or self.bytes+cost>LIMIT:
+                      self.close();self.n+=1;path=self.root/f'part-{self.n:03d}.zip';self.parts.append(path)
+                      self.z=zipfile.ZipFile(path,'w',zipfile.ZIP_STORED,allowZip64=True);self.rows=[];self.bytes=0
+                  r['part']=self.parts[-1].name;self.z.writestr(r['raw'],raw)
+                  if gif is not None:self.z.writestr(r['gif'],gif)
+                  self.rows.append(r);self.bytes+=cost
+
+          def extract(shard):
+              src=Path('input')/f'source-{shard:02d}.zip';root=Path('output')
+              parts=Parts(root/'parts');results=[]
+              with zipfile.ZipFile(src) as z:
+                  rows=json.loads(z.read('source.json'))
+                  require(all(r['shard']==shard for r in rows),'Wrong source shard')
+                  require(set(z.namelist())=={'source.json'}|{'raw/'+r['key']+'/'+r['filename'] for r in rows},'Source ZIP set mismatch')
+                  for i,r in enumerate(rows,1):
+                      rec=dict(r,raw='raw/'+r['key']+'/'+r['filename']); raw=z.read(rec['raw']); gif=None
+                      require(len(raw)==r['bytes'] and digest(raw)==r['sha256'],('Source hash mismatch',r['key']))
+                      try:
+                          size,origin,images,headers,blank=Reader(raw).decode()
+                          gif=gifify(size,images)
+                          rec.update(status='decoded',gif='gifs/'+r['key']+'/'+Path(r['filename']).stem+'.gif',gif_sha256=digest(gif),frames=len(images),blank_frames=blank,canvas=list(size),origin=list(origin),frame_headers=headers)
+                      except Exception as exc:
+                          # Preserve original bytes and explicit error. No retry with the same decoder and no false PASS.
+                          rec.update(status='decode_failed',error=f'{type(exc).__name__}: {exc}')
+                      parts.add(rec,raw,gif);results.append(rec)
+                      if i%250==0: print('DECODE',shard,i,len(rows),flush=True)
+              parts.close()
+              require(len(results)==len(rows) and {r['key'] for r in results}=={r['key'] for r in rows},'Shard coverage mismatch')
+              write_json(root/'report.json',results);write_csv(root/'report.csv',results)
+              failures=[r for r in results if r['status']!='decoded'];write_json(root/'errors.json',failures);write_csv(root/'errors.csv',failures)
+              print('SHARD',shard,'raw',len(results),'decoded',len(results)-len(failures),'failed',len(failures),'parts',len(parts.parts),flush=True)
+              # Report all failures, then aggregate gate decides the final extraction result.
+
+          def verify():
+              source=read_json('source/source.json'); bykey={r['key']:r for r in source};results=[]
+              files=sorted(Path('shard-reports').rglob('report.json'))
+              for p in files:results.extend(read_json(p))
+              seen=Counter(r['key'] for r in results)
+              missing=sorted(set(bykey)-set(seen));extra=sorted(set(seen)-set(bykey));duplicates=sorted(k for k,n in seen.items() if n!=1)
+              inconsistent=[r['key'] for r in results if r['key'] in bykey and any(r.get(k)!=v for k,v in bykey[r['key']].items())]
+              failed=[r for r in results if r.get('status')!='decoded']; good=[r for r in results if r.get('status')=='decoded']
+              good_ids={r['actor'] for r in good if r['actor'] is not None};source_ids={r['actor'] for r in source if r['actor'] is not None}
+              actor_counts=Counter(r['actor'] for r in source if r['actor'] is not None); good_counts=Counter(r['actor'] for r in good if r['actor'] is not None)
+              incomplete=sorted(a for a,n in actor_counts.items() if good_counts[a]!=n)
+              summary=dict(expected_spr=EXPECTED[2],source_records=len(source),processed=len(results),decoded=len(good),failed=len(failed),missing=len(missing),extra=len(extra),duplicates=len(duplicates),inconsistent=len(inconsistent),expected_actors=EXPECTED[4],source_actors=len(source_ids),actors_with_any_decoded=len(good_ids),fully_decoded_actors=len(source_ids)-len(incomplete),incomplete_actors=len(incomplete),irregular_source=sum(r['actor'] is None for r in source),irregular_decoded=sum(r['actor'] is None for r in good),shard_reports=len(files),frames=sum(r.get('frames',0) for r in good))
+              ok=(len(source)==len(results)==len(good)==EXPECTED[2] and len(source_ids)==len(good_ids)==EXPECTED[4] and len(files)==SHARDS and not any((failed,missing,extra,duplicates,inconsistent,incomplete)) and summary['irregular_decoded']==EXPECTED[5])
+              import os
+              summary['shard_jobs_result']=os.environ.get('SHARD_JOBS_RESULT','local')
+              ok=ok and summary['shard_jobs_result'] in ('success','local')
+              summary['complete']=ok; REPORT.mkdir(exist_ok=True)
+              write_json(REPORT/'summary.json',summary);write_csv(REPORT/'all-results.csv',results);write_csv(REPORT/'failed.csv',failed)
+              write_json(REPORT/'coverage-errors.json',dict(missing=missing,extra=extra,duplicates=duplicates,inconsistent=inconsistent,incomplete_actor_ids=incomplete))
+              write_csv(REPORT/'actor-coverage.csv',[dict(actor=a,expected=n,decoded=good_counts[a],missing_or_failed=n-good_counts[a]) for a,n in sorted(actor_counts.items())])
+              print(json.dumps(summary,indent=2),flush=True)
+              require(ok,'FULL EXTRACTION FAILED: see summary and coverage errors')
+
+          if __name__=='__main__':
+              if sys.argv[1]=='prepare':prepare()
+              elif sys.argv[1]=='extract':extract(int(sys.argv[2]))
+              elif sys.argv[1]=='verify':verify()
+              else:raise RuntimeError('Unknown command')
+          PY_FULL
+          python3 -m py_compile sanctuary-full.py
+          python3 sanctuary-full.py prepare
+          rm -rf original
+      - name: "Upload full inventory and reusable extractor"
         uses: actions/upload-artifact@v4
         with:
-          name: audit-sanctuary-monsters-v46-all-spr-html
-          path: packages/SLKnight_SPR_Representative_Images.html
+          name: sanctuary-v53-source-catalogue
+          path: |
+            reports/source.json
+            reports/source.csv
+            reports/source-summary.json
+            reports/original-extract.log
+            sanctuary-full.py
           if-no-files-found: error
           retention-days: 30
-
-      - name: Upload full SPR audit
-        if: always()
+          compression-level: 6
+      - name: "Upload source shard 01"
         uses: actions/upload-artifact@v4
         with:
-          name: audit-sanctuary-monsters-v46-all-spr-audit
-          path: reports/
-          if-no-files-found: warn
-          retention-days: 30
+          name: sanctuary-v53-source-01
+          path: source-parts/source-01.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 02"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-02
+          path: source-parts/source-02.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 03"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-03
+          path: source-parts/source-03.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 04"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-04
+          path: source-parts/source-04.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 05"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-05
+          path: source-parts/source-05.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 06"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-06
+          path: source-parts/source-06.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 07"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-07
+          path: source-parts/source-07.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 08"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-08
+          path: source-parts/source-08.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 09"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-09
+          path: source-parts/source-09.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 10"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-10
+          path: source-parts/source-10.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 11"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-11
+          path: source-parts/source-11.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 12"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-12
+          path: source-parts/source-12.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 13"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-13
+          path: source-parts/source-13.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 14"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-14
+          path: source-parts/source-14.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 15"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-15
+          path: source-parts/source-15.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 16"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-16
+          path: source-parts/source-16.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 17"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-17
+          path: source-parts/source-17.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 18"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-18
+          path: source-parts/source-18.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 19"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-19
+          path: source-parts/source-19.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 20"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-20
+          path: source-parts/source-20.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 21"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-21
+          path: source-parts/source-21.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 22"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-22
+          path: source-parts/source-22.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 23"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-23
+          path: source-parts/source-23.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 24"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-24
+          path: source-parts/source-24.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 25"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-25
+          path: source-parts/source-25.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 26"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-26
+          path: source-parts/source-26.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 27"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-27
+          path: source-parts/source-27.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 28"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-28
+          path: source-parts/source-28.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 29"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-29
+          path: source-parts/source-29.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 30"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-30
+          path: source-parts/source-30.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 31"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-31
+          path: source-parts/source-31.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: "Upload source shard 32"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-source-32
+          path: source-parts/source-32.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
-      - name: Verify complete representative extraction
+  extract:
+    name: "V53 | Decode all records in shard ${{ matrix.shard }}"
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32"]
+    steps:
+      - name: "Install verified decoder dependency"
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pil
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanctuary-v53-source-catalogue
+          path: catalogue
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanctuary-v53-source-${{ matrix.shard }}
+          path: input
+      - name: "Decode every source file without exclusions"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 catalogue/sanctuary-full.py extract "$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
+      - name: "Upload output part 001"
+        if: ${{ always() && hashFiles('output/parts/part-001.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-001
+          path: output/parts/part-001.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 002"
+        if: ${{ always() && hashFiles('output/parts/part-002.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-002
+          path: output/parts/part-002.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 003"
+        if: ${{ always() && hashFiles('output/parts/part-003.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-003
+          path: output/parts/part-003.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 004"
+        if: ${{ always() && hashFiles('output/parts/part-004.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-004
+          path: output/parts/part-004.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 005"
+        if: ${{ always() && hashFiles('output/parts/part-005.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-005
+          path: output/parts/part-005.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 006"
+        if: ${{ always() && hashFiles('output/parts/part-006.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-006
+          path: output/parts/part-006.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 007"
+        if: ${{ always() && hashFiles('output/parts/part-007.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-007
+          path: output/parts/part-007.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 008"
+        if: ${{ always() && hashFiles('output/parts/part-008.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-008
+          path: output/parts/part-008.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 009"
+        if: ${{ always() && hashFiles('output/parts/part-009.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-009
+          path: output/parts/part-009.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 010"
+        if: ${{ always() && hashFiles('output/parts/part-010.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-010
+          path: output/parts/part-010.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 011"
+        if: ${{ always() && hashFiles('output/parts/part-011.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-011
+          path: output/parts/part-011.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Upload output part 012"
+        if: ${{ always() && hashFiles('output/parts/part-012.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-spr-${{ matrix.shard }}-012
+          path: output/parts/part-012.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      # No silent drop if the unexpected number of parts exceeds the normal upload slots.
+      - name: "Preserve any additional parts"
+        if: ${{ always() && hashFiles('output/parts/part-013.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-overflow-${{ matrix.shard }}
+          path: |
+            output/parts/*.zip
+            !output/parts/part-001.zip
+            !output/parts/part-002.zip
+            !output/parts/part-003.zip
+            !output/parts/part-004.zip
+            !output/parts/part-005.zip
+            !output/parts/part-006.zip
+            !output/parts/part-007.zip
+            !output/parts/part-008.zip
+            !output/parts/part-009.zip
+            !output/parts/part-010.zip
+            !output/parts/part-011.zip
+            !output/parts/part-012.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: "Check output distribution"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s output/report.json
+          test ! -f output/parts/part-013.zip
+      - name: "Upload all shard outcomes, including failures"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-shard-report-${{ matrix.shard }}
+          path: |
+            output/report.json
+            output/report.csv
+            output/errors.json
+            output/errors.csv
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
 
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          s=json.loads(
-              Path('reports/summary.json').read_text('utf-8')
-          )
-
-          assert s['processed_records']==158040
-
-          assert s['target_ids']==8233
-
-          assert s['representative_images']==8233,(
-              s['ids_without_image']
-          )
-
-          assert s['complete']
-
-          print(
-              'PASS: all 8233 positive SPR IDs '
-              'have one verified representative PNG.'
-          )
-          PY
+  verify:
+    name: "V53 | Exact full-coverage gate: zero omissions or failed decodes"
+    needs: [prepare, extract]
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanctuary-v53-source-catalogue
+          path: catalogue
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sanctuary-v53-shard-report-*
+          path: shard-reports
+          merge-multiple: false
+      - name: "Verify exact source and output record sets"
+        env:
+          SHARD_JOBS_RESULT: ${{ needs.extract.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pil
+          mkdir -p source reports
+          cp catalogue/reports/source.json source/source.json
+          rc=0
+          python3 catalogue/sanctuary-full.py verify || rc=$?
+          if [ -s reports/summary.json ]; then cat reports/summary.json >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+      - name: "Upload complete coverage and errors"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanctuary-v53-complete-coverage
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
