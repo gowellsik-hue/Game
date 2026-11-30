@@ -23,11 +23,11 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Restore current V5.6
+      - name: Restore V5.6 with stable save background
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46334320952
+          run-id: 46359675574
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
@@ -87,14 +87,17 @@ jobs:
           Path('/tmp/sl56-md5').write_text(
               md5,'ascii'
           )
+
+          print('PASS stable save-background deployment')
+
           PYTHON
 
-      - name: Preserve original map spriteset during saving
+      - name: Separate character restoration from native map entry
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl56_handoff.rb <<'RUBY'
+          cat > /tmp/sl56_native_entry.rb <<'RUBY'
           # encoding: UTF-8
 
           require 'zlib'
@@ -105,7 +108,8 @@ jobs:
             File.binread(path)
           )
 
-          raise 'Script count' unless rows.size==137
+          raise 'Original script count' unless
+            rows.size==137
 
           before=rows.map{
             |r|Marshal.dump(r)
@@ -116,13 +120,40 @@ jobs:
           }
 
           src=raw.map{
-            |s|s.dup.force_encoding('UTF-8').gsub(
-              "\r\n","\n"
-            )
+            |s|s.dup.force_encoding(
+              'UTF-8'
+            ).gsub("\r\n","\n")
           }
 
-          raise 'Script encoding' unless
+          raise 'Original encoding' unless
             src.all?(&:valid_encoding?)
+
+          raise 'Original script identity' unless
+            rows[76][1]=='Scene_Title' &&
+            rows[78][1]=='Scene_Map' &&
+            rows[86][1]=='Scene_Save' &&
+            rows[87][1]=='Scene_Load'
+
+          raise 'Stable map handoff missing' unless
+            src[78].include?(
+              '@spriteset ||= Spriteset_Map.new'
+            ) &&
+            src[113].include?(
+              'return @spriteset if @spriteset'
+            )
+
+          def one(s,pattern,replacement)
+
+            count=s.scan(pattern).size
+
+            raise "Expected one anchor #{pattern.inspect}, got #{count}" unless
+              count==1
+
+            s.sub(pattern){
+              replacement
+            }
+
+          end
 
           def walk(node,&block)
 
@@ -139,376 +170,405 @@ jobs:
 
           end
 
-          def methods(s,kind,klass,names)
+          def get_method(source,name)
 
-            out=[]
-
-            walk(
-              RubyVM::AbstractSyntaxTree.parse(s)
-            ) do |n|
-
-              next unless n.type==kind
-
-              head=n.children[0]
-
-              next unless
-                head.respond_to?(:children) &&
-                head.children.last==klass.to_sym
-
-              walk(n.children.last) do |m|
-
-                next unless
-                  m.type==:DEFN &&
-                  names.include?(m.children[0])
-
-                a=m.first_lineno-1
-
-                b=m.last_lineno
-
-                out<<[
-                  a,b,
-                  s.lines[a...b].join,
-                  m.children[0]
-                ]
-
-              end
-
-            end
-
-            out
-
-          end
-
-          def calls(body,ivar,name)
-
-            out=[]
+            found=[]
 
             walk(
-              RubyVM::AbstractSyntaxTree.parse(body)
-            ) do |n|
-
-              next unless n.type==:CALL
-
-              r,m,args=n.children
-
-              next unless
-                r.respond_to?(:type) &&
-                r.type==:IVAR &&
-                r.children==[ivar] &&
-                m==name &&
-                args.nil?
-
-              raise 'Unexpected multiline call' unless
-                n.first_lineno==n.last_lineno
-
-              out<<[
-                n.first_lineno-1,
-                n.first_column,
-                n.last_column
-              ]
-
-            end
-
-            out
-
-          end
-
-          def substitute_call(body,loc,code)
-
-            line,a,b=loc
-
-            ls=body.lines
-
-            text=ls.fetch(line)
-
-            original=text.byteslice(a,b-a)
-
-            raise 'Wrong disposal call' unless
-              original.match?(
-                /\A@spriteset\s*\.\s*dispose(?:\(\))?\z/
+              RubyVM::AbstractSyntaxTree.parse(
+                source
               )
+            ) do |node|
 
-            ls[line]=
-              text.byteslice(0,a)+
-              code+
-              text.byteslice(b..-1)
+              next unless
+                node.type==:DEFN &&
+                node.children[0]==name.to_sym
 
-            ls.join
+              a=node.first_lineno-1
+
+              b=node.last_lineno
+
+              found<<source.lines[a...b].join
+
+            end
+
+            raise "Original method #{name}: #{found.size}" unless
+              found.size==1
+
+            found.first
 
           end
 
-          def one(s,pat,&block)
+          def original_line(source,pattern)
 
-            raise "Unexpected anchor #{pat.inspect}: #{s.scan(pat).size}" unless
-              s.scan(pat).size==1
+            lines=source.lines.select{
+              |l|l.strip.match?(pattern)
+            }
 
-            s.sub(pat,&block)
+            raise "Original entry #{pattern.inspect}: #{lines.size}" unless
+              lines.size==1
+
+            lines.first.strip
 
           end
 
-          new_pat=/^([ \t]*)@spriteset[ \t]*=[ \t]*Spriteset_Map\.new(?:\(\))?([ \t]*(?:#.*)?)$/
-
-          map_methods=methods(
-            src[78],
-            :CLASS,
-            'Scene_Map',
-            [:main,:dispose]
+          title=get_method(
+            src[76],
+            'command_new_game'
           )
 
-          main=map_methods.select{
-            |a,b,s,n|
-            n==:main &&
-            s.scan(new_pat).size==1
+          map_new=original_line(
+            title,
+            /\A\$game_map\s*=\s*Game_Map\.new(?:\(\))?\z/
+          )
+
+          player_new=original_line(
+            title,
+            /\A\$game_player\s*=\s*Game_Player\.new(?:\(\))?\z/
+          )
+
+          setup=original_line(
+            title,
+            /\A\$game_map\.setup\(\$data_system\.start_map_id\)\z/
+          )
+
+          moveto=original_line(
+            title,
+            /\A\$game_player\.moveto\(\$data_system\.start_x,\s*\$data_system\.start_y\)\z/
+          )
+
+          refresh=original_line(
+            title,
+            /\A\$game_player\.refresh(?:\(\))?\z/
+          )
+
+          autoplay=original_line(
+            title,
+            /\A\$game_map\.autoplay(?:\(\))?\z/
+          )
+
+          scene_entry=original_line(
+            title,
+            /\A\$scene\s*=\s*Scene_Map\.new(?:\(\))?\z/
+          )
+
+          native_update=title.lines.select{
+            |line|line.strip.match?(
+              /\A\$game_map\.update(?:\(\))?\z/
+            )
           }
 
-          raise 'Original map main' unless
-            main.size==1
+          raise 'Ambiguous original map update' unless
+            native_update.size<=1
 
-          raise 'Original map main missing loop' unless
-            main[0][2].include?('loop do')
-
-          cleanups=map_methods.flat_map do |a,b,s,n|
-
-            calls(
-              s,
-              :@spriteset,
-              :dispose
-            ).map{
-              |loc|[a,b,s,n,loc]
-            }
-
-          end
-
-          puts(
-            "Map lifecycle: "+
-            map_methods.map{
-              |a,b,s,n|[n,a+1,b]
-            }.inspect
-          )
-
-          puts(
-            "Map cleanup: "+
-            cleanups.map{
-              |a,b,s,n,loc|
-              [
-                n,
-                a+loc[0]+1,
-                s.lines[loc[0]].strip
-              ]
-            }.inspect
-          )
-
-          raise 'Map cleanup count' unless
-            cleanups.size==1
-
-          ma,mb,map_body,_=main.first
-
-          ca,cb,cleanup_body,cleanup_method,loc=
-            cleanups.first
-
-          if cleanup_method==:main
-
-            loop_end=cleanup_body.lines.rindex{
-              |l|l.include?('#루프 끝')
-            }
-
-            raise 'Map cleanup before loop end' if
-              loop_end && loc[0]<=loop_end
-
-            creation=cleanup_body.lines.index{
-              |l|l.match?(new_pat)
-            }
-
-            raise 'Map cleanup before creation' unless
-              creation && loc[0]>creation
-
-          end
-
-          map_handoff=(
-            '(if $scene.is_a?(Scene_Save) && '+
-            '!$scene.equal?(self) && '+
-            '!$scene.instance_variable_get(:@spriteset); '+
-            '$scene.instance_variable_set(:@spriteset, @spriteset); '+
-            'else; @spriteset.dispose; end)'
-          )
-
-          map_cleanup=substitute_call(
-            cleanup_body,
-            loc,
-            map_handoff
-          )
-
-          if ma==ca && mb==cb
-
-            map_body=map_cleanup
-
-          end
-
-          map_body=one(
-            map_body,
-            new_pat
-          ) do |x|
-
-            m=new_pat.match(x)
-
-            m[1]+
-              '@spriteset ||= Spriteset_Map.new'+
-              m[2]
-
-          end
-
-          map_edits=[
-            [ma,mb,map_body]
+          native_order=[
+            map_new,
+            player_new,
+            setup,
+            moveto,
+            refresh,
+            autoplay,
+            scene_entry
           ]
 
-          unless ma==ca && mb==cb
+          positions=native_order.map{
+            |line|title.index(line)
+          }
 
-            map_edits<<[
-              ca,cb,map_cleanup
-            ]
+          raise 'Unexpected original entry order' unless
+            positions==positions.sort
+
+          puts 'ORIGINAL NEW GAME ENTRY'
+
+          native_order.each{
+            |line|puts line
+          }
+
+          if native_update.size==1
+
+            puts native_update.first.strip
 
           end
 
-          menu=src[113]
+          save=src[86]
 
-          cre=methods(
-            menu,
-            :MODULE,
-            'XRXS_MP7_Module',
-            [:create_spriteset]
+          load_scene=src[87]
+
+          write_original=get_method(
+            save,
+            'write_save_data'
           )
 
-          dis=methods(
-            menu,
-            :MODULE,
-            'XRXS_MP7_Module',
-            [:dispose_spriteset]
+          read_original=get_method(
+            load_scene,
+            'read_save_data'
           )
 
-          raise 'Menu lifecycle' unless
-            cre.size==1 &&
-            dis.size==1
+          decision_original=get_method(
+            load_scene,
+            'on_decision'
+          )
 
-          receivers=%w[
-            Scene_Menu
-            Scene_End
-            Scene_Save
-          ].select do |name|
+          raise 'Original save record count' unless
+            write_original.scan(
+              /Marshal\.dump\([^\n]+,\s*file\)/
+            ).size==12
 
-            m=methods(
-              menu,
-              :CLASS,
-              name,
-              [:main,:dispose]
+          raise 'Original load record count' unless
+            read_original.scan(
+              'Marshal.load(file)'
+            ).size==12
+
+          map_dump=/Marshal\.dump\(\$game_map,\s*file\)/
+
+          player_dump=/Marshal\.dump\(\$game_player,\s*file\)/
+
+          write_updated=one(
+            write_original,
+            map_dump,
+            'Marshal.dump($game_map.map_id, file)'
+          )
+
+          write_updated=one(
+            write_updated,
+            player_dump,
+            'Marshal.dump([$game_player.x, $game_player.y], file)'
+          )
+
+          save=one(
+            save,
+            write_original,
+            write_updated
+          )
+
+          map_record=/^[ \t]*\$game_map[ \t]*=[ \t]*Marshal\.load\(file\)[ \t]*$/
+
+          player_record=/^[ \t]*\$game_player[ \t]*=[ \t]*Marshal\.load\(file\)[ \t]*$/
+
+          direct_map_restore=/^[ \t]*\$game_map\.instance_variable_set\(:@map,[^\n]+\)[ \t]*\n/
+
+          old_center=/^[ \t]*\$game_player\.center\(\$game_player\.x,\s*\$game_player\.y\)[ \t]*\n/
+
+          party_refresh=/^[ \t]*\$game_party\.refresh[ \t]*\n/
+
+          read_updated=one(
+            read_original,
+            map_record,
+            '    saved_map_id = Marshal.load(file)'
+          )
+
+          read_updated=one(
+            read_updated,
+            player_record,
+            '    saved_position = Marshal.load(file)'
+          )
+
+          read_updated=one(
+            read_updated,
+            direct_map_restore,
+            ''
+          )
+
+          read_updated=one(
+            read_updated,
+            old_center,
+            ''
+          )
+
+          raise 'Unexpected duplicate map setup' if
+            read_updated.match?(
+              /\$game_map\.setup\(/
             )
 
-            m.any?{
-              |a,b,s,n|
-              n==:main &&
-              s.match?(
-                /^\s*create_spriteset\s*$/
-              )
-            } &&
-            m.any?{
-              |a,b,s,n|
-              [:main,:dispose].include?(n) &&
-              s.match?(
-                /^\s*dispose_spriteset\s*$/
-              )
-            }
+          read_updated=one(
+            read_updated,
+            party_refresh,
+            ''
+          )
+
+          native_setup=setup.sub(
+            '$data_system.start_map_id',
+            'saved_map_id'
+          )
+
+          native_moveto=moveto.sub(
+            '$data_system.start_x',
+            'saved_position[0]'
+          ).sub(
+            '$data_system.start_y',
+            'saved_position[1]'
+          )
+
+          entry_lines=[
+            '    saved_map_id = saved_map_id.map_id unless saved_map_id.is_a?(Integer)',
+            '    saved_position = [saved_position.x, saved_position.y] unless saved_position.is_a?(Array)',
+            '    '+map_new,
+            '    '+player_new,
+            '    $game_party.refresh',
+            '    '+native_setup,
+            '    '+native_moveto,
+            '    '+refresh
+          ]
+
+          read_updated=one(
+            read_updated,
+            "    saved_position = Marshal.load(file)",
+            "    saved_position = Marshal.load(file)\n"+
+            entry_lines.join("\n")
+          )
+
+          load_scene=one(
+            load_scene,
+            read_original,
+            read_updated
+          )
+
+          decision_updated=decision_original
+
+          old_bgm=/^[ \t]*\$game_system\.bgm_play\(\$game_system\.playing_bgm\)[ \t]*\n/
+
+          old_bgs=/^[ \t]*\$game_system\.bgs_play\(\$game_system\.playing_bgs\)[ \t]*\n/
+
+          decision_updated=one(
+            decision_updated,
+            old_bgm,
+            ''
+          )
+
+          decision_updated=one(
+            decision_updated,
+            old_bgs,
+            ''
+          )
+
+          existing_update=/^[ \t]*\$game_map\.update(?:\(\))?[ \t]*\n/
+
+          update_count=decision_updated.scan(
+            existing_update
+          ).size
+
+          raise 'Unexpected map update count' unless
+            update_count<=1
+
+          if update_count==1
+
+            decision_updated=one(
+              decision_updated,
+              existing_update,
+              ''
+            )
 
           end
 
-          raise 'Save/Menu wrapper' unless
-            %w[Scene_Save Scene_Menu].all?{
-              |n|receivers.include?(n)
-            }
+          enter_map=/^[ \t]*\$scene[ \t]*=[ \t]*Scene_Map\.new(?:\(\))?[ \t]*$/
 
-          a,b,body,_=cre.first
+          native_finish=[
+            '    '+autoplay
+          ]
 
-          raise 'Original menu constructor' unless
-            body.scan(new_pat).size==1
+          if native_update.size==1
 
-          body=one(
-            body,
-            /^(\s*def create_spriteset[ \t]*\n)/
-          ) do |x|
-
-            x+
-              "    return @spriteset if @spriteset\n"
+            native_finish<<
+              '    '+native_update.first.strip
 
           end
 
-          menu_edits=[
-            [a,b,body]
-          ]
+          native_finish<<
+            '    '+scene_entry
 
-          a,b,body,_=dis.first
-
-          locs=calls(
-            body,
-            :@spriteset,
-            :dispose
+          decision_updated=one(
+            decision_updated,
+            enter_map,
+            native_finish.join("\n")
           )
 
-          raise 'Original menu disposal' unless
-            locs.size==1 &&
-            body.include?('@spriteset = nil')
+          load_scene=one(
+            load_scene,
+            decision_original,
+            decision_updated
+          )
 
-          from=receivers.reject{
-            |n|n=='Scene_Save'
-          }.map{
-            |n|"self.is_a?(#{n})"
-          }.join(' || ')
+          old_records=write_original.scan(
+            /Marshal\.dump\([^\n]+,\s*file\)/
+          )
 
-          to=(
-            ['Scene_Map']+
-            receivers.reject{
-              |n|n=='Scene_Save'
+          new_records=write_updated.scan(
+            /Marshal\.dump\([^\n]+,\s*file\)/
+          )
+
+          raise 'Save record count changed' unless
+            old_records.size==12 &&
+            new_records.size==12
+
+          changed_records=old_records.each_index.select{
+            |i|old_records[i]!=new_records[i]
+          }
+
+          raise 'Unexpected saved character modification' unless
+            changed_records.size==2 &&
+            changed_records.all?{
+              |i|old_records[i].match?(
+                /\$game_(map|player),/
+              )
             }
-          ).map{
-            |n|"$scene.is_a?(#{n})"
-          }.join(' || ')
 
-          condition=(
-            "(($scene.is_a?(Scene_Save) && (#{from})) || "+
-            "(self.is_a?(Scene_Save) && (#{to})))"
-          )
+          raise 'Load record count changed' unless
+            read_updated.scan(
+              'Marshal.load(file)'
+            ).size==12
 
-          menu_handoff=(
-            "(if !$scene.equal?(self) && "+
-            "!$scene.instance_variable_get(:@spriteset) && "+
-            "#{condition}; "+
-            "$scene.instance_variable_set(:@spriteset, @spriteset); "+
-            "else; @spriteset.dispose; end)"
-          )
+          raise 'Map object restoration remains' if
+            read_updated.match?(map_record)
 
-          body=substitute_call(
-            body,
-            locs.first,
-            menu_handoff
-          )
+          raise 'Player object restoration remains' if
+            read_updated.match?(player_record)
 
-          menu_edits<<[
-            a,b,body
-          ]
+          raise 'Direct map replacement remains' if
+            read_updated.include?(
+              'instance_variable_set(:@map'
+            )
 
-          {
-            78=>map_edits,
-            113=>menu_edits
-          }.each do |i,edits|
+          [
+            '$game_actors',
+            '$game_party',
+            '$game_switches',
+            '$game_variables',
+            '$game_self_switches',
+            '$game_system'
+          ].each do |name|
 
-            lines=src[i].lines
+            pattern=Regexp.new(
+              "^\\s*"+Regexp.escape(name)+
+              "\\s*=\\s*Marshal\\.load\\(file\\)"
+            )
 
-            edits.sort_by{
-              |a,b,s|-a
-            }.each do |a,b,s|
+            raise "Original saved record changed: #{name}" unless
+              read_original.scan(pattern)==
+              read_updated.scan(pattern)
 
-              lines[a...b]=s.lines
+          end
 
-            end
+          raise 'Original map entry missing' unless
+            read_updated.scan(native_setup).size==1 &&
+            read_updated.scan(native_moveto).size==1 &&
+            read_updated.scan(refresh).size==1
 
-            s=lines.join
+          raise 'Original save screen flow changed' unless
+            save.sub(write_updated){
+              write_original
+            }==src[86]
+
+          raise 'Unexpected load changes' unless
+            load_scene.sub(read_updated){
+              read_original
+            }.sub(decision_updated){
+              decision_original
+            }==src[87]
+
+          [
+            [86,save],
+            [87,load_scene]
+          ].each do |i,s|
 
             RubyVM::InstructionSequence.compile(s)
 
@@ -528,38 +588,72 @@ jobs:
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise "Scope #{changed.inspect}" unless
-            changed==[78,113]
+          raise "Unexpected changed scripts #{changed.inspect}" unless
+            changed==[86,87]
 
           File.binwrite(
             path,
             Marshal.dump(rows)
           )
 
-          raise 'Archive roundtrip' unless
-            Marshal.load(
-              File.binread(path)
-            )==rows
-
-          puts(
-            "Changed #{changed.inspect}; "+
-            "receivers #{receivers.inspect}"
+          rebuilt=Marshal.load(
+            File.binread(path)
           )
 
-          puts 'PASS original map lifecycle'
+          raise 'Script archive roundtrip' unless
+            rebuilt==rows
 
-          puts 'PASS save and load scripts unchanged'
+          [
+            32,51,76,78,79,85,97,113,119,134,135
+          ].each do |i|
+
+            raise "Protected script changed: #{i}" unless
+              Marshal.dump(rebuilt[i])==before[i]
+
+          end
+
+          puts 'UPDATED SAVE RECORDS'
+
+          changed_records.each do |i|
+
+            puts old_records[i]
+
+            puts '  => '+new_records[i]
+
+          end
+
+          puts 'UPDATED NATIVE ENTRY'
+
+          entry_lines.each{
+            |line|puts line
+          }
+
+          native_finish.each{
+            |line|puts line
+          }
+
+          puts 'Changed scripts: '+changed.inspect
+
+          puts 'PASS map id only'
+
+          puts 'PASS player coordinates only'
+
+          puts 'PASS original actor and inventory records'
+
+          puts 'PASS original new game map entry functions'
+
+          puts 'PASS stable save background scripts unchanged'
 
           puts 'PASS 135 unrelated scripts unchanged'
 
           RUBY
 
-          ruby -c /tmp/sl56_handoff.rb
+          ruby -c /tmp/sl56_native_entry.rb
 
-          ruby /tmp/sl56_handoff.rb \
+          ruby /tmp/sl56_native_entry.rb \
             site/knight/gameasync/Data/Scripts.rxdata
 
-      - name: Update script cache and verify exact scope
+      - name: Refresh script cache and verify exact scope
         shell: bash
         run: |
           set -euo pipefail
@@ -664,11 +758,14 @@ jobs:
 
           print('PASS exact file scope')
 
+          print('PASS existing map graphics and data')
+
+          print('PASS original map asset loader')
+
           print('PASS original engine and controls')
 
-          print('PASS original map data and graphics')
+          print('PASS original save-background handoff')
 
-          print('PASS original browser save implementation')
           PYTHON
 
           node --check site/knight/gameasync/mapping.js
