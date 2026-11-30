@@ -22,11 +22,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - name: Restore current V5.6 with eight save records
+      - name: Restore V5.6 with working map display
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46373625423
+          run-id: 46382619316
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
@@ -56,369 +56,319 @@ jobs:
           print('PASS predecessor deployment')
           PYTHON
 
-      - name: Separate native map entry from character restore
+      - name: Audit all current scripts and event data before targeted repair
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/sl56.rb <<'RUBY'
+          cat > /tmp/sl56-deps.rb <<'RUBY'
           # encoding: UTF-8
           require 'zlib'
+          require 'ripper'
+          require 'json'
+          require 'fileutils'
+          require 'digest'
 
-          def check(ok,msg)
+          def ck(ok,msg)
             raise msg unless ok
           end
 
           def one(s,a,b)
-            check(s.scan(a).size==1,"Expected one anchor: #{a.inspect}")
+            ck(s.scan(a).size==1,"Anchor #{a.inspect}: #{s.scan(a).size}")
             s.sub(a){b}
           end
 
-          def walk(node,&block)
-            return unless node.is_a?(RubyVM::AbstractSyntaxTree::Node)
-            yield node
-            node.children.each{|child|walk(child,&block)}
-          end
-
-          def source_method(s,name)
-            found=[]
-            walk(RubyVM::AbstractSyntaxTree.parse(s)) do |n|
-              next unless n.type==:DEFN && n.children[0]==name.to_sym
-              found<<s.lines[n.first_lineno-1...n.last_lineno].join
-            end
-            check(found.size==1,"Method #{name}: #{found.size}")
-            found.first
-          end
-
-          def find_line(s,pattern)
-            matches=s.lines.select{|line|line.strip.match?(pattern)}
-            check(matches.size==1,"Line #{pattern.inspect}: #{matches.size}")
-            matches.first
-          end
-
-          def replace_block(s,lines,body)
-            all=s.lines
-            indexes=lines.map{|line|all.index(line)}.sort
-            check(indexes.uniq.size==lines.size,'Duplicate entry line')
-            between=all[indexes.first..indexes.last]
-            check(between.reject{|l|l.strip.empty? || l.lstrip.start_with?('#')}==indexes.map{|i|all[i]},'Unexpected executable statement inside native entry')
-            indent=all[indexes.first][/\A[ \t]*/]
-            check(indexes.all?{|i|all[i][/\A[ \t]*/]==indent},'Native entry indentation differs')
-            replacement=body.map{|line|indent+line+"\n"}
-            indexes.reverse_each{|i|all.delete_at(i)}
-            all.insert(indexes.first,*replacement)
-            all.join
-          end
-
-          def patch_initial_render(m0)
-            lines=m0.lines
-            loop_start=lines.index{|l|l.strip.start_with?('# '+"\uBA54\uC778 \uB8E8\uD504")}
-            check(loop_start,'Original map loop boundary missing')
-
-            pre=lines[0...loop_start].join
-
-            sprite=find_line(
-              pre,
-              /\A@spriteset\s*\|\|=\s*Spriteset_Map\.new(?:\(\))?\z/
-            )
-
-            transition=find_line(
-              pre,
-              /\AGraphics\.transition(?:\(\))?\z/
-            )
-
-            gauge=find_line(
-              pre,
-              /\AGuage\.show(?:\(\))?\z/
-            )
-
-            a,b,c=[sprite,transition,gauge].map{|l|pre.lines.index(l)}
-
-            check(a<b && b<c,'Native map/HUD order')
-
-            sprite_before=lines[a+1...b].join
-            frame_before=lines[b+1...c].join
-
-            indent=transition[/\A[ \t]*/]
-            render=transition.dup
-
-            unless sprite_before.match?(/^[ \t]*@spriteset\.update(?:\(\))?[ \t]*$/)
-              render=indent+"@spriteset.update\n"+render
-            end
-
-            unless frame_before.match?(/^[ \t]*Graphics\.update(?:\(\))?[ \t]*$/)
-              render+=indent+"Graphics.update\n"
-            end
-
-            lines[b]=render
-            m1=lines.join
-
-            check(
-              m1.lines.last(m0.lines.size-loop_start).join==
-              m0.lines[loop_start..-1].join,
-              'Later map loop changed'
-            )
-
-            m1
-          end
-
-          path=ARGV.fetch(0)
+          root=ARGV.fetch(0)
+          out=ARGV.fetch(1)
+          path=File.join(root,'Data/Scripts.rxdata')
           rows=Marshal.load(File.binread(path))
-          check(rows.size==137,'Script count')
-
-          before=rows.map{|r|Marshal.dump(r)}
+          ck(rows.size==137,'Script count')
           raw=rows.map{|r|Zlib::Inflate.inflate(r[2])}
           src=raw.map{|s|s.dup.force_encoding('UTF-8').gsub("\r\n","\n")}
+          ck(src.all?(&:valid_encoding?),'Script encoding')
+          FileUtils.mkdir_p(File.join(out,'ruby'))
+          FileUtils.cp(path,File.join(out,'Scripts.before.rxdata'))
+          File.write(File.join(out,'names.json'),JSON.pretty_generate(rows.map{|r|r[1].dup.force_encoding('UTF-8')}))
 
-          check(src.all?(&:valid_encoding?),'Script encoding')
+          refs=[]; globals=[]; sys=[]
+          agi=/\$agi(?![A-Za-z0-9_])/
+          ids=/\$game_variables\s*\[\s*(4|17|334|335|336|337|897|1035|1036|1990|1998)\s*\]/
 
-          {
-            51=>'Window_SaveFile',
-            76=>'Scene_Title',
-            78=>'Scene_Map',
-            86=>'Scene_Save',
-            87=>'Scene_Load',
-            127=>"\uAC8C\uC774\uC9C0"
-          }.each do |i,n|
-            check(
-              rows[i][1].dup.force_encoding('UTF-8')==n,
-              "Script identity #{i}"
-            )
+          src.each_with_index do |s,i|
+            File.write(File.join(out,'ruby',format('%03d.rb',i)),s)
+            RubyVM::InstructionSequence.compile(s)
+
+            Ripper.lex(s).each{|pos,kind,tok,_|globals<<[i,pos[0],tok] if kind==:on_gvar}
+
+            s.lines.each_with_index do |l,n|
+              refs<<[i,n+1,l.strip] if l.match?(agi) || l.match?(ids)
+              sys<<[i,n+1,l.strip] if l.match?(/\$game_system\b|@slv229_(?:haste_frames|brave_frames|initialized)|@sl_hotbar_slots|@sl_v14_skill_slots/)
+            end
           end
 
-          check(
-            src[78].include?('@spriteset ||= Spriteset_Map.new') &&
-            src[113].include?('return @spriteset if @spriteset'),
-            'Stable save handoff missing'
+          File.write(File.join(out,'globals.tsv'),globals.map{|r|r.join("\t")}.join("\n"))
+          File.write(File.join(out,'legacy-ruby.json'),JSON.pretty_generate(refs))
+          File.write(File.join(out,'system-refs.json'),JSON.pretty_generate(sys))
+
+          # All actual mapped database files, excluding known dummy entries.
+
+          map=File.read(File.join(root,'mapping.js'),encoding:'UTF-8')
+
+          entries=map.scan(/\["data\/[^"\n]+", "(Data\/[^"?\n]+\.rxdata)\?h=([a-f0-9]{32})"\]/i)
+
+          ck(!entries.empty?,'Data mapping missing')
+
+          real=entries.reject{|_,h|h=='c21d9ae195b0d525cd96fab205882683'}.map(&:first).uniq.sort
+
+          files=(real+Dir.glob(File.join(root,'Data','**','*.rxdata')).map{|p|p.delete_prefix(root+'/')}).uniq.sort
+
+          # The browser's native map loader reads the prefixed originals, not the dummy files.
+
+          events=real.grep(/(?:Map\d{3}|CommonEvents|Troops)\.rxdata\z/i)
+
+          ck(events.any?{|p|p.match?(/Map\d{3}\.rxdata\z/i)} && events.any?{|p|p.end_with?('CommonEvents.rxdata')} && events.any?{|p|p.end_with?('Troops.rxdata')},'Event data missing')
+
+          class Sprite;end
+          class AuditBlob
+            def self._load(bytes);new;end
+          end
+          class Table<AuditBlob;end
+          class Tone<AuditBlob;end
+          class Color<AuditBlob;end
+          class Rect<AuditBlob;end
+
+          load File.join(root,'rgss.rb')
+
+          event_refs=[]; data_agi=[]; counts={}; data_errors=[]
+          watch=[4,17,334,335,336,337,897,1035,1036,1990,1998]
+
+          files.each do |rel|
+            next if rel=='Data/Scripts.rxdata'
+
+            f=File.join(root,rel)
+
+            if !File.file?(f)
+              data_errors<<[rel,'missing']
+              next
+            end
+
+            bytes=File.binread(f)
+
+            data_agi<<rel if bytes.match?(/\$agi(?![A-Za-z0-9_])/n)
+
+            next unless events.include?(rel)
+
+            begin
+              object=Marshal.load(bytes)
+              seen={}; n=0
+
+              visit=lambda do |v,loc|
+
+                case v
+                when NilClass,TrueClass,FalseClass,Numeric,Symbol
+                  next
+                when String
+                  text=v.dup.force_encoding('UTF-8').scrub
+                  event_refs<<[rel,loc,'script',text] if text.match?(agi) || text.match?(ids)
+                  next
+                end
+
+                next if seen[v.object_id]
+
+                seen[v.object_id]=true
+
+                if v.is_a?(RPG::EventCommand) || v.is_a?(RPG::MoveCommand)
+
+                  n+=1
+
+                  # Report numeric matches as candidates, not automatically as variable operands.
+
+                  p=v.parameters
+
+                  if p.is_a?(Array) && (p.flatten.grep(Integer)&watch).any?
+                    event_refs<<[rel,loc,v.code,p.flatten.grep(Integer)&watch]
+                  end
+
+                end
+
+                if v.is_a?(Array)
+                  v.each_with_index{|x,j|visit.call(x,"#{loc}[#{j}]")}
+                elsif v.is_a?(Hash)
+                  v.each{|k,x|visit.call(x,"#{loc}[#{k}]")}
+                else
+                  v.instance_variables.each{|k|visit.call(v.instance_variable_get(k),"#{loc}.#{k}")}
+                end
+
+              end
+
+              visit.call(object,'root')
+
+              counts[rel]=n
+
+            rescue StandardError=>e
+
+              data_errors<<[rel,e.class.to_s,e.message]
+
+            end
+          end
+
+          File.write(File.join(out,'event-refs.json'),JSON.pretty_generate(event_refs))
+
+          File.write(File.join(out,'audit.json'),JSON.pretty_generate({
+            scripts:src.size,
+            globals:globals.map(&:last).uniq.size,
+            global_refs:globals.size,
+            data_files:files.size,
+            event_files:events.size,
+            decoded:counts,
+            external_agi:data_agi,
+            errors:data_errors
+          }))
+
+          ck(data_errors.empty? && counts.keys.sort==events.sort,'Incomplete event audit; see audit artifact')
+
+          ck(data_agi.empty?,"External $agi references: #{data_agi.inspect}")
+
+          puts "AUDIT scripts=#{src.size} globals=#{globals.map(&:last).uniq.size} refs=#{globals.size} event_files=#{counts.size} commands=#{counts.values.sum}"
+
+          # Explicit current references only.
+          # Do not remove the existing legacy hit fallback.
+
+          {
+            34=>'Window_Base',
+            98=>'Window_Base2',
+            86=>'Scene_Save',
+            87=>'Scene_Load',
+            127=>"\uAC8C\uC774\uC9C0",
+            130=>'Mobile Hotbar'
+          }.each{|i,n|ck(rows[i][1].dup.force_encoding('UTF-8')==n,"Script #{i}")}
+
+          ck(src[76].include?('Scene_Map.sl56_enter_map(') && src[87].include?('Scene_Map.sl56_enter_map('),'Shared map entry missing')
+
+          ck(src[78].include?('@spriteset ||= Spriteset_Map.new') && src[113].include?('return @spriteset if @spriteset'),'Map handoff missing')
+
+          ck(src[71].include?('$game_variables[336] >= $game_variables[337]'),'Legacy fallback changed')
+
+          ck(src[127].lines[386].strip=='$game_variables[337] = $agi + $game_variables[17]','Reported HUD line changed')
+
+          ck(src.each_index.select{|i|src[i].match?(agi)}==[34,98,127],'Unexpected $agi script references')
+
+          updates={}
+
+          [34,98].each do |i|
+
+            updates[i]=one(
+              src[i],
+              /^[ \t]*\$agi = actor\.pdef(?: \* 0\.8)?[^\n]*\n/,
+              ''
+            )
+
+          end
+
+          g=one(
+            src[127],
+            /^[ \t]*\$agi = \$game_party\.actors\[0\]\.pdef \* 0\.8[^\n]*\n/,
+            ''
           )
 
-          check(
-            !src.join.include?('sl56_prepare_map_objects') &&
-            !src.join.include?('sl56_enter_map'),
-            'Entry already patched'
+          g=one(
+            g,
+            "    $game_variables[337] = $agi + $game_variables[17]\n    $game_variables[1998] = $agi",
+            "    $game_variables[337] = $game_variables[4] * 0.8 + $game_variables[17]\n    $game_variables[1998] = $game_variables[4] * 0.8"
           )
 
-          check(
-            source_method(src[86],'write_save_data').scan('Marshal.dump(').size==8,
-            'Unexpected save format'
-          )
+          updates[127]=g
 
-          check(
-            source_method(src[51],'initialize').include?('@date = file.mtime.strftime('),
-            'Slot timestamp changed'
-          )
+          ck(updates.values.none?{|s|s.match?(agi)},'Remaining $agi reference')
 
-          t0=source_method(src[76],'command_new_game')
-          r0=source_method(src[87],'read_save_data')
-          d0=source_method(src[87],'on_decision')
-          m0=source_method(src[78],'main')
+          # Only the established character-owned runtime settings.
+          # No map or interpreter object.
 
-          check(
-            r0.scan('Marshal.load(file)').size==8,
-            'Unexpected load format'
-          )
-
-          construct=[
-            /\A\$game_map\s*=\s*Game_Map\.new(?:\(\))?\z/,
-            /\A\$game_player\s*=\s*Game_Player\.new(?:\(\))?\z/
+          fields=%w[
+            sl_hotbar_slots
+            sl_v14_skill_slots
+            slv229_haste_frames
+            slv229_brave_frames
+            slv229_initialized
           ]
 
-          entry=[
-            /\A\$game_map\.setup\(\$data_system\.start_map_id\)\z/,
-            /\A\$game_player\.moveto\(\$data_system\.start_x,\s*\$data_system\.start_y\)\z/,
-            /\A\$game_player\.refresh(?:\(\))?\z/,
-            /\A\$game_map\.autoplay(?:\(\))?\z/,
-            /\A\$game_map\.update(?:\(\))?\z/,
-            /\A\$scene\s*=\s*Scene_Map\.new(?:\(\))?\z/
-          ]
+          fields.each{|f|ck(src.any?{|s|s.include?(':'+"@#{f}")},"State owner #{f}")}
 
-          objects=construct.map{|p|find_line(t0,p)}
+          meta='Graphics.frame_count, $game_system.save_count, $game_system.magic_number'
 
-          steps=entry.map{|p|find_line(t0,p)}.sort_by{
-            |line|t0.lines.index(line)
-          }
+          values=fields.map{|f|"$game_system.instance_variable_get(:@#{f})"}
 
-          check(
-            objects==objects.sort_by{|l|t0.lines.index(l)},
-            'Native constructor order'
+          updates[86]=one(
+            src[86],
+            "Marshal.dump([#{meta}], file)",
+            "Marshal.dump([#{([meta]+values).join(', ')}], file)"
           )
 
-          check(
-            t0.lines.index(objects.last)<t0.lines.index(steps.first),
-            'Native setup order'
+          locals=%w[frame_count save_count magic_number]
+
+          updates[87]=one(
+            src[87],
+            "#{locals.join(', ')} = Marshal.load(file)",
+            "#{(locals+fields).join(', ')} = Marshal.load(file)"
           )
 
-          check(
-            steps.first.strip=='$game_map.setup($data_system.start_map_id)',
-            'Map setup must be first entry step'
+          line='    $game_system.magic_number = magic_number'
+
+          updates[87]=one(
+            updates[87],
+            line,
+            ([line]+fields.map{|f|"    $game_system.instance_variable_set(:@#{f}, #{f})"}).join("\n")
           )
 
-          check(
-            steps.last.strip.match?(/\A\$scene\s*=\s*Scene_Map\.new(?:\(\))?\z/),
-            'Native scene entry must be last'
+          ck(
+            updates[86].scan('Marshal.dump(').size==8 &&
+            updates[87].scan('Marshal.load(file)').size==8,
+            'Save record count'
           )
 
-          t1=replace_block(
-            t0,
-            objects,
-            ['Scene_Map.sl56_prepare_map_objects']
-          )
+          before=rows.map{|r|Marshal.dump(r)}
 
-          t1=replace_block(
-            t1,
-            steps,
-            [
-              'Scene_Map.sl56_enter_map($data_system.start_map_id, $data_system.start_x, $data_system.start_y)'
-            ]
-          )
+          updates.each do |i,s|
 
-          r1=one(
-            r0,
-            'saved_map_id = Marshal.load(file)',
-            '@sl56_map_id = Marshal.load(file)'
-          )
-
-          r1=one(
-            r1,
-            'saved_position = Marshal.load(file)',
-            '@sl56_position = Marshal.load(file)'
-          )
-
-          load_entry=construct+[
-            /\A\$game_party\.refresh(?:\(\))?\z/,
-            /\A\$game_map\.setup\(saved_map_id\)\z/,
-            /\A\$game_player\.moveto\(saved_position\[0\],\s*saved_position\[1\]\)\z/,
-            /\A\$game_player\.refresh(?:\(\))?\z/
-          ]
-
-          load_entry.each{
-            |p|r1=one(r1,find_line(r1,p),'')
-          }
-
-          check(
-            r1.scan('Marshal.load(file)').size==8,
-            'Load record count changed'
-          )
-
-          check(
-            !r1.match?(/\$game_map\b|\$game_player\b/),
-            'Map or player entry remains in data reader'
-          )
-
-          finish=[
-            entry[3],
-            entry[4],
-            entry[5]
-          ].map{
-            |p|find_line(d0,p)
-          }
-
-          check(
-            d0.lines.index(find_line(d0,/\Aread_save_data\(file\)\z/))<
-            d0.lines.index(finish.first),
-            'Load decision order'
-          )
-
-          d1=replace_block(
-            d0,
-            finish,
-            [
-              'Scene_Map.sl56_prepare_map_objects',
-              '$game_party.refresh',
-              'Scene_Map.sl56_enter_map(@sl56_map_id, @sl56_position[0], @sl56_position[1])'
-            ]
-          )
-
-          check(
-            !d1.match?(/\$game_map\b|\$game_player\b/),
-            'Duplicate map entry remains in decision'
-          )
-
-          m1=patch_initial_render(m0)
-
-          shared="\nclass Scene_Map\n"
-
-          shared<<"  def self.sl56_prepare_map_objects\n"
-
-          shared<<objects.map{
-            |l|'    '+l.strip+"\n"
-          }.join
-
-          shared<<"  end\n\n"
-
-          shared<<"  def self.sl56_enter_map(map_id, x, y)\n"
-
-          shared<<steps.map{
-            |l|'    '+l.strip.gsub(
-              '$data_system.start_map_id',
-              'map_id'
-            ).gsub(
-              '$data_system.start_x',
-              'x'
-            ).gsub(
-              '$data_system.start_y',
-              'y'
-            )+"\n"
-          }.join
-
-          shared<<"  end\nend\n"
-
-          check(
-            shared.scan('$game_map.setup(').size==1 &&
-            shared.scan('$game_player.moveto(').size==1,
-            'Shared map entry count'
-          )
-
-          check(
-            !shared.match?(/Marshal\.|\$game_party\.|\$game_actors\b|Guage\./),
-            'Character restore entered map path'
-          )
-
-          updated={
-            76=>one(src[76],t0,t1),
-            78=>one(src[78],m0,m1)+shared,
-            87=>one(one(src[87],r0,r1),d0,d1)
-          }
-
-          updated.each do |i,s|
             RubyVM::InstructionSequence.compile(s)
+
+            File.write(File.join(out,format('after-%03d.rb',i)),s)
 
             s=s.gsub("\n","\r\n") if raw[i].include?("\r\n")
 
             rows[i][2]=Zlib::Deflate.deflate(s.b)
+
           end
 
-          check(
-            rows.each_index.select{|i|Marshal.dump(rows[i])!=before[i]}==[76,78,87],
-            'Unexpected script changes'
+          ck(
+            rows.each_index.select{|i|Marshal.dump(rows[i])!=before[i]}==[34,86,87,98,127],
+            'Script scope'
+          )
+
+          ck(
+            rows.each_index.reject{|i|updates.key?(i)}.all?{|i|Marshal.dump(rows[i])==before[i]},
+            'Unrelated script change'
           )
 
           File.binwrite(path,Marshal.dump(rows))
 
-          check(
-            Marshal.load(File.binread(path))==rows,
-            'Archive roundtrip'
-          )
+          ck(Marshal.load(File.binread(path))==rows,'Roundtrip')
 
-          puts 'ORIGINAL NEW GAME ENTRY',t0
-          puts 'UPDATED NEW GAME ENTRY',t1
-          puts 'UPDATED DATA READER',r1
-          puts 'UPDATED LOAD DECISION',d1
-          puts 'SHARED MAP ENTRY',shared
-
-          puts 'HUD ERROR SOURCE 383-391'
-
-          (383..391).each{
-            |n|puts "#{n}: #{src[127].lines[n-1]}"
-          }
-
-          puts 'PASS initial-only map render patch'
-          puts 'PASS source-derived common entry, eight save records and stable handoff unchanged'
+          puts 'PASS existing eight records, no $agi dependency, five character-owned settings; map entry unchanged'
 
           RUBY
 
-          ruby -c /tmp/sl56.rb
+          ruby -c /tmp/sl56-deps.rb
 
-          ruby /tmp/sl56.rb site/knight/gameasync/Data/Scripts.rxdata
+          ruby /tmp/sl56-deps.rb site/knight/gameasync /tmp/sl56-audit
+
+      - name: Retain small original source audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sl56-runtime-audit
+          path: /tmp/sl56-audit
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Refresh script cache and verify exact scope
         shell: bash
@@ -523,11 +473,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-24.04
-
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
       - uses: actions/deploy-pages@v5
         id: deployment
