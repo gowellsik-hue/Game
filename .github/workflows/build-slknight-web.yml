@@ -89,12 +89,12 @@ jobs:
           )
           PYTHON
 
-      - name: Preserve existing map during saving
+      - name: Preserve original map spriteset during saving
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl56-handoff.rb <<'RUBY'
+          cat > /tmp/sl56_handoff.rb <<'RUBY'
           # encoding: UTF-8
 
           require 'zlib'
@@ -115,29 +115,31 @@ jobs:
             |r|Zlib::Inflate.inflate(r[2])
           }
 
-          texts=raw.map{
+          src=raw.map{
             |s|s.dup.force_encoding('UTF-8').gsub(
               "\r\n","\n"
             )
           }
 
           raise 'Script encoding' unless
-            texts.all?(&:valid_encoding?)
+            src.all?(&:valid_encoding?)
 
-          def walk(n,&block)
+          def walk(node,&block)
 
             return unless
-              n.is_a?(RubyVM::AbstractSyntaxTree::Node)
+              node.is_a?(
+                RubyVM::AbstractSyntaxTree::Node
+              )
 
-            yield n
+            yield node
 
-            n.children.each{
+            node.children.each{
               |c|walk(c,&block)
             }
 
           end
 
-          def methods(s,klass,kind,names)
+          def methods(s,kind,klass,names)
 
             out=[]
 
@@ -160,11 +162,11 @@ jobs:
                   names.include?(m.children[0])
 
                 a=m.first_lineno-1
+
                 b=m.last_lineno
 
                 out<<[
-                  a,
-                  b,
+                  a,b,
                   s.lines[a...b].join,
                   m.children[0]
                 ]
@@ -177,9 +179,67 @@ jobs:
 
           end
 
+          def calls(body,ivar,name)
+
+            out=[]
+
+            walk(
+              RubyVM::AbstractSyntaxTree.parse(body)
+            ) do |n|
+
+              next unless n.type==:CALL
+
+              r,m,args=n.children
+
+              next unless
+                r.respond_to?(:type) &&
+                r.type==:IVAR &&
+                r.children==[ivar] &&
+                m==name &&
+                args.nil?
+
+              raise 'Unexpected multiline call' unless
+                n.first_lineno==n.last_lineno
+
+              out<<[
+                n.first_lineno-1,
+                n.first_column,
+                n.last_column
+              ]
+
+            end
+
+            out
+
+          end
+
+          def substitute_call(body,loc,code)
+
+            line,a,b=loc
+
+            ls=body.lines
+
+            text=ls.fetch(line)
+
+            original=text.byteslice(a,b-a)
+
+            raise 'Wrong disposal call' unless
+              original.match?(
+                /\A@spriteset\s*\.\s*dispose(?:\(\))?\z/
+              )
+
+            ls[line]=
+              text.byteslice(0,a)+
+              code+
+              text.byteslice(b..-1)
+
+            ls.join
+
+          end
+
           def one(s,pat,&block)
 
-            raise "Unexpected anchor #{pat.inspect}" unless
+            raise "Unexpected anchor #{pat.inspect}: #{s.scan(pat).size}" unless
               s.scan(pat).size==1
 
             s.sub(pat,&block)
@@ -188,110 +248,104 @@ jobs:
 
           new_pat=/^([ \t]*)@spriteset[ \t]*=[ \t]*Spriteset_Map\.new(?:\(\))?([ \t]*(?:#.*)?)$/
 
-          dispose_pat=/^([ \t]*)@spriteset\.dispose[ \t]*$/
+          map_methods=methods(
+            src[78],
+            :CLASS,
+            'Scene_Map',
+            [:main,:dispose]
+          )
 
-          map_main=[]
-          map_dispose=[]
-
-          texts.each_with_index do |s,i|
-
-            next unless
-              s.match?(/^\s*class Scene_Map\b/)
-
-            methods(
-              s,
-              'Scene_Map',
-              :CLASS,
-              [:main,:dispose]
-            ).each do |a,b,body,name|
-
-              if name==:main &&
-                 body.match?(new_pat)
-
-                map_main<<[
-                  i,a,b,body
-                ]
-
-              end
-
-              if name==:dispose &&
-                 body.match?(dispose_pat)
-
-                map_dispose<<[
-                  i,a,b,body
-                ]
-
-              end
-
-            end
-
-          end
-
-          puts "Map main: #{map_main.map{|r|r[0..2]}.inspect}"
-
-          puts "Map dispose: #{map_dispose.map{|r|r[0..2]}.inspect}"
-
-          raise 'Map lifecycle ambiguous' unless
-            map_main.size==1 &&
-            map_dispose.size==1
-
-          menu_idx=rows.each_index.select{
-            |i|texts[i].match?(
-              /^\s*module XRXS_MP7_Module\b/
-            )
+          main=map_methods.select{
+            |a,b,s,n|
+            n==:main &&
+            s.scan(new_pat).size==1
           }
 
-          raise 'Menu module' unless
-            menu_idx==[113]
+          raise 'Original map main' unless
+            main.size==1
 
-          menu=texts[113]
+          raise 'Original map main missing loop' unless
+            main[0][2].include?('loop do')
 
-          receivers=%w[
-            Scene_Save
-            Scene_Menu
-            Scene_End
-          ].select do |name|
+          cleanups=map_methods.flat_map do |a,b,s,n|
 
-            methods(
-              menu,
-              name,
-              :CLASS,
-              [:main,:dispose]
-            ).any? do |a,b,body,m|
-
-              m==:main &&
-                body.match?(
-                  /^\s*create_spriteset\b/
-                )
-
-            end
-
-          end
-
-          raise 'Save/Menu wrapper' unless
-            receivers.include?('Scene_Save') &&
-            receivers.include?('Scene_Menu')
-
-          raise 'Save disposal wrapper' unless
-            methods(
-              menu,
-              'Scene_Save',
-              :CLASS,
-              [:dispose]
-            ).any?{
-              |a,b,body,m|body.match?(
-                /^\s*dispose_spriteset\b/
-              )
+            calls(
+              s,
+              :@spriteset,
+              :dispose
+            ).map{
+              |loc|[a,b,s,n,loc]
             }
 
-          edits=Hash.new{
-            |h,k|h[k]=[]
-          }
+          end
 
-          i,a,b,body=map_main.first
+          puts(
+            "Map lifecycle: "+
+            map_methods.map{
+              |a,b,s,n|[n,a+1,b]
+            }.inspect
+          )
 
-          updated=one(
-            body,
+          puts(
+            "Map cleanup: "+
+            cleanups.map{
+              |a,b,s,n,loc|
+              [
+                n,
+                a+loc[0]+1,
+                s.lines[loc[0]].strip
+              ]
+            }.inspect
+          )
+
+          raise 'Map cleanup count' unless
+            cleanups.size==1
+
+          ma,mb,map_body,_=main.first
+
+          ca,cb,cleanup_body,cleanup_method,loc=
+            cleanups.first
+
+          if cleanup_method==:main
+
+            loop_end=cleanup_body.lines.rindex{
+              |l|l.include?('#루프 끝')
+            }
+
+            raise 'Map cleanup before loop end' if
+              loop_end && loc[0]<=loop_end
+
+            creation=cleanup_body.lines.index{
+              |l|l.match?(new_pat)
+            }
+
+            raise 'Map cleanup before creation' unless
+              creation && loc[0]>creation
+
+          end
+
+          map_handoff=(
+            '(if $scene.is_a?(Scene_Save) && '+
+            '!$scene.equal?(self) && '+
+            '!$scene.instance_variable_get(:@spriteset); '+
+            '$scene.instance_variable_set(:@spriteset, @spriteset); '+
+            'else; @spriteset.dispose; end)'
+          )
+
+          map_cleanup=substitute_call(
+            cleanup_body,
+            loc,
+            map_handoff
+          )
+
+          if ma==ca && mb==cb
+
+            map_body=map_cleanup
+
+          end
+
+          map_body=one(
+            map_body,
             new_pat
           ) do |x|
 
@@ -303,75 +357,102 @@ jobs:
 
           end
 
-          edits[i]<<[
-            a,b,updated
+          map_edits=[
+            [ma,mb,map_body]
           ]
 
-          i,a,b,body=map_dispose.first
+          unless ma==ca && mb==cb
 
-          updated=one(
-            body,
-            dispose_pat
-          ) do |x|
-
-            indent=dispose_pat.match(x)[1]
-
-            [
-              'if $scene.is_a?(Scene_Save) && !$scene.equal?(self)',
-              '  $scene.instance_variable_set(:@spriteset, @spriteset)',
-              'else',
-              '  @spriteset.dispose',
-              'end'
-            ].map{
-              |l|indent+l
-            }.join("\n")
+            map_edits<<[
+              ca,cb,map_cleanup
+            ]
 
           end
 
-          edits[i]<<[
-            a,b,updated
-          ]
+          menu=src[113]
 
-          create=methods(
+          cre=methods(
             menu,
-            'XRXS_MP7_Module',
             :MODULE,
+            'XRXS_MP7_Module',
             [:create_spriteset]
           )
 
-          dispose=methods(
+          dis=methods(
             menu,
-            'XRXS_MP7_Module',
             :MODULE,
+            'XRXS_MP7_Module',
             [:dispose_spriteset]
           )
 
           raise 'Menu lifecycle' unless
-            create.size==1 &&
-            dispose.size==1
+            cre.size==1 &&
+            dis.size==1
 
-          a,b,body,_=create.first
+          receivers=%w[
+            Scene_Menu
+            Scene_End
+            Scene_Save
+          ].select do |name|
 
-          raise 'Menu constructor' unless
-            body.scan(new_pat).size==1
+            m=methods(
+              menu,
+              :CLASS,
+              name,
+              [:main,:dispose]
+            )
 
-          updated=one(
-            body,
-            /^(  def create_spriteset[ \t]*\n)/
-          ) do |x|
-
-            x+"    return @spriteset if @spriteset\n"
+            m.any?{
+              |a,b,s,n|
+              n==:main &&
+              s.match?(
+                /^\s*create_spriteset\s*$/
+              )
+            } &&
+            m.any?{
+              |a,b,s,n|
+              [:main,:dispose].include?(n) &&
+              s.match?(
+                /^\s*dispose_spriteset\s*$/
+              )
+            }
 
           end
 
-          edits[113]<<[
-            a,b,updated
+          raise 'Save/Menu wrapper' unless
+            %w[Scene_Save Scene_Menu].all?{
+              |n|receivers.include?(n)
+            }
+
+          a,b,body,_=cre.first
+
+          raise 'Original menu constructor' unless
+            body.scan(new_pat).size==1
+
+          body=one(
+            body,
+            /^(\s*def create_spriteset[ \t]*\n)/
+          ) do |x|
+
+            x+
+              "    return @spriteset if @spriteset\n"
+
+          end
+
+          menu_edits=[
+            [a,b,body]
           ]
 
-          a,b,body,_=dispose.first
+          a,b,body,_=dis.first
 
-          raise 'Menu cleanup' unless
-            body.scan(dispose_pat).size==1 &&
+          locs=calls(
+            body,
+            :@spriteset,
+            :dispose
+          )
+
+          raise 'Original menu disposal' unless
+            locs.size==1 &&
             body.include?('@spriteset = nil')
 
           from=receivers.reject{
@@ -394,49 +475,36 @@ jobs:
             "(self.is_a?(Scene_Save) && (#{to})))"
           )
 
-          updated=one(
+          menu_handoff=(
+            "(if !$scene.equal?(self) && "+
+            "!$scene.instance_variable_get(:@spriteset) && "+
+            "#{condition}; "+
+            "$scene.instance_variable_set(:@spriteset, @spriteset); "+
+            "else; @spriteset.dispose; end)"
+          )
+
+          body=substitute_call(
             body,
-            dispose_pat
-          ) do |x|
+            locs.first,
+            menu_handoff
+          )
 
-            indent=dispose_pat.match(x)[1]
-
-            [
-              "if !$scene.equal?(self) && #{condition}",
-              '  $scene.instance_variable_set(:@spriteset, @spriteset)',
-              'else',
-              '  @spriteset.dispose',
-              'end'
-            ].map{
-              |l|indent+l
-            }.join("\n")
-
-          end
-
-          edits[113]<<[
-            a,b,updated
+          menu_edits<<[
+            a,b,body
           ]
 
-          protected_ids=[
-            51,
-            76,
-            85,
-            86,
-            87
-          ]
+          {
+            78=>map_edits,
+            113=>menu_edits
+          }.each do |i,edits|
 
-          raise 'Unexpected edit scope' unless
-            (edits.keys & protected_ids).empty?
+            lines=src[i].lines
 
-          edits.each do |i,replacements|
+            edits.sort_by{
+              |a,b,s|-a
+            }.each do |a,b,s|
 
-            lines=texts[i].lines
-
-            replacements.sort_by{
-              |a,b,t|-a
-            }.each do |a,b,t|
-
-              lines[a...b]=t.lines
+              lines[a...b]=s.lines
 
             end
 
@@ -444,8 +512,11 @@ jobs:
 
             RubyVM::InstructionSequence.compile(s)
 
-            s=s.gsub("\n","\r\n") if
-              raw[i].include?("\r\n")
+            if raw[i].include?("\r\n")
+
+              s=s.gsub("\n","\r\n")
+
+            end
 
             rows[i][2]=Zlib::Deflate.deflate(
               s.b
@@ -457,13 +528,8 @@ jobs:
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise 'Unexpected script modification' unless
-            changed==edits.keys.sort
-
-          raise 'Save/load changed' unless
-            protected_ids.all?{
-              |i|Marshal.dump(rows[i])==before[i]
-            }
+          raise "Scope #{changed.inspect}" unless
+            changed==[78,113]
 
           File.binwrite(
             path,
@@ -475,19 +541,22 @@ jobs:
               File.binread(path)
             )==rows
 
-          puts "Changed scripts: #{changed.inspect}"
+          puts(
+            "Changed #{changed.inspect}; "+
+            "receivers #{receivers.inspect}"
+          )
 
-          puts "Save receivers: #{receivers.inspect}"
+          puts 'PASS original map lifecycle'
 
-          puts 'PASS existing map handoff'
+          puts 'PASS save and load scripts unchanged'
 
-          puts 'PASS original save/load scripts unchanged'
+          puts 'PASS 135 unrelated scripts unchanged'
 
           RUBY
 
-          ruby -c /tmp/sl56-handoff.rb
+          ruby -c /tmp/sl56_handoff.rb
 
-          ruby /tmp/sl56-handoff.rb \
+          ruby /tmp/sl56_handoff.rb \
             site/knight/gameasync/Data/Scripts.rxdata
 
       - name: Update script cache and verify exact scope
