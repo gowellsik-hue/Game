@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Restore current V5.6
+      - name: Restore V5.6 before save regression
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
@@ -88,11 +88,11 @@ jobs:
               md5,'ascii'
           )
 
-          print('PASS current V5.6 deployment')
+          print('PASS original deployment')
 
           PYTHON
 
-      - name: Remove duplicate saved character loading
+      - name: Correct save preview and remove duplicate character records
         shell: bash
         run: |
           set -euo pipefail
@@ -108,7 +108,7 @@ jobs:
             File.binread(path)
           )
 
-          raise 'Original script count' unless
+          raise 'Unexpected script count' unless
             rows.size==137
 
           before=rows.map{
@@ -125,10 +125,10 @@ jobs:
             ).gsub("\r\n","\n")
           }
 
-          raise 'Original encoding' unless
+          raise 'Invalid script encoding' unless
             src.all?(&:valid_encoding?)
 
-          raise 'Original script identity' unless
+          raise 'Unexpected script identities' unless
             rows[51][1]=='Window_SaveFile' &&
             rows[76][1]=='Scene_Title' &&
             rows[78][1]=='Scene_Map' &&
@@ -152,17 +152,17 @@ jobs:
 
           end
 
-          def walk(node,&block)
+          def walk(n,&b)
 
             return unless
-              node.is_a?(
+              n.is_a?(
                 RubyVM::AbstractSyntaxTree::Node
               )
 
-            yield node
+            yield n
 
-            node.children.each{
-              |c|walk(c,&block)
+            n.children.each{
+              |c|walk(c,&b)
             }
 
           end
@@ -173,68 +173,24 @@ jobs:
 
             walk(
               RubyVM::AbstractSyntaxTree.parse(s)
-            ) do |node|
+            ) do |n|
 
               next unless
-                node.type==:DEFN &&
-                node.children[0]==name.to_sym
+                n.type==:DEFN &&
+                n.children[0]==name.to_sym
 
               found<<s.lines[
-                node.first_lineno-1...node.last_lineno
+                n.first_lineno-1...n.last_lineno
               ].join
 
             end
 
-            raise "Original method #{name}: #{found.size}" unless
+            raise "Unexpected method #{name}: #{found.size}" unless
               found.size==1
 
             found.first
 
           end
-
-          def exact_line(s,pattern)
-
-            found=s.lines.select{
-              |line|line.strip.match?(pattern)
-            }
-
-            raise "Original line #{pattern.inspect}: #{found.size}" unless
-              found.size==1
-
-            found.first.strip
-
-          end
-
-          title=method_source(
-            src[76],
-            'command_new_game'
-          )
-
-          original_init=title.lines.filter_map do |line|
-
-            s=line.strip
-
-            if s.match?(
-              /\A\$game_(system|self_switches|screen|troop)\s*=\s*Game_\w+\.new(?:\(\))?\z/
-            )
-
-              s
-
-            end
-
-          end
-
-          expected_init=[
-            '$game_system',
-            '$game_self_switches',
-            '$game_screen',
-            '$game_troop'
-          ]
-
-          raise 'Original initialization missing' unless
-            original_init.map{
-              |s|s.split('=').first.strip
-            }.sort==expected_init.sort
 
           window=src[51]
 
@@ -242,135 +198,131 @@ jobs:
 
           load_scene=src[87]
 
-          preview_original=method_source(
+          p0=method_source(
             window,
             'initialize'
           )
 
-          write_original=method_source(
+          w0=method_source(
             save,
             'write_save_data'
           )
 
-          read_original=method_source(
+          r0=method_source(
             load_scene,
             'read_save_data'
           )
 
-          decision_original=method_source(
+          d0=method_source(
             load_scene,
             'on_decision'
           )
 
-          raise 'Unexpected current save format' unless
-            write_original.scan(
-              /Marshal\.dump\([^\n]+,\s*file\)/
-            ).size==12
+          expected_w=[
+            'characters',
+            'Graphics.frame_count',
+            '$game_system',
+            '$game_switches',
+            '$game_variables',
+            '$game_self_switches',
+            '$game_screen',
+            '$game_actors',
+            '$game_party',
+            '$game_troop',
+            '$game_map.map_id',
+            '[$game_player.x, $game_player.y]'
+          ]
 
-          raise 'Unexpected current load format' unless
-            read_original.scan(
+          raise 'Unexpected original save records' unless
+            w0.scan(
+              /Marshal\.dump\(([^\n]+), file\)/
+            ).flatten==expected_w
+
+          raise 'Unexpected original load records' unless
+            r0.scan(
               'Marshal.load(file)'
             ).size==12
 
-          raise 'Current map ID save missing' unless
-            write_original.include?(
-              'Marshal.dump($game_map.map_id, file)'
-            )
+          preview=/^([ \t]*)header = Marshal\.load\(file\)\n\n\1if header\.is_a\?\(Array\)\n.*?^\1end[ \t]*$/m
 
-          raise 'Current position save missing' unless
-            write_original.include?(
-              'Marshal.dump([$game_player.x, $game_player.y], file)'
-            )
+          m=p0.match(preview)
 
-          puts 'ORIGINAL PREVIEW'
+          raise 'Unexpected original slot preview' unless
+            m &&
+            p0.scan(preview).size==1 &&
+            m[0].include?('8.times {') &&
+            m[0].include?('party = Marshal.load(file)')
 
-          puts preview_original
+          preview_replacement=[
+            m[1]+'header = Marshal.load(file)',
+            m[1]+'@name = header if header.is_a?(String)'
+          ].join("\n")
 
-          puts 'ORIGINAL SAVE'
-
-          puts write_original
-
-          puts 'ORIGINAL LOAD'
-
-          puts read_original
-
-          preview_pattern=/^([ \t]*)File\.open\(filename,\s*['"]rb['"]\) do \|file\|[ \t]*\n.*?^\1end[ \t]*$/m
-
-          raise 'Original preview reader count' unless
-            preview_original.scan(
-              preview_pattern
-            ).size==1
-
-          preview_match=preview_original.match(
-            preview_pattern
+          p1=one(
+            p0,
+            preview,
+            preview_replacement
           )
 
-          indent=preview_match[1]
-
-          preview_block=[
-            "File.open(filename, 'rb') do |file|",
-            "  header = Marshal.load(file)",
-            "  @name = header[0].to_s",
-            "  @date = Time.at(header[1]).strftime('%Y-%m-%d %H:%M:%S')",
-            "end"
-          ].map{
-            |line|indent+line
-          }.join("\n")
-
-          preview_updated=one(
-            preview_original,
-            preview_pattern,
-            preview_block
-          )
-
-          raise 'Duplicate preview deserialization remains' unless
-            preview_updated.scan(
+          raise 'Duplicate preview read remains' unless
+            p1.scan(
               'Marshal.load(file)'
             ).size==1
 
-          raise 'Preview still reads party' if
-            preview_updated.include?('party.actors')
+          raise 'Original date handling changed' unless
+            p1.include?(
+              '@date = file.mtime.strftime('
+            )
 
-          window=one(
-            window,
-            preview_original,
-            preview_updated
-          )
+          raise 'Invalid timestamp conversion remains' if
+            p1.include?('Time.at(')
 
-          write_updated=<<'SRC'
+          raise 'Preview still accesses character payload' if
+            p1.include?('party.actors')
+
+          w1=<<'SRC'
             def write_save_data(file)
-
-              Marshal.dump(
-                [
-                  $game_party.actors[0].name,
-                  Time.now.to_i
-                ],
-                file
-              )
-
-              Marshal.dump(
-                [
-                  $game_actors,
-                  $game_party,
-                  $game_switches,
-                  $game_variables,
-                  $game_map.map_id,
-                  [$game_player.x, $game_player.y],
-                  Graphics.frame_count
-                ],
-                file
-              )
-
+              Marshal.dump($game_party.actors[0].name, file)
+              $game_system.save_count += 1
+              $game_system.magic_number = $data_system.magic_number
+              Marshal.dump([Graphics.frame_count, $game_system.save_count, $game_system.magic_number], file)
+              Marshal.dump($game_switches, file)
+              Marshal.dump($game_variables, file)
+              Marshal.dump($game_actors, file)
+              party = $game_party.dup
+              party.instance_variable_set(:@actors, $game_party.actors.map{|actor| actor.id})
+              Marshal.dump(party, file)
+              Marshal.dump($game_map.map_id, file)
+              Marshal.dump([$game_player.x, $game_player.y], file)
             end
           SRC
 
-          save=one(
-            save,
-            write_original,
-            write_updated
+          title=method_source(
+            src[76],
+            'command_new_game'
           )
 
-          native_entry_patterns=[
+          init=%w[
+            system
+            self_switches
+            screen
+            troop
+          ].map do |name|
+
+            pattern=/^([ \t]*\$game_#{name}\s*=\s*Game_\w+\.new(?:\(\))?)[ \t]*$/
+
+            matches=title.scan(
+              pattern
+            ).flatten
+
+            raise "Original constructor #{name}" unless
+              matches.size==1
+
+            '    '+matches.first.strip
+
+          end
+
+          patterns=[
             /\A\$game_map\s*=\s*Game_Map\.new(?:\(\))?\z/,
             /\A\$game_player\s*=\s*Game_Player\.new(?:\(\))?\z/,
             /\A\$game_party\.refresh(?:\(\))?\z/,
@@ -379,153 +331,132 @@ jobs:
             /\A\$game_player\.refresh(?:\(\))?\z/
           ]
 
-          native_entry=native_entry_patterns.map do |pattern|
+          entry=patterns.map do |pattern|
 
-            exact_line(
-              read_original,
-              pattern
-            )
+            found=r0.lines.select{
+              |line|line.strip.match?(pattern)
+            }
+
+            raise "Original entry #{pattern.inspect}" unless
+              found.size==1
+
+            '    '+found.first.strip
 
           end
 
-          positions=native_entry.map{
-            |line|read_original.index(line)
+          positions=entry.map{
+            |line|r0.index(line.strip)
           }
 
-          raise 'Current map entry order' unless
+          raise 'Unexpected map entry order' unless
             positions==positions.sort
 
-          read_updated=<<'SRC'
+          r1=<<'SRC'
             def read_save_data(file)
-
               Marshal.load(file)
-
-              $game_actors,
-              $game_party,
-              $game_switches,
-              $game_variables,
-              saved_map_id,
-              saved_position,
-              saved_frame_count = Marshal.load(file)
-
-              Graphics.frame_count = saved_frame_count
-
-          __ORIGINAL_INITIALIZATION__
-
-          __ORIGINAL_MAP_ENTRY__
-
+              frame_count, save_count, magic_number = Marshal.load(file)
+              $game_switches = Marshal.load(file)
+              $game_variables = Marshal.load(file)
+              $game_actors = Marshal.load(file)
+              $game_party = Marshal.load(file)
+              saved_map_id = Marshal.load(file)
+              saved_position = Marshal.load(file)
+              $game_party.instance_variable_set(:@actors, $game_party.actors.map{|id| $game_actors[id]})
+              Graphics.frame_count = frame_count
+          __INIT__
+              $game_system.save_count = save_count
+              $game_system.magic_number = magic_number
+          __ENTRY__
             end
           SRC
 
-          read_updated=one(
-            read_updated,
-            '__ORIGINAL_INITIALIZATION__',
-            original_init.map{
-              |line|'    '+line
-            }.join("\n")
+          r1=one(
+            r1,
+            '__INIT__',
+            init.join("\n")
           )
 
-          read_updated=one(
-            read_updated,
-            '__ORIGINAL_MAP_ENTRY__',
-            native_entry.map{
-              |line|'    '+line
-            }.join("\n")
+          r1=one(
+            r1,
+            '__ENTRY__',
+            entry.join("\n")
           )
 
-          load_scene=one(
-            load_scene,
-            read_original,
-            read_updated
-          )
-
-          raise 'Unexpected save count' unless
-            write_updated.scan(
+          raise 'Unexpected save record count' unless
+            w1.scan(
               /Marshal\.dump\(/
-            ).size==2
+            ).size==8
 
-          raise 'Unexpected load count' unless
-            read_updated.scan(
+          raise 'Unexpected load record count' unless
+            r1.scan(
               'Marshal.load(file)'
-            ).size==2
+            ).size==8
 
-          raise 'Duplicate character record' unless
-            write_updated.scan(
-              '$game_actors'
-            ).size==1 &&
-            write_updated.scan(
-              '$game_party,'
-            ).size==1
-
-          raise 'Map object still saved' if
-            write_updated.match?(
-              /\$game_map\s*,/
+          raise 'Runtime object still saved' if
+            w1.match?(
+              /Marshal\.dump\(\$game_(?:system|self_switches|screen|troop|map|player),/
             )
 
-          raise 'Player object still saved' if
-            write_updated.match?(
-              /\$game_player\s*,/
+          raise 'Character ID storage missing' unless
+            w1.include?(
+              'party.instance_variable_set(:@actors, $game_party.actors.map{|actor| actor.id})'
             )
 
-          raise 'Unnecessary runtime objects saved' if
-            write_updated.match?(
-              /\$game_(system|screen|troop|self_switches)\b/
+          raise 'Character ID restoration missing' unless
+            r1.include?(
+              '$game_party.instance_variable_set(:@actors, $game_party.actors.map{|id| $game_actors[id]})'
             )
 
-          raise 'Map object restoration remains' if
-            read_updated.match?(
-              /\$game_map\s*=\s*Marshal\.load/
+          raise 'Original save count processing removed' unless
+            w1.include?(
+              '$game_system.save_count += 1'
             )
 
-          raise 'Player object restoration remains' if
-            read_updated.match?(
-              /\$game_player\s*=\s*Marshal\.load/
+          raise 'Original magic number processing removed' unless
+            w1.include?(
+              '$game_system.magic_number = $data_system.magic_number'
             )
 
-          raise 'Duplicate map loading' unless
-            read_updated.scan(
+          raise 'Original map entry changed' unless
+            entry.all?{
+              |line|r1.lines.count{
+                |l|l.strip==line.strip
+              }==1
+            }
+
+          raise 'Duplicate map setup' unless
+            r1.scan(
               '$game_map.setup('
             ).size==1
 
           raise 'Duplicate player placement' unless
-            read_updated.scan(
+            r1.scan(
               '$game_player.moveto('
             ).size==1
 
-          raise 'Current map entry changed' unless
-            native_entry.all?{
-              |line|
-              read_updated.lines.count{
-                |l|l.strip==line
-              }==1
-            }
+          changes={
+            51=>[p0,p1],
+            86=>[w0,w1],
+            87=>[r0,r1]
+          }
 
-          raise 'Original load decision changed' unless
-            method_source(
-              load_scene,
-              'on_decision'
-            )==decision_original
+          changes.each do |i,(old,updated)|
 
-          raise 'Unexpected preview change' unless
-            window.sub(preview_updated){
-              preview_original
-            }==src[51]
+            s=one(
+              src[i],
+              old,
+              updated
+            )
 
-          raise 'Unexpected save change' unless
-            save.sub(write_updated){
-              write_original
-            }==src[86]
+            raise "Unrelated change in script #{i}" unless
+              s.sub(updated){old}==src[i]
 
-          raise 'Unexpected load change' unless
-            load_scene.sub(read_updated){
-              read_original
-            }==src[87]
-
-          {
-            51=>window,
-            86=>save,
-            87=>load_scene
-          }.each do |i,s|
+            raise 'Original load decision changed' if
+              i==87 &&
+              method_source(
+                s,
+                'on_decision'
+              )!=d0
 
             RubyVM::InstructionSequence.compile(s)
 
@@ -545,7 +476,7 @@ jobs:
             |i|Marshal.dump(rows[i])!=before[i]
           }
 
-          raise "Unexpected changed scripts #{changed.inspect}" unless
+          raise "Unexpected script scope #{changed.inspect}" unless
             changed==[51,86,87]
 
           File.binwrite(
@@ -557,56 +488,45 @@ jobs:
             File.binread(path)
           )
 
-          raise 'Script archive roundtrip' unless
+          raise 'Script roundtrip' unless
             rebuilt==rows
 
-          unchanged=rebuilt.each_index.select{
-            |i|Marshal.dump(rebuilt[i])==before[i]
-          }
-
           raise 'Unrelated scripts changed' unless
-            unchanged.size==134
-
-          [
-            76,78,85,97,113,119,134,135
-          ].each do |i|
-
-            raise "Protected script #{i} changed" unless
-              Marshal.dump(rebuilt[i])==before[i]
-
-          end
+            rebuilt.each_index.count{
+              |i|Marshal.dump(rebuilt[i])==before[i]
+            }==134
 
           puts 'UPDATED PREVIEW'
 
-          puts preview_updated
+          puts p1
 
           puts 'UPDATED SAVE'
 
-          puts write_updated
+          puts w1
 
           puts 'UPDATED LOAD'
 
-          puts read_updated
+          puts r1
 
           puts "Changed scripts: #{changed.inspect}"
 
+          puts 'PASS original file modification date'
+
+          puts 'PASS no Time.at conversion'
+
           puts 'PASS header-only slot preview'
 
-          puts 'PASS one character payload'
+          puts 'PASS eight separate save records'
 
-          puts 'PASS no separate actor and party serialization'
+          puts 'PASS party actor IDs only'
 
-          puts 'PASS no saved map object'
+          puts 'PASS original save count and magic number'
 
-          puts 'PASS no saved player runtime object'
+          puts 'PASS single native map setup'
 
-          puts 'PASS no saved system, screen or troop objects'
+          puts 'PASS single native player placement'
 
-          puts 'PASS original character switches and variables retained'
-
-          puts 'PASS current native map entry unchanged'
-
-          puts 'PASS stable save background unchanged'
+          puts 'PASS original load decision'
 
           puts 'PASS 134 unrelated scripts unchanged'
 
@@ -722,15 +642,15 @@ jobs:
 
           print('PASS exact file scope')
 
-          print('PASS original engine')
+          print('PASS original engine and controls')
 
           print('PASS original browser save implementation')
 
-          print('PASS original map assets and loader')
+          print('PASS original map graphics and data')
 
-          print('PASS original controls')
+          print('PASS original map asset loader')
 
-          print('PASS stable save background')
+          print('PASS stable save-background handoff')
 
           PYTHON
 
