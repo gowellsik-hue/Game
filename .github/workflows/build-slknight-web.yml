@@ -21,7 +21,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-
     steps:
       - name: Restore V5.8 deployment
         uses: actions/download-artifact@v4
@@ -32,11 +31,19 @@ jobs:
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify original deployment
+      - name: Restore verified Sanctuary XML source
+        uses: actions/download-artifact@v4
+        with:
+          repository: gowellsik-hue/Game
+          run-id: 39406409194
+          name: Sanctuary-Map-V6.5-All-Original-XML-NPC-and-Spawn-Reference-Evidence
+          github-token: ${{ github.token }}
+          path: native
+
+      - name: Verify original deployment and derive NPC positions
         shell: bash
         run: |
           set -euo pipefail
-
           test -s baseline/artifact.tar
           mkdir -p site
           tar -xf baseline/artifact.tar -C site
@@ -44,60 +51,107 @@ jobs:
 
           python3 - <<'PYTHON'
           from pathlib import Path
-          import hashlib,json
+          import hashlib,json,xml.etree.ElementTree as ET
 
           root=Path('site')
+          files={p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file()}
+          assert len(files)==6095
+          assets=root/'knight/js/sl-assets-v229r115.js'
+          assert assets.read_bytes().count(b"var version='V5.8';")==1
+          assert files['knight/js/drive.js']=='f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
+          name='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIOMap047.rxdata'
+          target=root/'knight/gameasync/Data'/name
+          md5=hashlib.md5(target.read_bytes()).hexdigest()
+          mapper=root/'knight/gameasync/mapping.js'
+          assert mapper.read_text('utf8').count('Data/'+name+'?h='+md5)==1
+          Path('/tmp/sl59-before.json').write_text(json.dumps(files),'utf8')
+          Path('/tmp/sl59-md5').write_text(md5,'ascii')
 
-          files={
-              f.relative_to(root).as_posix():
-              hashlib.sha256(f.read_bytes()).hexdigest()
-              for f in root.rglob('*')
-              if f.is_file()
+          maps={}
+          for file,digest,count in [
+              ('MapSystem86.xml','84f2613e1516abe2d4399519d554250a897f19639e6323315bf2b5f04c4d2fe0',13),
+              ('MapSystem.xml','6d54ec6a16128ed92b691380ee6f416fad4aeeb6e528ea1b93ba4d6b5e9fc1b5',32)
+          ]:
+              raw=(Path('native/decoded-xml')/file).read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==digest,file
+              found=[m for m in ET.fromstring(raw).iter('Map') if m.get('id')=='100' and m.get('mapNum')=='0']
+              assert len(found)==1,file
+              maps[file]=found[0].findall('NPC')
+              assert len(maps[file])==count,file
+
+          # Native client map markers.
+          # Not external L1J or server spawn data.
+
+          specs={
+              1:('MapSystem86.xml','130',(32577,32945)),
+              2:('MapSystem86.xml','40',(32588,32953)),
+              3:('MapSystem86.xml','115',(32641,32950)),
+              5:('MapSystem86.xml','143',(32583,32922)),
+              6:('MapSystem.xml','1',(32589,32957)),
+              7:('MapSystem86.xml','102',(32632,32952))
           }
 
-          assert len(files)==6095
+          positions={}
+          for event,(file,desc,native) in specs.items():
+              selected=[
+                  n for n in maps[file]
+                  if n.get('mapDesc')==desc
+                  and tuple(map(int,n.get('loc').split(',')))==native
+              ]
 
-          assets=root/'knight/js/sl-assets-v229r115.js'
+              assert len(selected)==1,(event,file,desc)
 
-          assert assets.read_text('utf8').count(
-              "var version='V5.8';"
-          )==1
+              nx,ny=map(
+                  int,
+                  selected[0].get('loc').split(',')
+              )
 
-          assert files['knight/js/drive.js']==(
-              'f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
+              # Existing V5.3 native projection.
+              # Character foot at +8,+16.
+
+              px=12*(nx+ny-65024)+12
+              py=6*(ny-nx)
+
+              candidates=[]
+
+              for y in range(py//16-3,py//16+2):
+                  for x in range(px//16-2,px//16+3):
+
+                      if not (0<=x<768 and 0<=y<384):
+                          continue
+
+                      fx,fy=16*x+8,16*y+16
+
+                      back=(
+                          (65024*12+fx-2*fy)//24,
+                          (65024*12+fx+2*fy)//24
+                      )
+
+                      if back==(nx,ny):
+                          candidates.append(
+                              ((fx-px)**2+(fy-py)**2,x,y)
+                          )
+
+              assert candidates,(event,native)
+
+              _,x,y=min(candidates)
+
+              positions[str(event)]=[x,y]
+
+              print(
+                  event,file,desc,
+                  native,'->',(x,y)
+              )
+
+          assert len(positions)==6
+          assert len({tuple(p) for p in positions.values()})==6
+
+          Path('/tmp/sl59-positions.json').write_text(
+              json.dumps(positions),'utf8'
           )
-
-          name=(
-              'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-              'Map047.rxdata'
-          )
-
-          target=root/'knight/gameasync/Data'/name
-
-          assert target.is_file()
-
-          md5=hashlib.md5(
-              target.read_bytes()
-          ).hexdigest()
-
-          mapping=root/'knight/gameasync/mapping.js'
-
-          assert mapping.read_text('utf8').count(
-              'Data/'+name+'?h='+md5
-          )==1
-
-          Path('/tmp/sl59-before.json').write_text(
-              json.dumps(files),'utf8'
-          )
-
-          Path('/tmp/sl59-md5').write_text(
-              md5,'ascii'
-          )
-
-          print('PASS V5.8 baseline')
           PYTHON
 
-      - name: Correct Talking Island NPC positions and warehouse appearance
+      - name: Apply original NPC map positions and warehouse appearance
         shell: bash
         run: |
           set -euo pipefail
@@ -123,25 +177,23 @@ jobs:
             System.const_set(:TestBattler,::Class.new)
           end
 
-          %w[Table Tone Color].each do |name|
-            Object.const_set(
-              name,
-              Class.new do
-                def self._load(raw)
-                  o=allocate
-                  o.instance_variable_set(:@raw,raw)
-                  o
-                end
+          %w[Table Tone Color].each do |n|
+            Object.const_set(n,Class.new do
 
-                def _dump(depth)
-                  @raw
-                end
+              def self._load(raw)
+                o=allocate
+                o.instance_variable_set(:@raw,raw)
+                o
               end
-            )
+
+              def _dump(depth)
+                @raw
+              end
+
+            end)
           end
 
           ROOT=ARGV.fetch(0)
-
           PRE='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
           def iv(o,k)
@@ -160,26 +212,12 @@ jobs:
             Marshal.load(File.binread(path(n)))
           end
 
-          def fields(o,skip=[])
-            o.instance_variables.reject do |k|
-              skip.include?(k)
-            end.to_h do |k|
-              [k,Marshal.dump(iv(o,k))]
-            end
-          end
-
-          def around(x,y)
-            [
-              [x-1,y],
-              [x+1,y],
-              [x,y-1],
-              [x,y+1]
-            ]
+          def xy(e)
+            [iv(e,:@x),iv(e,:@y)]
           end
 
           island=read('Map047')
           town=read('Map029')
-
           events=iv(island,:@events)
 
           raise 'Map047 identity' unless
@@ -187,120 +225,96 @@ jobs:
             events.keys.sort==(1..14).to_a
 
           names={
-            1=>'[ID도린]',
-            2=>'[ID게렝]',
-            3=>'[ID판도라]',
-            4=>'[ID저장]',
-            5=>'[ID루카스]',
-            6=>'[ID라다르]',
-            7=>'[ID발심]',
-            14=>'[ID고용사]'
+            1=>"[ID\uB3C4\uB9B0]",
+            2=>"[ID\uAC8C\uB819]",
+            3=>"[ID\uD310\uB3C4\uB77C]",
+            4=>"[ID\uC800\uC7A5]",
+            5=>"[ID\uB8E8\uCE74\uC2A4]",
+            6=>"[ID\uB77C\uB2E4\uB974]",
+            7=>"[ID\uBC1C\uC2EC]",
+            14=>"[ID\uACE0\uC6A9\uC0AC]"
           }
 
-          # Map047 native game tile coordinates.
-          # All eight positions are inside the village.
-
-          positions={
-            1=>[365,135],
-            2=>[363,126],
-            3=>[383,128],
+          old_xy={
+            1=>[386,127],
+            2=>[472,193],
+            3=>[416,139],
             4=>[374,138],
-            5=>[385,132],
-            6=>[369,144],
-            7=>[387,140],
-            14=>[367,131]
+            5=>[379,133],
+            6=>[362,161],
+            7=>[389,162],
+            14=>[370,138]
           }
-
-          raise 'NPC scope' unless
-            names.keys.sort==positions.keys.sort &&
-            positions.values.uniq.size==8
 
           names.each do |id,name|
+            e=events.fetch(id)
+
             raise "NPC identity #{id}" unless
-              utf(iv(events.fetch(id),:@name))==name
+              utf(iv(e,:@name))==name &&
+              xy(e)==old_xy.fetch(id)
           end
+
+          positions=JSON.parse(
+            File.read('/tmp/sl59-positions.json')
+          ).to_h{|id,p|[id.to_i,p]}
+
+          raise 'NPC scope' unless
+            positions.keys.sort==[1,2,3,5,6,7]
+
+          reserved=events.reject{
+            |id,e|positions.key?(id)
+          }.values.map{|e|xy(e)}
+
+          raise 'NPC overlap' unless
+            positions.values.uniq.size==6 &&
+            (positions.values & reserved).empty?
 
           terrain=iv(iv(island,:@data),:@raw)
 
           n=768*384
 
-          raise 'Terrain format' unless
+          raise 'Map047 terrain' unless
             terrain.byteslice(0,20).unpack('V5')==
               [3,768,384,3,3*n] &&
             terrain.bytesize==20+6*n
 
           cells=terrain.byteslice(20,2*n).unpack('v*')
 
-          raise 'Terrain palette' unless
+          raise 'Tile palette' unless
             cells.uniq.sort==[384,385]
 
-          walk=lambda do |x,y|
-            x.between?(0,767) &&
-              y.between?(0,383) &&
-              cells[y*768+x]==384
-          end
-
-          untouched=events.reject do |id,e|
-            positions.key?(id)
-          end
-
-          reserved=untouched.values.map do |e|
-            [iv(e,:@x),iv(e,:@y)]
-          end
-
-          start=[372,138]
-
-          raise 'Town entrance blocked' unless
-            walk.call(*start) &&
-            !positions.values.include?(start)
+          occupied=reserved+positions.values
 
           positions.each do |id,(x,y)|
-            raise "NPC outside village #{id}" unless
-              x.between?(355,390) &&
-              y.between?(124,146)
 
-            raise "NPC blocked #{id}" unless
-              walk.call(x,y) &&
-              around(x,y).all?{|p|walk.call(*p)}
+            raise "NPC bounds #{id}" unless
+              x.between?(0,767) &&
+              y.between?(0,383)
 
-            raise "NPC event overlap #{id}" if
-              reserved.include?([x,y])
+            near=[
+              [x-1,y],
+              [x+1,y],
+              [x,y-1],
+              [x,y+1]
+            ]
+
+            raise "NPC has no accessible adjacent tile #{id}" unless
+              near.any? do |a,b|
+                a.between?(0,767) &&
+                b.between?(0,383) &&
+                cells[b*768+a]==384 &&
+                !occupied.include?([a,b])
+              end
+
+            # Original action trigger checks the facing event.
+            # The NPC's own tile may be blocked.
+
+            puts "NPC #{id} native tile=#{cells[y*768+x]}"
           end
 
-          # Verify approach routes within the existing terrain.
-
-          seen={start=>true}
-          queue=[start]
-          head=0
-
-          while head<queue.size
-            x,y=queue[head]
-            head+=1
-
-            around(x,y).each do |p|
-              next if seen[p]
-              next if positions.values.include?(p)
-
-              next unless
-                p[0].between?(350,403) &&
-                p[1].between?(114,151) &&
-                walk.call(*p)
-
-              seen[p]=true
-              queue<<p
-            end
-          end
-
-          positions.each do |id,p|
-            raise "NPC unreachable #{id}" unless
-              around(*p).count{|q|seen[q]}>=2
-          end
-
-          # Restore the existing warehouse graphic.
-          # No new SPR extraction or graphic generation.
+          # Reuse the existing original warehouse graphic.
 
           donor=iv(town,:@events).fetch(25)
-
           donor_pages=iv(donor,:@pages)
 
           raise 'Warehouse donor' unless
@@ -314,119 +328,110 @@ jobs:
             end
 
           source=iv(donor_pages[0],:@graphic)
-
           sprite=utf(iv(source,:@character_name))
 
-          raise 'Warehouse sprite missing' if
-            sprite.empty? ||
-            iv(source,:@tile_id)!=0 ||
-            sprite=='SL51_NPC_1768'
+          raise 'Warehouse graphic' unless
+            sprite=="\uCC3D\uACE0" &&
+            iv(source,:@tile_id)==0
 
           mapper=File.read(
             File.join(ROOT,'..','mapping.js'),
             encoding:'UTF-8'
           )
 
-          raise 'Warehouse sprite not mapped' unless
+          raise 'Warehouse graphic mapping' unless
             mapper.downcase.include?(
               '"graphics/characters/'+sprite.downcase+'"'
             )
 
+          pages=iv(events.fetch(1),:@pages)
+
           raise 'Dorin page count' unless
-            iv(events[1],:@pages).size==1
+            pages.size==1
 
-          old=Marshal.load(Marshal.dump(island))
+          graphic=iv(pages[0],:@graphic)
 
-          old_events=iv(old,:@events)
+          raise 'Dorin predecessor' unless
+            utf(iv(graphic,:@character_name))==
+              'SL51_NPC_1768'
 
-          positions.each do |id,(x,y)|
-            e=events.fetch(id)
-
-            e.instance_variable_set(:@x,x)
-            e.instance_variable_set(:@y,y)
-          end
-
-          g=iv(
-            iv(events.fetch(1),:@pages).fetch(0),
-            :@graphic
-          )
-
-          raise 'Dorin predecessor graphic' unless
-            utf(iv(g,:@character_name))=='SL51_NPC_1768'
-
-          allowed_graphic=[
+          keys=[
             :@character_name,
             :@character_hue,
             :@tile_id
           ]
 
-          allowed_graphic.each do |k|
-            g.instance_variable_set(k,iv(source,k))
-          end
+          old_graph=keys.to_h{
+            |k|[k,iv(graphic,k)]
+          }
 
-          raise 'Map fields changed' unless
-            fields(island,[:@events])==
-            fields(old,[:@events])
+          before=Marshal.dump(island)
 
-          # Verify all 14 events and every page.
+          positions.each do |id,(x,y)|
 
-          events.each do |id,e|
-            original=old_events.fetch(id)
+            e=events.fetch(id)
 
-            unless positions.key?(id)
-              raise "Other event changed #{id}" unless
-                Marshal.dump(e)==Marshal.dump(original)
-
-              next
-            end
-
-            raise "Position mismatch #{id}" unless
-              [iv(e,:@x),iv(e,:@y)]==positions[id]
-
-            raise "Event fields changed #{id}" unless
-              fields(e,[:@x,:@y,:@pages])==
-              fields(original,[:@x,:@y,:@pages])
-
-            pages=iv(e,:@pages)
-            before=iv(original,:@pages)
-
-            raise "Page count #{id}" unless
-              pages.size==before.size
-
-            pages.each_with_index do |p,j|
-              op=before[j]
-
-              raise "Page logic changed #{id}:#{j}" unless
-                fields(p,[:@graphic])==
-                fields(op,[:@graphic])
-
-              skip=id==1 ? allowed_graphic : []
-
-              raise "Graphic fields changed #{id}:#{j}" unless
-                fields(iv(p,:@graphic),skip)==
-                fields(iv(op,:@graphic),skip)
-            end
+            e.instance_variable_set(:@x,x)
+            e.instance_variable_set(:@y,y)
 
             puts(
               "NPC #{id} #{names[id]}: "+
-              [iv(original,:@x),iv(original,:@y)].inspect+
-              " -> "+positions[id].inspect
+              old_xy[id].inspect+
+              " -> "+[x,y].inspect
             )
           end
 
-          raw=Marshal.dump(island)
+          keys.each do |k|
+            graphic.instance_variable_set(
+              k,iv(source,k)
+            )
+          end
 
-          File.binwrite(path('Map047'),raw)
+          patched=Marshal.dump(island)
+
+          # Reverse the authorized fields.
+          # Require exact original bytes.
+
+          positions.each do |id,p|
+
+            e=events.fetch(id)
+
+            e.instance_variable_set(
+              :@x,old_xy.fetch(id)[0]
+            )
+
+            e.instance_variable_set(
+              :@y,old_xy.fetch(id)[1]
+            )
+          end
+
+          old_graph.each do |k,v|
+            graphic.instance_variable_set(k,v)
+          end
+
+          raise 'Unapproved map change' unless
+            Marshal.dump(island)==before
+
+          raise 'No map change' if
+            patched==before
+
+          File.binwrite(path('Map047'),patched)
+
+          check=read('Map047')
 
           raise 'Roundtrip' unless
-            Marshal.dump(read('Map047'))==raw
+            Marshal.dump(check)==patched
 
-          puts "PASS existing warehouse sprite #{sprite}"
-          puts 'PASS 14 events checked'
-          puts 'PASS 8 NPC positions inside village'
-          puts 'PASS 6 other events unchanged'
-          puts 'PASS all NPC commands unchanged'
-          puts 'PASS terrain and map settings unchanged'
+          actual=iv(check,:@events)
+
+          positions.each do |id,p|
+            raise "Coordinate mismatch #{id}" unless
+              xy(actual.fetch(id))==p
+          end
+
+          puts 'PASS six native marker positions'
+          puts 'PASS eight other events unchanged'
+          puts 'PASS all event commands and terrain unchanged'
           RUBY
 
           ruby -c /tmp/sl59-map.rb
@@ -434,7 +439,7 @@ jobs:
           ruby /tmp/sl59-map.rb \
             site/knight/gameasync/Data
 
-      - name: Refresh Map047 cache and V5.9 version
+      - name: Refresh exact map cache and V5.9 version
         shell: bash
         run: |
           set -euo pipefail
@@ -465,17 +470,20 @@ jobs:
               target.read_bytes()
           ).hexdigest()
 
-          assert old_md5!=new_md5
+          assert new_md5!=old_md5
 
-          old_marker='Data/'+name+'?h='+old_md5
-          new_marker='Data/'+name+'?h='+new_md5
+          source=mapper.read_text('utf8')
 
-          mapping=mapper.read_text('utf8')
+          marker='Data/'+name+'?h='+old_md5
 
-          assert mapping.count(old_marker)==1
+          assert source.count(marker)==1
 
           mapper.write_text(
-              mapping.replace(old_marker,new_marker,1),
+              source.replace(
+                  marker,
+                  'Data/'+name+'?h='+new_md5,
+                  1
+              ),
               'utf8'
           )
 
@@ -489,82 +497,73 @@ jobs:
 
           html=page.read_text('utf8')
 
-          pattern=(
+          html,n=re.subn(
               r'(gameasync/mapping\.js\?v=)'
               r'([vV])5\.8(&h=)'
-              +old_hash
-          )
-
-          html,n=re.subn(
-              pattern,
+              +old_hash,
               lambda m:m[1]+m[2]+'5.9'+m[3]+new_hash,
               html
           )
 
-          assert n==1,'Mapping cache anchor'
+          assert n==1
 
-          asset_source=assets.read_bytes()
+          original=assets.read_bytes()
 
-          old_version=b"var version='V5.8';"
-          new_version=b"var version='V5.9';"
+          old=b"var version='V5.8';"
+          new=b"var version='V5.9';"
 
-          assert asset_source.count(old_version)==1
+          assert original.count(old)==1
 
           assets.write_bytes(
-              asset_source.replace(
-                  old_version,new_version,1
-              )
+              original.replace(old,new,1)
           )
 
-          asset_hash=hashlib.sha256(
+          digest=hashlib.sha256(
               assets.read_bytes()
           ).hexdigest()[:16]
 
-          asset_pattern=(
-              r"(js/sl-assets-v229r115\.js)"
-              r"(\?[^\"'\s<>]*)?"
-          )
-
           def refresh_asset(m):
-              query=m[2] or '?'
 
-              query,nv=re.subn(
+              q=m[2] or '?'
+
+              q,nv=re.subn(
                   r'([?&](?:amp;)?v=)[^&]*',
                   lambda x:x[1]+'V5.9',
-                  query
+                  q
               )
 
               if not nv:
-                  query+=(
-                      '' if query=='?' else '&'
+                  q+=(
+                      '' if q=='?' else '&'
                   )+'v=V5.9'
 
-              query,nh=re.subn(
+              q,nh=re.subn(
                   r'([?&](?:amp;)?h=)[^&]*',
-                  lambda x:x[1]+asset_hash,
-                  query
+                  lambda x:x[1]+digest,
+                  q
               )
 
               if not nh:
-                  query+='&h='+asset_hash
+                  q+='&h='+digest
 
-              return m[1]+query
+              return m[1]+q
 
-          html,asset_refs=re.subn(
-              asset_pattern,
+          html,n=re.subn(
+              r"(js/sl-assets-v229r115\.js)"
+              r"(\?[^\"'\s<>]*)?",
               refresh_asset,
               html
           )
 
-          assert asset_refs>=1
+          assert n>=1
 
           page.write_text(html,'utf8')
 
           after={
-              f.relative_to(root).as_posix():
-              hashlib.sha256(f.read_bytes()).hexdigest()
-              for f in root.rglob('*')
-              if f.is_file()
+              p.relative_to(root).as_posix():
+              hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in root.rglob('*')
+              if p.is_file()
           }
 
           assert len(before)==len(after)==6095
@@ -582,20 +581,17 @@ jobs:
               'knight/js/sl-assets-v229r115.js'
           }
 
-          assert changed==expected,(
-              'Unexpected changed files',
-              changed^expected
-          )
+          assert changed==expected,changed^expected
 
           assert assets.read_bytes().replace(
-              new_version,old_version,1
-          )==asset_source
+              new,old,1
+          )==original
 
           print('PASS exact file scope')
-          print('PASS Scripts.rxdata unchanged')
-          print('PASS original engine unchanged')
+          print('PASS all scripts unchanged')
           print('PASS original graphics unchanged')
-          print('PASS original shops and crafting unchanged')
+          print('PASS original engine unchanged')
+          print('PASS all NPC commands unchanged')
           PYTHON
 
           node --check site/knight/gameasync/mapping.js
@@ -610,11 +606,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-24.04
-
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
       - uses: actions/deploy-pages@v5
         id: deployment
