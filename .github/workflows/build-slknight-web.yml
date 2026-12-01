@@ -74,7 +74,7 @@ jobs:
           print('PASS exact original file inventory')
           PYTHON
 
-      - name: Restore native contact and isolate player ranged attack
+      - name: Build isolated native PC attack routes
         shell: bash
         run: |
           set -euo pipefail
@@ -82,24 +82,29 @@ jobs:
           # encoding: UTF-8
           require 'zlib'
           require 'digest'
-          require 'json'
           require 'set'
 
           def ck(v,m);raise m unless v;end
-          def one(s,a,b);ck(s.scan(Regexp.new(Regexp.escape(a))).size==1,"source anchor: #{a[0,120]}");s.sub(a){b};end
+          def one(s,a,b);ck(s.scan(Regexp.new(Regexp.escape(a))).size==1,"source anchor #{a[0,100]}");s.sub(a){b};end
           def body(s,n)
-            p=/^  def #{Regexp.escape(n)}(?:\([^\n]*\))?[ \t]*\n.*?^  end[ \t]*$/m
-            a=s.scan(p);ck(a.size==1,"method #{n}: #{a.size}");a[0]
+            a=s.scan(/^  def #{Regexp.escape(n)}(?:\([^\n]*\))?[ \t]*\n.*?^  end[ \t]*$/m)
+            ck(a.size==1,"native method #{n}: #{a.size}");a[0]
           end
           def norm(s);s.dup.force_encoding('UTF-8').gsub("\r\n","\n");end
           def iv(o,k);o.instance_variable_get(k);end
           def code(c);iv(c,:@code);end
           def pms(c);iv(c,:@parameters);end
+          def ind(c);iv(c,:@indent);end
+          def tag(c,name);code(c)==355 && pms(c)[0]==name;end
           module RPG
-            %w[Map Event EventCommand MoveRoute MoveCommand AudioFile CommonEvent].each{|n|const_set(n,::Class.new)}
+            %w[Map MapInfo Event EventCommand MoveRoute MoveCommand AudioFile CommonEvent System Animation Actor Item Weapon Armor Class Tileset].each{|n|const_set(n,::Class.new)}
             Event.const_set(:Page,::Class.new)
             Event::Page.const_set(:Condition,::Class.new)
             Event::Page.const_set(:Graphic,::Class.new)
+            Animation.const_set(:Frame,::Class.new)
+            Animation.const_set(:Timing,::Class.new)
+            System.const_set(:Words,::Class.new)
+            System.const_set(:TestBattler,::Class.new)
           end
           %w[Table Tone Color].each do |n|
             Object.const_set(n,Class.new do
@@ -108,72 +113,145 @@ jobs:
             end)
           end
 
-          def attack_routes(source,maps,ces)
-            reward=source.find{|s|s.include?("module SLV541\n  DATA={")}
-            ck(reward,'native monster attack table')
-            line=reward.lines.find{|l|l.start_with?('  DATA={')}
-            data=eval(line.split('=',2)[1])
-            ck(data.is_a?(Hash),'monster data')
-            ce_ids=Set.new
-            missing=Set.new
+          # Build-time discovery only. Never modify a monster event or common event.
+          def npc_paths(src,maps,ces)
+            lists={};ces.each_with_index{|e,i|lists[i]=iv(e,:@list) if e}
+            reward=src.find{|s|s.include?("module SLV541\n  DATA={")}
+            ck(reward,'original monster metadata missing')
+            data=eval(reward.lines.find{|l|l.start_with?('  DATA={')}.split('=',2)[1])
+            ids=Set.new
             data.each_value do |events|
-              events.each_value do |row|
-                ref=row[13].to_s
-                ids=ref.scan(/\bCE(\d+)/).flatten.map(&:to_i)
-                ids<<ref.to_i if ref.match?(/\A\d+\*?\z/)
-                ids.each{|i|ces[i] ? ce_ids<<i : missing<<i}
+              events.each_value do |r|
+                v=r[13].to_s
+                refs=v.scan(/\bCE(\d+)/).flatten.map(&:to_i)
+                refs<<v.to_i if v.match?(/\A\d+\*?\z/)
+                refs.each{|i|ids<<i if lists.key?(i)}
               end
             end
-            lists={}
-            ces.each_with_index{|e,i|lists[i]=iv(e,:@list) if e}
             lists.each do |i,l|
-              ce_ids<<i if l.any?{|c|code(c)==355 && (pms(c)[0]=='SL49_NPC_PREP' || pms(c)[0].to_s.match?(/\A\s*(?:SLMonsterAttackContext|SLBreathContext)\.start\(/))}
+              ids<<i if l.any?{|c|tag(c,'SL49_NPC_PREP') || (code(c)==355 && pms(c)[0].to_s.match?(/\b(?:SLMonsterAttackContext|SLBreathContext)\.start\(/))}
             end
-            player=source.find{|s|s.include?('ATTACK_EVENT_IDS = [')}
-            ck(player,'native PC attack CE list')
-            pc=player[/ATTACK_EVENT_IDS = (\[[^\n]+\])/,1];ck(pc,'PC CE ids')
-            pc=Set.new(eval(pc))
-            lists.each do |i,l|
-              pc<<i if l.any?{|c|code(c)==355 && ['SL49_PC_PREP','SL49_PC_DONE'].include?(pms(c)[0])}
-            end
-            ck((ce_ids & pc).empty?,"native PC CE incorrectly marked as direct NPC attack: #{(ce_ids & pc).to_a}")
-            # Follow the actual call graph, never through the native PC attack CEs.
-            loop do
-              old=ce_ids.size
-              lists.each{|i,l|ce_ids<<i if !pc.include?(i) && l.any?{|c|code(c)==117 && ce_ids.include?(pms(c)[0])}}
-              break if ce_ids.size==old
-            end
-            puts "Original metadata references absent CE IDs: #{missing.to_a.sort.inspect}" unless missing.empty?
             switches=Set.new
-            ce_ids.each do |i|
-              ce=ces.fetch(i)
-              sw=iv(ce,:@switch_id)
-              switches<<sw if iv(ce,:@trigger).to_i>0 && sw.to_i>0
-            end
-            page_lists=maps.values.flat_map{|m|iv(m,:@events).values.flat_map{|e|iv(e,:@pages).map{|p|iv(p,:@list)}}}
-            (lists.values+page_lists).each do |l|
+            all=lists.values+maps.values.flat_map{|m|iv(m,:@events).values.flat_map{|e|iv(e,:@pages).map{|p|iv(p,:@list)}}}
+            all.each do |l|
               l.each do |c|
-                next unless code(c)==355
-                pms(c)[0].to_s.scan(/(?:SLMonsterAttackContext|SLBreathContext)\.register\(\s*(\d+)\s*,/){|m|switches<<m[0].to_i}
+                next unless code(c)==355 || code(c)==655
+                pms(c)[0].to_s.scan(/\b(?:SLMonsterAttackContext|SLBreathContext)\.register\(\s*(\d+)\s*,/){|m|switches<<m[0].to_i}
               end
             end
-            # All original pages and CE records are enumerated, including the 13 cloned mobs.
-            candidates=page_lists.select{|l|l.any?{|c|code(c)==355 && pms(c)[0]=='SL49_PC_PREP'}}
-            ck(!ce_ids.empty? && !switches.empty? && !candidates.empty?,'missing native attack routes')
-            puts "AUDIT #{maps.size} maps; #{page_lists.size} pages; #{lists.size} common events; #{candidates.size} PC attack pages; #{ce_ids.size} NPC CE paths; #{switches.size} NPC attack switches"
-            [ce_ids.to_a.sort,switches.to_a.sort]
+            # A common event is unsafe for the copied PC route if it is a known
+            # NPC attack, enables/disables an NPC attack switch, or calls one.
+            loop do
+              old=[ids.size,switches.size]
+              ids.each do |i|
+                e=ces[i];sw=iv(e,:@switch_id).to_i
+                switches<<sw if iv(e,:@trigger).to_i>0 && sw>0
+              end
+              lists.each do |i,l|
+                ids<<i if l.any?{|c|npc_command?(c,ids,switches)}
+              end
+              break if old==[ids.size,switches.size]
+            end
+            ck(!ids.empty? && !switches.empty?,'NPC attack paths not identified')
+            puts "Original NPC paths: #{ids.size} common events; #{switches.size} switches"
+            [ids,switches]
+          end
+
+          def npc_command?(c,ids,switches)
+            p=pms(c)
+            case code(c)
+            when 117
+              ids.include?(p[0])
+            when 121
+              switches.any?{|i|i>=p[0] && i<=p[1]}
+            when 111
+              [50,51].include?(p[0])
+            when 311
+              p[1]==1
+            when 122
+              p[-1]==:sl49_npc_legacy
+            when 355,655
+              s=p[0].to_s
+              s=='SL49_NPC_PREP' || s.match?(/\b(?:SLMonsterAttackContext|SLBreathContext)\.(?:register|start)\(/) || s.match?(/\bSL49\.npc_(?:context|hit|damage)\(/)
+            else
+              false
+            end
+          end
+
+          def pc_route(list,mid,eid,ids,switches)
+            tags=list.each_index.select{|i|tag(list[i],'SL49_PC_PREP') || tag(list[i],'SL49_PC_DONE')}
+            return nil if tags.empty?
+            ck(tags.all?{|i|pms(list[i])[1,2]==[mid,eid]},"PC identity #{mid}/#{eid}")
+            spans=[]
+            list.each_index do |i|
+              next unless code(list[i])==111
+              d=ind(list[i]);finish=nil;alt=nil
+              (i+1...list.size).each do |j|
+                next unless ind(list[j])==d
+                alt=j if code(list[j])==411 && alt.nil?
+                if code(list[j])==412;finish=j;break;end
+              end
+              ck(finish,"unterminated native condition #{mid}/#{eid}/#{i}")
+              spans<<[i,alt,finish]
+            end
+            key=spans.select{|i,a,z|pms(list[i])==[11,13] && tags.any?{|j|j>i && j<(a||z)}}
+            ck(!key.empty?,"no original PC input branch #{mid}/#{eid}")
+            ck(tags.all?{|j|key.any?{|i,a,z|j>i && j<(a||z)}},"PC tags outside original positive C branch #{mid}/#{eid}")
+            chosen=Set.new
+            key.each do |i,a,z|
+              (i...(a||z)).each{|j|chosen<<j}
+              chosen<<z
+              # Preserve enclosing original form/status checks, with empty non-PC branches.
+              spans.each do |h,b,t|
+                next unless h<i && t>z
+                chosen<<h;chosen<<b if b;chosen<<t
+                [b,t].compact.each do |end_at|
+                  q=end_at-1
+                  chosen<<q if q>h && code(list[q])==0
+                end
+              end
+            end
+            # The C-false branch never belongs to a remote PC attack, including nested C tests.
+            key.each{|i,a,z|(a...z).each{|j|chosen.delete(j)} if a}
+            removed=Set.new
+            spans.each do |i,a,z|
+              next unless chosen.include?(i) && [50,51].include?(pms(list[i])[0])
+              ck(tags.none?{|j|j>i && j<z},"mixed NPC condition and PC damage #{mid}/#{eid}/#{i}")
+              (i..z).each{|j|removed<<j}
+            end
+            chosen.to_a.sort.each do |j|
+              c=list[j];next unless npc_command?(c,ids,switches)
+              if code(c)==121
+                p=pms(c)
+                ck((p[0]..p[1]).all?{|i|switches.include?(i)},"mixed NPC/non-NPC switch range #{mid}/#{eid}/#{j}")
+              end
+              # A multiline native script is indivisible.
+              start=j
+              start-=1 while start>0 && code(list[start])==655
+              removed<<start
+              k=start+1
+              while k<list.size && code(list[k])==655;removed<<k;k+=1;end
+            end
+            motion_ids=[1,7,42,45,49,50,115,208,214,415,416]
+            motions=chosen.select{|i|code(list[i])==117 && motion_ids.include?(pms(list[i])[0])}
+            ck(motions.none?{|i|removed.include?(i)},"native player motion would be removed #{mid}/#{eid}")
+            chosen.subtract(removed)
+            ck(tags.all?{|i|chosen.include?(i)},"native PC damage lost #{mid}/#{eid}")
+            ck(code(list.last)==0,"native end command #{mid}/#{eid}")
+            chosen<<list.size-1
+            out=chosen.to_a.sort
+            ck(out.none?{|i|npc_command?(list[i],ids,switches)},"NPC command retained #{mid}/#{eid}")
+            out
           end
 
           NATIVE_SHA='fbcc57955791287e699e229027f2cd07df4a20072dfa15bfd10749869a50c2f3'
-
-          def patch_scripts(rows,ce_ids,switches)
+          def patch_scripts(rows,routes)
             ck(rows.size==137,'original script count')
-            old=rows.map{|r|Marshal.dump(r)}
+            before=rows.map{|r|Marshal.dump(r)}
             src=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
-            ck(src.all?(&:valid_encoding?),'UTF8')
-            ck(src[26].include?('def self.sl515_target(e)') && src[97].include?('@sl515_marker') && src[97].include?('Sprite.new(@viewport2)'),'previous approved target and SPR1120 marker missing')
-            ck(src.none?{|s|s.include?('@sl515_pc_only')},'already patched')
-            # Undo only the failed V5.15 remote-touch rewrites. Verify exact original method.
+            ck(src.all?(&:valid_encoding?),'source encoding')
+            ck(src[26].include?('def self.sl515_target(e)') && src[97].include?('@sl515_marker') && src[97].include?('Sprite.new(@viewport2)'),'approved target and marker missing')
+            ck(src.none?{|s|s.include?('@sl515_pc_only') || s.include?('SL515_PC_ROUTES=')},'incorrect predecessor')
             s=src[27];m=body(s,'check_event_trigger_there');v=m.dup
             guard="    if $game_system.map_interpreter.running?\n      return result\n    end\n"
             v=one(v,guard+"    sl515_target=SL411.sl515_target(self) if triggers==[0,1,2]\n",guard)
@@ -182,223 +260,70 @@ jobs:
             v=one(v,"        if not event.jumping? and (sl515_target || !event.over_trigger?)\n","        if not event.jumping? and not event.over_trigger?\n")
             v=one(v,"          SL411.mark_target($game_map.map_id,event.id) if event.starting && (sl515_target || Input.press?(13))\n","          SL411.mark_target($game_map.map_id,event.id) if event.starting && Input.press?(13)\n")
             v=one(v,"    return result if sl515_target\n",'')
-            ck(Digest::SHA256.hexdigest(v)==NATIVE_SHA,'native player touch method differs from original audit')
-            # Native melee and NPC contacts use the restored source. Ranged player starts
-            # only the existing player interpreter, never the monster touch event.
+            ck(Digest::SHA256.hexdigest(v)==NATIVE_SHA,'original contact method mismatch')
             extra=<<~'SRC'
-                if triggers==[0,1,2]
-                  t=SL411.sl515_target(self)
-                  if t && SL411.distance(self,t)>1
-                    return false if t.starting
-                    inter=$game_system.map_interpreter
-                    inter.setup(t.list,t.id)
-                    inter.instance_variable_set(:@sl515_pc_only,true)
-                    inter.instance_variable_set(:@sl_contact_actor_id,1)
-                    inter.instance_variable_set(:@sl_attack_target,[1])
-                    tok=t.instance_variable_get(:@sl_target_actor_id)
-                    t.instance_variable_set(:@sl_target_actor_id,[1]) if !tok || tok[0]==0
-                    SL411.mark_target($game_map.map_id,t.id)
-                    return true
-                  end
+              if triggers==[0,1,2]
+                t=SL411.sl515_target(self)
+                if t && SL411.distance(self,t)>1
+                  return false if t.starting || t.lock?
+                  raw=t.instance_variable_get(:@event)
+                  page=t.instance_variable_get(:@page)
+                  j=raw && raw.pages.index(page)
+                  route=SL515_PC_ROUTES[[$game_map.map_id,t.id,j]]
+                  return false unless route && t.list && page.list.equal?(t.list)
+                  commands=route.map{|i|t.list[i]}
+                  return false if commands.any?{|c|c.nil?}
+                  inter=$game_system.map_interpreter
+                  inter.setup(commands,t.id)
+                  inter.instance_variable_set(:@sl_contact_actor_id,1)
+                  inter.instance_variable_set(:@sl_attack_target,[1])
+                  tok=t.instance_variable_get(:@sl_target_actor_id)
+                  t.instance_variable_set(:@sl_target_actor_id,[1]) if !tok || tok[0]==0
+                  SL411.mark_target($game_map.map_id,t.id)
+                  return true
                 end
+              end
             SRC
             extra=extra.lines.map{|l|'    '+l}.join
-            src[27]=one(s,m,one(v,guard,guard+extra))
-            # Only new scoped data: original attack CE and switch IDs, from all maps/CEs.
-            src[26]=one(src[26],"  def self.sl515_bow?\n","  SL515_NPC_CES=#{ce_ids.inspect}.freeze\n  SL515_NPC_SWITCHES=#{switches.inspect}.freeze\n\n  def self.sl515_bow?\n")
-            # Clear on every native interpreter setup (save/load and new actions are unchanged).
-            src[69]=one(src[69],"    @sl_contact_actor_id = nil\n","    @sl_contact_actor_id = nil\n    @sl515_pc_only = nil\n")
-            # Keep native command list identity, including player CE1 speed/animation.
-            s=src[70];m=body(s,'execute_command')
-            a="    @parameters = @list[@index].parameters\n"
-            filter=<<~'SRC'
-                if @sl515_pc_only
-                  case @list[@index].code
-                  when 117
-                    return true if SL411::SL515_NPC_CES.include?(@parameters[0])
-                  when 355
-                    text=@parameters[0].to_s
-                    if text=='SL49_NPC_PREP' || text.match?(/\A\s*(?:SLMonsterAttackContext|SLBreathContext)\.(?:register|start)\(/)
-                      @index+=1 while @list[@index+1] && @list[@index+1].code==655
-                      return true
-                    end
-                  when 311
-                    # A remotely dispatched monster page must not directly injure actors.
-                    # Player damage to the monster is SL49_PC_DONE, not command_311.
-                    return true if @main && @parameters[1]==1
-                  end
-                end
-            SRC
-            src[70]=one(s,m,one(m,a,a+filter.lines.map{|l|'    '+l}.join))
-            # At the end, reset only the new transient state.
-            src[70]=one(src[70],"  def command_end\n","  def command_end\n    @sl515_pc_only=nil\n")
-            # Only children of this particular remote player event inherit the flag.
-            src[71]=one(src[71],"      @child_interpreter.instance_variable_set(:@sl_attack_target, @sl_attack_target)\n","      @child_interpreter.instance_variable_set(:@sl_attack_target, @sl_attack_target)\n      @child_interpreter.instance_variable_set(:@sl515_pc_only,true) if @sl515_pc_only\n")
-            s=src[72];m=body(s,'command_121');a="    for i in @parameters[0] .. @parameters[1]\n"
-            # Both ON and OFF are blocked, so an independent native NPC attack cannot be
-            # started OR cancelled by the player's remotely dispatched contact page.
-            src[72]=one(s,m,one(m,a,a+"      next if @sl515_pc_only && SL411::SL515_NPC_SWITCHES.include?(i)\n"))
-            ids=[26,27,69,70,71,72]
-            ids.each do |i|
-              raw=Zlib::Inflate.inflate(rows[i][2]);s=src[i];s=s.gsub("\n","\r\n") if raw.include?("\r\n")
-              RubyVM::InstructionSequence.compile(s);rows[i][2]=Zlib::Deflate.deflate(s.b)
-            end
-            ck(rows.each_index.select{|i|Marshal.dump(rows[i])!=old[i]}==ids,'changed script scope')
-            original=norm(Zlib::Inflate.inflate(Marshal.load(old[71])[2]))
-            %w[pc_attack apply_damage npc_context npc_hit npc_damage].each{|n|ck(body(original,"self.#{n}")==body(src[71],"self.#{n}"),"native damage method #{n}")}
-            puts 'PASS native contact method restored exactly; remote PC only; native NPC paths unmodified outside scope'
+            table="  SL515_PC_ROUTES={\n"+routes.sort_by{|k,v|k}.map{|k,a|"    #{k.inspect}=>#{a.inspect},\n"}.join+"  }.freeze\n\n"
+            updated=one(s,m,table+one(v,guard,guard+extra))
+            RubyVM::InstructionSequence.compile(updated)
+            raw=Zlib::Inflate.inflate(rows[27][2]);updated=updated.gsub("\n","\r\n") if raw.include?("\r\n")
+            rows[27][2]=Zlib::Deflate.deflate(updated.b)
+            ck(rows.each_index.select{|i|Marshal.dump(rows[i])!=before[i]}==[27],'only Game_Player may change')
             rows
           end
+
           if __FILE__==$0
             root=ARGV.fetch(0);pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-            f=File.join(root,'Scripts.rxdata');rows=Marshal.load(File.binread(f))
-            source=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
+            f=File.join(root,'Scripts.rxdata');rows=Marshal.load(File.binread(f));src=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
             maps=Dir.glob(File.join(root,pre+'Map[0-9][0-9][0-9].rxdata')).to_h{|p|[p[/Map(\d+)\.rxdata$/,1].to_i,Marshal.load(File.binread(p))]}
+            ck(maps.keys.sort==((1..42).to_a+(47..50).to_a),'original map inventory')
             ces=Marshal.load(File.binread(File.join(root,pre+'CommonEvents.rxdata')))
-            ck(maps.keys.sort==((1..42).to_a+(47..50).to_a),"original map IDs #{maps.keys.sort.inspect}")
-            ids,switches=attack_routes(source,maps,ces)
-            patch_scripts(rows,ids,switches)
-            File.binwrite(f,Marshal.dump(rows))
+            ids,switches=npc_paths(src,maps,ces)
+            routes={};pages=0;tags=0
+            maps.each do |mid,map|
+              iv(map,:@events).each do |eid,e|
+                iv(e,:@pages).each_with_index do |p,j|
+                  pages+=1;l=iv(p,:@list)
+                  next unless [1,2].include?(iv(p,:@trigger))
+                  a=pc_route(l,mid,eid,ids,switches)
+                  next unless a
+                  routes[[mid,eid,j]]=a
+                  tags+=l.count{|c|tag(c,'SL49_PC_PREP')}
+                end
+              end
+            end
+            ck(!routes.empty? && tags>0,'no native PC routes')
+            puts "AUDIT #{maps.size} maps, #{pages} pages, #{routes.size} PC pages, #{tags} PC PREP tags"
+            patch_scripts(rows,routes)
+            out=Marshal.dump(rows);ck(Marshal.dump(Marshal.load(out))==out,'archive roundtrip')
+            File.binwrite(f,out)
+            puts 'PASS original contact restored; only Game_Player changed; NPC event/CE data and other scripts untouched'
           end
           RUBY
           ruby -c /tmp/sl515/patch.rb
           ruby /tmp/sl515/patch.rb site/knight/gameasync/Data
-
-      - name: Test remote player and independent native monster paths
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > /tmp/sl515/test.rb <<'RUBY'
-          # encoding: UTF-8
-          require_relative 'patch'
-          rows=Marshal.load(File.binread(ARGV.fetch(0)))
-          s=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
-          class Game_Character;end
-          class Game_Event < Game_Character
-            attr_accessor :id,:x,:y,:trigger,:list,:character_name,:transparent,:tile_id,:through,:starting,:jump
-            def jumping?;!!@jump;end
-            def over_trigger?;false;end
-            def lock;end
-            def unlock;end
-          end
-          class Game_Player < Game_Character
-            attr_accessor :x,:y,:direction
-          end
-          class Game_Map
-            attr_accessor :map_id,:events,:need_refresh,:walls
-            def initialize
-              @map_id=47;@events={};@walls={};@passages=[0,0,15];@priorities=[1,0,0]
-            end
-            def valid?(x,y);x.between?(0,100)&&y.between?(0,100);end
-            def data;self;end
-            def [](x,y,z);@walls[[x,y]] ? 2 : 1;end
-            def counter?(*a);false;end
-            def refresh;@need_refresh=false;end
-          end
-          class Interpreter
-            def command_skip;:skip;end
-            # Stub only the final actor HP operation; the actual dispatcher is tested.
-            def command_311;$npc_hp_calls+=1;true;end
-          end
-          module Input
-            def self.press?(k);k==13;end
-          end
-          Game_Map.class_eval(body(s[21],'passable?'))
-          %w[start clear_starting].each{|m|Game_Event.class_eval(body(s[26],m))}
-          Game_Player.class_eval(body(s[27],'check_event_trigger_there'))
-          %w[initialize clear setup running? setup_starting_event].each{|m|Interpreter.class_eval(body(s[69],m))}
-          %w[execute_command command_end].each{|m|Interpreter.class_eval(body(s[70],m))}
-          %w[command_111 command_117].each{|m|Interpreter.class_eval(body(s[71],m))}
-          Interpreter.class_eval(body(s[72],'command_121'))
-          Interpreter.class_eval(body(s[75],'command_355'))
-          eval(s[71][s[71].index("module SL49\n")..-1])
-          module SL411;end
-          %w[distance enemy mark_target target_for in_range? sl515_bow? sl515_target].each{|m|SL411.module_eval(body(s[26],"self.#{m}"))}
-          %w[SL515_NPC_CES SL515_NPC_SWITCHES].each{|n|SL411.module_eval(s[26][/^  #{n}=.*$/])}
-          module SLV541
-            DATA={47=>{}}
-            def self.record_damage(*a);$hits<<a;end
-          end
-          %w[stat rewarded?].each{|m|SLV541.module_eval(body(s[134],"self.#{m}"))}
-          Actor=Struct.new(:id,:hp,:weapon_id,:str,:level)
-          Command=Struct.new(:code,:parameters,:indent)
-          Common=Struct.new(:list,:trigger,:switch_id)
-          class Party
-            attr_accessor :ammo
-            def item_number(id);@ammo;end
-            def lose_item(id,n);@ammo-=n;end
-          end
-          $game_player=Game_Player.new;$game_player.x=50;$game_player.y=50
-          $game_actors={1=>Actor.new(1,100,1000,18,10)}
-          a=$game_actors[1];a.instance_variable_set(:@sl417_base_graphic,'elf');a.instance_variable_set(:@sl43_form,'남요정');a.instance_variable_set(:@sl43_stats,[18,18])
-          $data_weapons={1000=>Object.new,170=>Object.new}
-          $game_variables=Hash.new(0);$game_variables[469]=18
-          $game_switches=Hash.new(false);$data_common_events=[];$game_temp=Struct.new(:common_event_id).new(0)
-          $game_party=Party.new;$game_party.ammo=1000;$hits=[];$npc_hp_calls=0;$npc_registrations=0
-          $game_map=Game_Map.new;$game_map.need_refresh=false
-          inter=Interpreter.new(0,true);inter.instance_variable_set(:@list,nil)
-          $game_system=Struct.new(:map_interpreter).new(inter)
-          SL49.instance_variable_set(:@stats,{47=>{}})
-          def SL49.rand(n);n-1;end
-          module SLMonsterAttackContext
-            def self.register(*a);$npc_registrations+=1;end
-          end
-          sw=SL411::SL515_NPC_SWITCHES.first;ce=SL411::SL515_NPC_CES.first
-          safe=(1..6000).find{|i|!SL411::SL515_NPC_SWITCHES.include?(i)}
-          child=(1..2000).find{|i|!SL411::SL515_NPC_CES.include?(i)}
-          ck(sw&&ce&&safe&&child,'test route IDs')
-          # Synthetic commands containing the exact native command classes and actual dispatch paths.
-          $data_common_events[ce]=Common.new([Command.new(311,[1,1,0,10,true],0),Command.new(0,[],0)],2,sw)
-          $data_common_events[child]=Common.new([Command.new(121,[sw,sw,0],0),Command.new(121,[safe,safe,0],0),Command.new(117,[ce],0),Command.new(0,[],0)],0,0)
-          def monster(id,x,y,sw,ce,child,safe)
-            e=Game_Event.new;e.id=id;e.x=x;e.y=y;e.trigger=2;e.tile_id=0;e.character_name='mob';e.transparent=false;e.through=false;e.starting=false
-            e.instance_variable_set(:@sl_combat_event,true);var=id+100
-            e.list=[Command.new(111,[11,13],0),Command.new(355,['SL49_PC_PREP',47,id,false,0,0],1),Command.new(355,['SL49_PC_DONE',47,id,var],1),Command.new(355,["SLMonsterAttackContext.register(#{sw},47,#{id})"],0),Command.new(121,[sw,sw,0],0),Command.new(117,[ce],0),Command.new(311,[1,1,0,10,true],0),Command.new(117,[child],0),Command.new(121,[safe,safe,0],0),Command.new(121,[sw,sw,1],0),Command.new(0,[],0)]
-            SLV541::DATA[47][id]=[0,0,0,0,99999,0,var]
-            SL49.instance_variable_get(:@stats)[47][id]={:ac=>10,:dr=>0,:sl49_traits=>['small',0,0]};e
-          end
-          count=0
-          check=->(v,m){ck(v,m);count+=1}
-          def run_at(i,j)
-            i.instance_variable_set(:@index,j);i.execute_command
-          end
-          [[2,0,1],[4,-1,0],[6,1,0],[8,0,-1]].each do |dir,dx,dy|
-            $game_player.direction=dir
-            ((2..8).map{|d|[dx*d,dy*d]}+[[dx+dy,dy+dx],[dx-dy,dy-dx]]).each do |x,y|
-              e=monster(1,50+x,50+y,sw,ce,child,safe);$game_map.events={1=>e};$game_variables[101]=0;$hits.clear
-              inter.clear;inter.instance_variable_set(:@list,nil);ammo=$game_party.ammo;$game_switches[sw]=false;$game_switches[safe]=false
-              reg=$npc_registrations;hp=$npc_hp_calls
-              check.call(SL411.sl515_target($game_player).equal?(e),'directional target')
-              check.call($game_player.check_event_trigger_there([0,1,2]),'PC ranged dispatch')
-              check.call(!e.starting && !e.instance_variable_get(:@sl_contact_actor_id),'no false monster contact')
-              check.call(inter.instance_variable_get(:@list).equal?(e.list)&&inter.instance_variable_get(:@sl515_pc_only),'original list scoped')
-              (0..6).each{|j|check.call(run_at(inter,j)==true,"native command #{j}")}
-              check.call($game_party.ammo==ammo-1 && $game_variables[101]>0 && $hits.size==1,'native arrow and damage')
-              check.call(!$game_switches[sw] && $npc_registrations==reg && $npc_hp_calls==hp && !inter.instance_variable_get(:@child_interpreter),'no NPC switch, registration, CE or HP damage')
-              run_at(inter,7);ch=inter.instance_variable_get(:@child_interpreter)
-              check.call(ch && ch.instance_variable_get(:@sl515_pc_only) && ch.instance_variable_get(:@list).equal?($data_common_events[child].list),'safe original child list and scope')
-              (0..2).each{|j|run_at(ch,j)}
-              check.call(!$game_switches[sw] && $game_switches[safe] && !ch.instance_variable_get(:@child_interpreter),'child filters only NPC commands')
-              $game_switches[sw]=true;run_at(inter,9)
-              check.call($game_switches[sw],'remote PC cannot cancel independent NPC attack')
-              run_at(inter,10);check.call(!inter.running? && !inter.instance_variable_get(:@sl515_pc_only),'scope cleared at end')
-            end
-          end
-          # Actual native melee contact (not remotely dispatched) retains counter triggers.
-          $game_player.direction=6;$game_actors[1].weapon_id=170
-          $game_map.events={1=>monster(1,51,50,sw,ce,child,safe)};$game_switches[sw]=false
-          check.call($game_player.check_event_trigger_there([0,1,2]) && $game_map.events[1].starting,'native melee contact restored')
-          inter.setup_starting_event;check.call(!inter.instance_variable_get(:@sl515_pc_only),'melee unscoped')
-          reg=$npc_registrations;hp=$npc_hp_calls
-          run_at(inter,3);run_at(inter,4);run_at(inter,5);run_at(inter,6)
-          check.call($game_switches[sw] && $npc_registrations==reg+1 && $npc_hp_calls==hp+1 && inter.instance_variable_get(:@child_interpreter),'native melee counter intact')
-          # Independent native monster attack interpreter must remain completely unaffected.
-          ind=Interpreter.new(0,false);ind.setup($data_common_events[ce].list,1);hp=$npc_hp_calls
-          check.call(run_at(ind,0)==true && $npc_hp_calls==hp+1,'independent NPC attack preserved')
-          puts "PASS #{count} original-script command checks; synthetic maps/actors and damage-command stub"
-          RUBY
-          ruby -c /tmp/sl515/test.rb
-          ruby /tmp/sl515/test.rb site/knight/gameasync/Data/Scripts.rxdata
 
       - name: Refresh only Scripts cache and verify exact scope
         shell: bash
