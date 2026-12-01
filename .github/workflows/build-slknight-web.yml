@@ -21,7 +21,279 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+
     steps:
+      - name: Retrieve verified V5.13 source
+        uses: actions/checkout@v4
+        with:
+          repository: gowellsik-hue/Game
+          ref: c4c7502853db0779f6b671fdaa5b9d9618b2fa38
+          path: frozen-v513
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify and correct original pattern processing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$(git -C frozen-v513 rev-parse HEAD)" = \
+            "c4c7502853db0779f6b671fdaa5b9d9618b2fa38"
+
+          test "$(git -C frozen-v513 rev-parse HEAD:.github/workflows/build-slknight-web.yml)" = \
+            "8ce76a2aa1c1a22853fae6d26830cadf9f66f5e8"
+
+          ruby -ryaml - <<'RUBY'
+          path='frozen-v513/.github/workflows/build-slknight-web.yml'
+
+          source=YAML.safe_load(
+            File.read(path,encoding:'UTF-8')
+          )
+
+          steps=source.fetch('jobs').fetch('build').fetch('steps')
+
+          raise 'Original workflow step count' unless steps.size==10
+
+          wanted={
+            'Verify V5.12 original deployment'=>'baseline',
+            'Generate original 13 monster motion assets'=>'assets',
+            'Clone actual existing monster events on reachable south field'=>'apply',
+            'Register graphics and verify exact file changes'=>'register'
+          }
+
+          wanted.each do |name,key|
+
+            found=steps.select do |s|
+              s['name']==name
+            end
+
+            raise "Missing original step #{name}" unless
+              found.size==1
+
+            run=found.first.fetch('run')
+
+            raise "Empty source #{name}" unless
+              run.is_a?(String) && !run.empty?
+
+            if key=='apply'
+
+              start=run.index("\nold=s[pat]\n")
+
+              raise 'Original pattern start' unless start
+
+              finish=run.index(
+                "\nchanged_scripts=[]\n",
+                start
+              )
+
+              raise 'Original pattern end' unless finish
+
+              original=run[start...finish]
+
+              raise 'Previous failure anchor missing' unless
+                original.scan(
+                  'original pattern update count'
+                ).size==1
+
+              raise 'Original replacement anchor' unless
+                original.include?('src[i]=replace_once(')
+
+              replacement=<<~'PATCH'
+              ck(
+                s.include?('class Game_Character'),
+                'Original character update source'
+              )
+
+              matches=s.scan(pat)
+
+              ck(
+                matches.size>=2,
+                "Original pattern branch count #{matches.size}"
+              )
+
+              prefix=%q{if @character_name =~ /\ASL513_\d+_[LHDB]_(\d+)_(\d+)_\d+\z/; @pattern=(@pattern+1)%($1.to_i*[$2.to_i,1].max); else; }
+
+              wrapped={}
+
+              updated=s.gsub(pat) do |old|
+
+                ck(
+                  !old.include?("\n") &&
+                  !old.include?("\r"),
+                  'Original single-line pattern expression'
+                )
+
+                RubyVM::InstructionSequence.compile(old)
+
+                newpat=prefix+old+'; end'
+
+                RubyVM::InstructionSequence.compile(newpat)
+
+                wrapped[newpat]=old
+
+                puts "PATTERN original: #{old}"
+
+                newpat
+
+              end
+
+              ck(
+                updated.scan(prefix).size==matches.size,
+                'All original pattern branches'
+              )
+
+              restored=updated.gsub(
+                Regexp.union(wrapped.keys)
+              ) do |expression|
+                wrapped.fetch(expression)
+              end
+
+              ck(
+                restored==s,
+                'Original character logic preservation'
+              )
+
+              RubyVM::InstructionSequence.compile(updated)
+
+              src[i]=updated
+
+              puts "PASS #{matches.size} native pattern branches"
+              puts 'PASS original non-SL513 character behavior retained'
+              PATCH
+
+              modified=
+                run[0...start]+"\n"+
+                replacement.rstrip+"\n"+
+                run[finish..-1]
+
+              raise 'Failed pattern assertion remains' if
+                modified.include?(
+                  'original pattern update count'
+                )
+
+              raise 'Unexpected patch removal' unless
+                modified.sub(
+                  "\n"+replacement.rstrip+"\n",
+                  original
+                )==run
+
+              run=modified
+
+              puts 'PASS exact correction of failed pattern block'
+
+            end
+
+            File.binwrite(
+              "/tmp/sl513-#{key}.sh",
+              run
+            )
+
+          end
+
+          puts 'PASS original successful stages preserved'
+          RUBY
+
+          for step in baseline assets apply register; do
+            bash -n "/tmp/sl513-${step}.sh"
+          done
+
+      - name: Verify original and new pattern calculations
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ruby - <<'RUBY'
+          class PatternFixture
+            def execute(expression,name,pattern,walk8)
+              @character_name=name
+              @pattern=pattern
+              @sl_walk8=walk8
+              eval(expression)
+              @pattern
+            end
+          end
+
+          prefix=%q{if @character_name =~ /\ASL513_\d+_[LHDB]_(\d+)_(\d+)_\d+\z/; @pattern=(@pattern+1)%($1.to_i*[$2.to_i,1].max); else; }
+
+          original=[
+            '@pattern = (@pattern + 1) % 4',
+            '@pattern = (@pattern + 1) % 8',
+            '@pattern = (@pattern + 1) % (@sl_walk8 ? 8 : 4)'
+          ]
+
+          fixture=PatternFixture.new
+
+          checks=0
+
+          original.each do |old|
+
+            updated=prefix+old+'; end'
+
+            RubyVM::InstructionSequence.compile(updated)
+
+            [true,false].each do |walk8|
+
+              64.times do |pattern|
+
+                [
+                  'knight_men',
+                  'knight_women',
+                  'SL411_3217_walk',
+                  '오크전사',
+                  '흑기사'
+                ].each do |name|
+
+                  a=fixture.execute(
+                    old,name,pattern,walk8
+                  )
+
+                  b=fixture.execute(
+                    updated,name,pattern,walk8
+                  )
+
+                  raise 'Existing character pattern changed' unless a==b
+
+                  checks+=1
+
+                end
+
+                [
+                  [4,2],
+                  [4,3],
+                  [4,4],
+                  [5,4],
+                  [6,4],
+                  [8,4],
+                  [8,8],
+                  [1,0],
+                  [2,0]
+                ].each do |walk,idle|
+
+                  name="SL513_56_L_#{walk}_#{idle}_30"
+
+                  expected=
+                    (pattern+1)%(walk*[idle,1].max)
+
+                  actual=fixture.execute(
+                    updated,name,pattern,walk8
+                  )
+
+                  raise 'New monster pattern calculation' unless
+                    actual==expected
+
+                  checks+=1
+
+                end
+
+              end
+
+            end
+
+          end
+
+          puts "PASS #{checks} pattern calculation checks"
+          RUBY
+
       - name: Restore V5.12 deployment
         uses: actions/download-artifact@v4
         with:
@@ -71,1793 +343,91 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -s baseline/artifact.tar
-          mkdir -p site
-          tar -xf baseline/artifact.tar -C site
-          rm -rf baseline
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import hashlib,json
-          root=Path('site')
-          files={}
-          for p in root.rglob('*'):
-              if p.is_file():
-                  raw=p.read_bytes();files[p.relative_to(root).as_posix()]={'sha':hashlib.sha256(raw).hexdigest(),'md5':hashlib.md5(raw).hexdigest()}
-          assert len(files)==6096,len(files)
-          assert (root/'knight/js/sl-assets-v229r115.js').read_text('utf8').count("var version='V5.12';")==1
-          assert files['knight/js/drive.js']['sha']=='f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
-          Path('/tmp/sl513-before.json').write_text(json.dumps(files),'utf8')
-          print('PASS V5.12 deployed baseline')
-          PYTHON
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --quiet --disable-pip-version-check pillow==11.3.0
+          bash /tmp/sl513-baseline.sh
 
       - name: Generate original 13 monster motion assets
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/assets.py <<'PYTHON'
-          from pathlib import Path
-          from PIL import Image
-          from collections import Counter
-          from hashlib import sha256
-          import json, zipfile, io, math
-          # original V53 banks, four native cardinal directions, body/shadow layers.
-          # SL31 has direction-independent hit/death/idle in the original.
-          P={29:(0,8,16,24,32),31:(0,8,16,17,18),32:(0,8,24,16,24),49:(0,8,16,24,32),54:(0,8,16,24,32),56:(0,8,16,24,32),57:(0,8,16,24,32),94:(0,8,16,24,40),95:(0,8,16,24,32),96:(0,8,24,32,40),110:(0,8,16,24,40),111:(0,8,16,24,40),1110:(0,8,32,40,24)}
-          PART={'0001':{49:48,54:40,56:40,57:48,94:48,95:48,96:48},'0004':{32:40},'0005':{29:40,31:19},'0009':{110:48,111:48,112:56,113:48,1110:48}}
-          SHADOW={110:113,111:112}
-          D=[5,7,3,1]
-          root=Path('site/knight/gameasync/Graphics')
-          (root/'Characters').mkdir(parents=True,exist_ok=True);(root/'Animations').mkdir(parents=True,exist_ok=True)
-          rows={}; images={}
-          for part,want in PART.items():
-              with zipfile.ZipFile(Path('source')/part/'current.zip') as z:
-                  found=[r for r in json.loads(z.read('manifest.json')) if r['pak']=='Sprite' and r['actor'] in want]
-                  assert Counter(r['actor'] for r in found)==want,(part,Counter(r['actor'] for r in found))
-                  for r in found:
-                      k=(r['actor'],r['sub']); assert k not in rows and r['status']=='decoded',k
-                      raw=z.read(r['raw']); gif=z.read(r['gif'])
-                      assert sha256(raw).hexdigest()==r['sha256'] and sha256(gif).hexdigest()==r['gif_sha256'],k
-                      with Image.open(io.BytesIO(gif)) as im:
-                          assert im.n_frames==r['frames'] and list(im.size)==r['canvas'],k
-                          frames=[]
-                          for i in range(im.n_frames):
-                              im.seek(i); frames.append(im.convert('RGBA'))
-                      rows[k]=r; images[k]=frames
-          assert len(rows)==667 and sum(r['frames'] for r in rows.values())==2800
-          # Fixed origin for every frame and every action. Native SPR uses a 24px tile
-          # projection; no per-frame bounding-box recentering or directional mirroring.
-          def layer(a,s):
-              r=rows[a,s]; return images[a,s],r['origin']
-          def frame_layers(a,s):
-              parts=[layer(a,s)]
-              if a in SHADOW:
-                  parts.insert(0,layer(SHADOW[a],s))
-              assert len({len(x[0]) for x in parts})==1,(a,s)
-              return parts
+          bash /tmp/sl513-assets.sh
 
-          def get(a,b,d):
-              return b if a==31 and b>=16 else b+d
-
-          def world_bbox(parts):
-              boxes=[]
-              for fs,o in parts:
-                  for f in fs:
-                      b=f.getbbox()
-                      if b: boxes.append((b[0]-o[0]-12,b[1]-o[1]-24,b[2]-o[0]-12,b[3]-o[1]-24))
-              assert boxes
-              return (min(x[0] for x in boxes),min(x[1] for x in boxes),max(x[2] for x in boxes),max(x[3] for x in boxes))
-
-          def composite(parts,i,w,h,ox,oy):
-              out=Image.new('RGBA',(w,h))
-              for fs,o in parts:
-                  f=fs[i]; x=ox-o[0]-12;y=oy-o[1]-24
-                  b=f.getbbox()
-                  if b:
-                      assert 0<=x+b[0] and 0<=y+b[1] and x+b[2]<=w and y+b[3]<=h,(b,x,y,w,h)
-                  out.alpha_composite(f,(x,y))
-              return out
-
-          manifest={}; written=[]
-
-          def save(img,kind,name):
-              p=root/kind/(name+'.png'); assert not p.exists(),p
-              img.save(p,optimize=True);written.append('Graphics/'+kind+'/'+name+'.png')
-
-          for a,banks in P.items():
-              names=['walk','attack','hit','death','idle']
-              groups={k:[frame_layers(a,get(a,b,d)) for d in D] for k,b in zip(names,banks)}
-
-              def count(k):
-                  ns={len(g[-1][0]) for g in groups[k]};assert len(ns)==1,(a,k,ns);return ns.pop()
-
-              n={k:count(k) for k in names}
-              # Same cell and anchor for walk, idle, hit, corpse and blank death page.
-              bb=[world_bbox(g) for k in ('walk','idle','hit','death') for g in groups[k]]
-              left=max(1,max(-b[0] for b in bb),max(b[2] for b in bb)); top=max(1,max(-b[1] for b in bb)); bot=max(1,max(b[3] for b in bb))
-              w=2*(left+2);h=top+bot+4;ox=w//2;oy=top+2
-              assert 0<ox<w and 0<oy<h
-              live=f'SL513_{a}_L_{n["walk"]}_{n["idle"]}_{h-oy+17}'
-              hit=f'SL513_{a}_H_{n["hit"]}_0_{h-oy+17}'
-              corpse=f'SL513_{a}_D_1_0_{h-oy+17}'
-              blank=f'SL513_{a}_B_1_0_{h-oy+17}'
-
-              for label,keys in [(live,['walk','idle']),(hit,['hit']),(corpse,['death'])]:
-                  cols=1 if label==corpse else sum(n[k] for k in keys)
-                  sheet=Image.new('RGBA',(w*cols,h*4))
-                  for row in range(4):
-                      col=0
-                      for k in keys:
-                          ix=[n[k]-1] if label==corpse else range(n[k])
-                          for i in ix:
-                              sheet.alpha_composite(composite(groups[k][row],i,w,h,ox,oy),(col*w,row*h));col+=1
-                  save(sheet,'Characters',label)
-
-              save(Image.new('RGBA',(w,h*4)),'Characters',blank)
-              # Native RPG::Animation sprites use 192x192 cells, 5 columns.
-              ani={}
-              for k in ('attack','death','hit'):
-                  ani[k]={}
-                  for row,dir in enumerate((2,4,6,8)):
-                      part=groups[k][row]; b=world_bbox(part)
-                      tx0=b[0]//192;ty0=b[1]//192;tx1=(b[2]-1)//192;ty1=(b[3]-1)//192
-                      tiles=[(x,y) for y in range(ty0,ty1+1) for x in range(tx0,tx1+1)]
-                      # Use native multi-cell animation for oversize source frames.
-                      assert len(tiles)<=16,(a,k,dir,tiles)
-                      frames=[]; atlas=[]
-                      for i in range(n[k]):
-                          cells=[]
-                          for tx,ty in tiles:
-                              tile=Image.new('RGBA',(192,192))
-                              for fs,o in part:
-                                  tile.alpha_composite(fs[i],(-tx*192-o[0]-12,-ty*192-o[1]-24))
-                              if not tile.getbbox():continue
-                              cells.append([len(atlas),tx*192+96,ty*192+96+round(oy-h/2)])
-                              atlas.append(tile)
-                          frames.append(cells)
-                      assert atlas,(a,k,dir)
-                      sheet=Image.new('RGBA',(960,192*math.ceil(len(atlas)/5)))
-                      for i,tile in enumerate(atlas):
-                          sheet.alpha_composite(tile,((i%5)*192,(i//5)*192))
-                      name=f'SL513_{a}_{k}_{dir}';save(sheet,'Animations',name)
-                      ani[k][str(dir)]={'name':name,'frames':n[k],'cells':frames}
-
-              manifest[str(a)]={'live':live,'hit':hit,'corpse':corpse,'blank':blank,'anim':ani,'counts':n}
-              print('SPR',a,n,'cell',w,h,'origin',ox,oy,flush=True)
-
-          Path('/tmp/sl513-motion.json').write_text(json.dumps(manifest),'utf8')
-          Path('/tmp/sl513-graphics.json').write_text(json.dumps(written),'utf8')
-          assert len(manifest)==13 and len(written)==13*16
-          PYTHON
-          .venv/bin/python /tmp/assets.py
-          rm -rf source
-
-      - name: Clone actual existing monster events on reachable south field
+      - name: Clone all 13 native monster events
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/apply.rb <<'RUBY'
-          # encoding: UTF-8
-          require 'json'
-          require 'zlib'
-          require 'digest'
-
-          module RPG
-            %w[Map MapInfo Event EventCommand MoveRoute MoveCommand AudioFile CommonEvent System Animation Actor Item Weapon Armor Class Tileset].each{|n|const_set(n,::Class.new)}
-            Event.const_set(:Page,::Class.new)
-            Event::Page.const_set(:Condition,::Class.new)
-            Event::Page.const_set(:Graphic,::Class.new)
-            Animation.const_set(:Frame,::Class.new)
-            Animation.const_set(:Timing,::Class.new)
-            System.const_set(:Words,::Class.new)
-            System.const_set(:TestBattler,::Class.new)
-          end
-
-          %w[Table Tone Color].each do |n|
-            Object.const_set(n,Class.new do
-              def self._load(raw)
-                o=allocate
-                o.instance_variable_set(:@raw,raw)
-                o
-              end
-              def _dump(d)
-                @raw
-              end
-            end)
-          end
-
-          def iv(o,k);o.instance_variable_get(k);end
-          def put(o,k,v);o.instance_variable_set(k,v);end
-          def dupobj(o);Marshal.load(Marshal.dump(o));end
-          def ck(v,msg);raise msg unless v;end
-          def utf(s);s.to_s.dup.force_encoding('UTF-8');end
-          def code(c);iv(c,:@code);end
-          def pms(c);iv(c,:@parameters);end
-
-          def command(template,c,p,i=0)
-            o=dupobj(template)
-            put(o,:@code,c)
-            put(o,:@parameters,p)
-            put(o,:@indent,i)
-            o
-          end
-
-          def replace_once(s,from,to)
-            ck(s.scan(from).size==1,"anchor #{from.inspect}")
-            s.sub(from){to}
-          end
-
-          root='site/knight/gameasync/Data'
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-          path=->(n){File.join(root,pre+n+'.rxdata')}
-          read=->(n){Marshal.load(File.binread(path.call(n)))}
-
-          maps=Dir.glob(path.call('Map[0-9][0-9][0-9]')).to_h do |f|
-            [
-              f[/Map(\d+)\.rxdata$/,1].to_i,
-              Marshal.load(File.binread(f))
-            ]
-          end
-
-          map=maps.fetch(47)
-          events=iv(map,:@events)
-
-          ce=read.call('CommonEvents')
-          an=read.call('Animations')
-          sys=read.call('System')
-          stats=read.call('MonsterStats')
-
-          sp=File.join(root,'Scripts.rxdata')
-          scripts=Marshal.load(File.binread(sp))
-          src=scripts.map{|r|utf(Zlib::Inflate.inflate(r[2]))}
-
-          orig_events=events.transform_values{|o|Marshal.dump(o)}
-          orig_ce=ce.map{|o|Marshal.dump(o)}
-          orig_an=an.map{|o|Marshal.dump(o)}
-          orig_stats=stats.transform_values{|o|Marshal.dump(o)}
-          orig_scripts=scripts.map{|o|Marshal.dump(o)}
-
-          orig_map_fields=map.instance_variables.reject do |k|
-            k==:@events
-          end.to_h do |k|
-            [k,Marshal.dump(iv(map,k))]
-          end
-
-          vars=iv(sys,:@variables)
-          switches=iv(sys,:@switches)
-
-          # Export the real map grid and all occupied/transfer cells before any edits.
-          raw=iv(iv(map,:@data),:@raw)
-          dims=raw.unpack('L<5')
-
-          ck(
-            dims[0,4]==[3,768,384,3],
-            "Map047 table #{dims.inspect}"
-          )
-
-          File.binwrite(
-            '/tmp/sl513-map-grid.bin',
-            raw[20,768*384*2]
-          )
-
-          occupied=events.values.map do |e|
-            [iv(e,:@x),iv(e,:@y)]
-          end
-
-          all_lists=maps.values.flat_map do |m|
-            iv(m,:@events).values.flat_map do |e|
-              iv(e,:@pages).map{|p|iv(p,:@list)}
-            end
-          end+ce.compact.map{|e|iv(e,:@list)}
-
-          all_lists.each do |l|
-            l.each do |c|
-              p=pms(c)
-              occupied<<p[2,2] if code(c)==201 && p[0]==0 && p[1]==47
-            end
-          end
-
-          File.write(
-            '/tmp/sl513-occupied.json',
-            JSON.generate(occupied)
-          )
-
-          if ARGV[0]=='inspect'
-            puts 'PASS actual Map047 grid and event references'
-            exit
-          end
-
-          positions=JSON.parse(
-            File.read('/tmp/sl513-positions.json')
-          )
-
-          ck(
-            positions.size==13 && positions.uniq.size==13,
-            'placement count'
-          )
-
-          motion=JSON.parse(
-            File.read('/tmp/sl513-motion.json')
-          )
-
-          # Existing authoritative reward and monster records; extend only Map047.
-          reward_indices=src.each_index.select do |i|
-            src[i].match?(/^module SLV541\r?\n  DATA=\{/)
-          end
-
-          ck(reward_indices.size==1,'SLV541 DATA source')
-
-          ri=reward_indices[0]
-
-          reward_line=src[ri].lines.find do |l|
-            l.start_with?('  DATA={')
-          end
-
-          ck(reward_line,'reward line')
-
-          rewards=eval(reward_line.split('=',2)[1])
-
-          ck(
-            rewards.is_a?(Hash) &&
-            rewards.values.all?{|x|x.is_a?(Hash)},
-            'reward table'
-          )
-
-          ck(
-            !rewards.key?(47) || rewards[47].empty?,
-            'Map047 already has monster rewards'
-          )
-
-          rewards[47]={}
-
-          # [SPR, name, template map,event, hit CE, loot CE, attack switch,parent CE, gate switches,gate variables]
-          # The existing snowman route is ranged physical; the existing orc mage route is magical.
-          # For new melee mobs and the non-paralyzing eye use the existing orc warrior route.
-          plan=[
-            [56,'오크',29,19,21,640,112,25,[],[]],
-            [57,'오크 궁수',17,22,366,653,235,365,[],[]],
-            [54,'난쟁이',29,19,21,640,112,25,[],[]],
-            [96,'늑대',29,19,21,640,112,25,[],[]],
-            [31,'슬라임',29,19,21,640,112,25,[],[]],
-            [29,'괴물 눈',29,19,21,640,112,25,[],[]],
-            [1110,'웨어울프',29,19,21,640,112,25,[],[]],
-            [95,'셸로브',29,19,21,640,112,25,[],[]],
-            [49,'돌 골렘',29,19,21,640,112,25,[],[]],
-            [32,'장로',18,16,602,651,380,620,[376,378],[692]],
-            [94,'오크 전사',29,19,21,640,112,25,[],[]],
-            [110,'흑기사',29,15,26,643,407,424,[],[]],
-            [111,'흑기사 대장 커츠',21,27,768,765,394,767,[393],[]]
-          ]
-
-          # Verified L1J NPC rows, not stats of the cloned template.
-          # level,hp,mp,str,con,dex,wis,int,ac,mr,dr,size,hard,range,exp,walk_ms,attack_ms
-          newstats={
-            56=>[2,6,4,6,12,10,6,10,10,0,0,'small',0,1,5,800,1320],
-            57=>[3,12,4,12,11,12,7,8,10,2,0,'small',0,10,10,800,1880],
-            54=>[5,30,5,10,12,10,7,10,10,2,0,'small',0,1,26,600,1480],
-            96=>[5,30,5,13,13,16,7,8,10,1,0,'small',0,1,37,480,1000],
-            31=>[6,60,10,10,16,10,7,7,-10,10,0,'small',0,1,37,840,640],
-            29=>[7,40,30,10,13,12,7,9,5,20,0,'small',0,1,50,960,1680],
-            1110=>[9,50,20,15,15,12,10,10,4,10,0,'small',0,1,82,640,840],
-            95=>[14,100,15,15,13,17,6,5,0,12,0,'large',0,2,197,480,880],
-            49=>[13,150,50,58,16,10,6,10,-1,5,0,'large',1,1,170,1280,1840],
-            32=>[21,250,60,10,14,10,16,16,-5,30,0,'small',0,1,442,800,1800]
-          }
-
-          # New records deliberately have no borrowed drop items or guessed Singlin adena.
-          # Existing three species retain their original reward data and loot common event.
-          baseanim=an.fetch(604)
-
-          ck(
-            iv(baseanim,:@position)==1,
-            'native attack animation position'
-          )
-
-          baseframe=iv(baseanim,:@frames).first
-
-          ck(
-            iv(baseframe,:@cell_max)==1,
-            'native animation frame'
-          )
-
-          cmd0=iv(ce.fetch(25),:@list).last
-
-          ck(
-            code(cmd0)==0,
-            'native command terminator'
-          )
-
-          addce=lambda do |o,name|
-            id=ce.length
-            put(o,:@id,id)
-            put(o,:@name,name)
-            ce<<o
-            id
-          end
-
-          addvar=->(name){
-            i=vars.length
-            vars<<name
-            i
-          }
-
-          addswitch=->(name){
-            i=switches.length
-            switches<<name
-            i
-          }
-
-          makeanim=lambda do |data,duration,label|
-            result={}
-
-            data.each do |dir,a|
-              n=a.fetch('frames')
-              count=[n,duration].max
-              frames=[]
-
-              count.times do |i|
-                cells=a.fetch('cells')[i*n/count]
-
-                cells=[[-1,0,0]] if cells.empty?
-
-                ck(
-                  cells.size<=16,
-                  'animation cell count'
-                )
-
-                f=dupobj(baseframe)
-                m=cells.size
-
-                arr=cells.map do |pattern,x,y|
-                  [pattern,x,y,100,0,0,255,0]
-                end
-
-                tbl=Table._load(
-                  [2,m,8,1,m*8].pack('L<*')+
-                  arr.transpose.flatten.pack('s<*')
-                )
-
-                put(f,:@cell_max,m)
-                put(f,:@cell_data,tbl)
-                frames<<f
-              end
-
-              o=dupobj(baseanim)
-              id=an.length
-
-              put(o,:@id,id)
-              put(o,:@name,"SL513 #{label} #{dir}")
-              put(o,:@animation_name,a['name'])
-              put(o,:@animation_hue,0)
-              put(o,:@position,1)
-              put(o,:@frame_max,count)
-              put(o,:@frames,frames)
-              put(o,:@timings,[])
-
-              an<<o
-
-              result[dir.to_i]=id
-            end
-
-            result
-          end
-
-          # Only declared variable/switch references, native graphic commands and event-local tags are changed.
-          rewrite=lambda do |obj,vm,sm,cm,oldmid,oldeid,eid,xy,gfx,hp|
-            visited={}
-            rec=nil
-
-            rec=lambda do |o|
-              return if o.nil? || visited[o.object_id]
-
-              visited[o.object_id]=true
-
-              case o
-
-              when Array
-                o.each{|x|rec.call(x)}
-
-              when Hash
-                o.values.each{|x|rec.call(x)}
-
-              when RPG::Event::Page::Condition
-
-                [1,2].each do |i|
-                  k="@switch#{i}_id".to_sym
-                  v=iv(o,k)
-                  put(o,k,sm[v]) if sm.key?(v)
-                end
-
-                v=iv(o,:@variable_id)
-
-                if vm.key?(v)
-                  put(o,:@variable_id,vm[v])
-
-                  if v==vm.keys.first && iv(o,:@variable_valid)
-                    put(o,:@variable_value,hp)
-                  end
-                end
-
-              when RPG::MoveCommand,RPG::EventCommand
-
-                p=pms(o)
-                c=code(o)
-
-                if o.is_a?(RPG::MoveCommand)
-
-                  if c==41 && p[0].is_a?(String)
-                    p[0]=gfx.fetch(utf(p[0]),p[0])
-                  end
-
-                  if [27,28].include?(c) && sm.key?(p[0])
-                    p[0]=sm[p[0]]
-                  end
-
-                  if c==45 && p[0].is_a?(String)
-                    s=utf(p[0])
-
-                    sm.each do |a,b|
-                      s=s.gsub(
-                        /(범위\(\s*\d+\s*,\s*)#{a}(\s*,)/
-                      ){$1+b.to_s+$2}
-                    end
-
-                    p[0]=s
-                  end
-
-                else
-
-                  case c
-
-                  when 117
-                    p[0]=cm.fetch(p[0],p[0])
-
-                  when 121
-
-                    if sm.key?(p[0]) || sm.key?(p[1])
-                      ck(
-                        p[0]==p[1] && sm.key?(p[0]),
-                        'switch range'
-                      )
-
-                      p[0]=p[1]=sm[p[0]]
-                    end
-
-                  when 122
-
-                    if vm.key?(p[0]) || vm.key?(p[1])
-
-                      ck(
-                        p[0]==p[1] && vm.key?(p[0]),
-                        'variable range'
-                      )
-
-                      p[0]=p[1]=vm[p[0]]
-                    end
-
-                    p[4]=vm.fetch(p[4],p[4]) if p[3]==1
-
-                  when 111
-
-                    p[1]=sm.fetch(p[1],p[1]) if p[0]==0
-
-                    if p[0]==1
-                      p[1]=vm.fetch(p[1],p[1])
-                      p[3]=vm.fetch(p[3],p[3]) if p[2]==1
-                    end
-
-                    p[1]=eid if p[0]==6 && p[1]==oldeid
-
-                  when 202
-
-                    if p[0]==0 && p[1]==0 && xy
-                      p[2],p[3]=xy
-                    end
-
-                  when 355
-
-                    if p[0]=='SL49_PC_PREP' || p[0]=='SL49_PC_DONE'
-
-                      ck(
-                        p[1,2]==[oldmid,oldeid],
-                        "native PC tag #{p.inspect}"
-                      )
-
-                      p[1,2]=[47,eid]
-
-                      if p[0]=='SL49_PC_DONE'
-                        p[3]=vm.fetch(p[3],p[3])
-                      end
-
-                    elsif p[0]=='SL49_NPC_PREP'
-
-                      p[1]=cm.fetch(p[1],p[1])
-
-                    elsif p[0].is_a?(String)
-
-                      s=utf(p[0])
-
-                      vm.each do |a,b|
-                        s=s.gsub(
-                          /\$game_variables\[#{a}\]/,
-                          "$game_variables[#{b}]"
-                        )
-                      end
-
-                      sm.each do |a,b|
-                        s=s.gsub(
-                          /\$game_switches\[#{a}\]/,
-                          "$game_switches[#{b}]"
-                        )
-                      end
-
-                      if s.include?('SLMonsterAttackContext.register(')
-
-                        s=s.gsub(
-                          /SLMonsterAttackContext\.register\(\d+,\$game_map\.map_id,\d+\)/,
-                          "SLMonsterAttackContext.register(#{sm.values.first},$game_map.map_id,#{eid})"
-                        )
-
-                      end
-
-                      if s.include?('@slv230_defeated')
-
-                        s=s.gsub(
-                          "(h[#{oldmid}]||={})[#{oldeid}]",
-                          "(h[47]||={})[#{eid}]"
-                        )
-
-                      end
-
-                      p[0]=s
-
-                    end
-
-                  end
-
-                end
-
-                rec.call(p)
-
-              else
-
-                if o.respond_to?(:instance_variables) &&
-                   !o.is_a?(String) &&
-                   !o.is_a?(Numeric) &&
-                   !o.is_a?(Symbol)
-
-                  o.instance_variables.each do |k|
-                    rec.call(iv(o,k))
-                  end
-
-                end
-
-              end
-
-            end
-
-            rec.call(obj)
-
-          end
-
-          newids=[]
-
-          plan.each_with_index do |(a,name,mid,oldid,hitid,lootid,oldswitch,parentid,gates,gatevars),idx|
-
-            e=dupobj(
-              iv(maps.fetch(mid),:@events).fetch(oldid)
-            )
-
-            oldinfo=rewards.fetch(mid).fetch(oldid)
-
-            info=dupobj(oldinfo)
-
-            stat=dupobj(
-              stats.fetch([mid,oldid])
-            )
-
-            pages=iv(e,:@pages)
-
-            ck(
-              pages.size==4 && oldinfo[5]==2,
-              'four-page native event '+name
-            )
-
-            ck(
-              iv(iv(pages[2],:@condition),:@variable_id)==oldinfo[6],
-              'HP page variable '+name
-            )
-
-            xy=positions[idx]
-
-            eid=events.keys.max+1
-
-            newids<<eid
-
-            label="SL513 #{name}"
-
-            hpvar=addvar.call(label+' HP')
-
-            vm={oldinfo[6]=>hpvar}
-
-            gatevars.each do |v|
-              vm[v]=addvar.call(label+" gate #{v}")
-            end
-
-            atk=addswitch.call(label+' attack')
-
-            sm={oldswitch=>atk}
-
-            gates.each do |s|
-              sm[s]=addswitch.call(label+" gate #{s}")
-            end
-
-            info[6]=hpvar
-
-            if newstats[a]
-
-              lv,hp,mp,str,con,dex,wis,int,ac,mr,dr,size,hard,range,xp,walkms,attackms=newstats[a]
-
-              info[0]=xp
-              info[1,3]=[0,nil,nil]
-              info[4]=hp
-              info[7]=lv
-              info[14,2]=[nil,nil]
-
-              stat.merge!({
-                str:str,
-                con:con,
-                dex:dex,
-                wis:wis,
-                int:int,
-                ac:ac,
-                mr:mr,
-                dr:dr,
-                sl49_traits:[size,0,hard,range,lv]
-              })
-
-              # MP, movement interval are stored with the original stat row for this new monster.
-              stat[:mp]=mp
-              stat[:sl513_walk_ms]=walkms
-              stat[:sl513_attack_ms]=attackms
-
-            else
-
-              hp=info[4]
-
-              if a==111
-                info[0]=36312
-                info[4]=hp=2000
-                info[7]=55
-
-                stat.merge!({
-                  str:75,
-                  con:18,
-                  dex:17,
-                  wis:15,
-                  int:17,
-                  ac:-67,
-                  mr:65,
-                  dr:0
-                })
-
-                t=stat.fetch(:sl49_traits).dup
-
-                t[4]=55
-
-                stat[:sl49_traits]=t
-                stat[:mp]=250
-              end
-
-            end
-
-            art=motion.fetch(a.to_s)
-
-            parent=dupobj(ce.fetch(parentid))
-
-            ck(
-              iv(parent,:@switch_id)==oldswitch &&
-              iv(parent,:@trigger)>0,
-              'attack parent '+name
-            )
-
-            attacklist=iv(parent,:@list)
-
-            oldwait=attacklist.select do |c|
-              code(c)==106
-            end.sum{|c|pms(c)[0]}
-
-            ck(
-              oldwait>0,
-              'attack wait '+name
-            )
-
-            wait=newstats[a] ?
-              [(newstats[a][-1]/50.0).round,art['counts']['attack']].max :
-              oldwait
-
-            info[8]=wait.to_f.to_s if newstats[a]
-
-            aid=makeanim.call(
-              art['anim']['attack'],
-              wait,
-              label+' attack'
-            )
-
-            hid=makeanim.call(
-              art['anim']['hit'],
-              art['counts']['hit'],
-              label+' hit'
-            )
-
-            did=makeanim.call(
-              art['anim']['death'],
-              art['counts']['death'],
-              label+' death'
-            )
-
-            # Keep native attack calculation. Duplicate its invoked attack CE so native tags and identity agree.
-            cm={}
-
-            oldinner=info[13].to_s.sub(/^CE/,'').to_i
-
-            if attacklist.any?{|c|code(c)==117 && pms(c)==[oldinner]}
-
-              inner=dupobj(ce.fetch(oldinner))
-
-              innerid=addce.call(
-                inner,
-                label+' damage'
-              )
-
-              cm[oldinner]=innerid
-
-              rewrite.call(
-                inner,vm,sm,cm,mid,oldid,eid,nil,{},hp
-              )
-
-              info[13]=innerid.to_s
-
-            end
-
-            # Existing hit response CE keeps its native waits, sound, and player-state checks.
-            hit=dupobj(ce.fetch(hitid))
-
-            hitnew=addce.call(
-              hit,
-              label+' hit'
-            )
-
-            cm[hitid]=hitnew
-
-            live_old=utf(
-              iv(iv(pages[0],:@graphic),:@character_name)
-            )
-
-            hitgfx={
-              live_old=>art['live'],
-              live_old+' 맞음'=>art['live'],
-              live_old+'맞음'=>art['live']
-            }
-
-            # Snowman and boss templates may have graphic aliases. Only their actual graphic
-            # switch commands are redirected, not sounds or damage commands.
-            visit=nil
-
-            visit=lambda do |o|
-
-              case o
-
-              when Array
-
-                o.each{|x|visit.call(x)}
-
-              when RPG::MoveCommand
-
-                p=pms(o)
-
-                if code(o)==41 && p[0].is_a?(String)
-                  hitgfx[utf(p[0])]=art['live']
-                end
-
-              when RPG::EventCommand,RPG::MoveRoute,RPG::CommonEvent
-
-                o.instance_variables.each do |k|
-                  visit.call(iv(o,k))
-                end
-
-              end
-
-            end
-
-            visit.call(hit)
-
-            rewrite.call(
-              hit,vm,sm,cm,mid,oldid,eid,nil,hitgfx,hp
-            )
-
-            hitlist=iv(hit,:@list)
-
-            # Same existing attack visual lifecycle, reused for hit; no new update/timer.
-            hitlist.unshift(
-              command(
-                cmd0,
-                355,
-                [
-                  "e=$game_map.events[@event_id]; if e; e.sl_attack_begin(#{art['blank'].inspect},#{art['counts']['hit']*2}); e.animation_id=#{hid.inspect}[e.direction]; end; true"
-                ]
-              )
-            )
-
-            if newstats[a]
-
-              # Preserve native loot-page transition; remove foreign item/drop branches.
-              loot=dupobj(ce.fetch(lootid))
-
-              l=iv(loot,:@list)
-
-              cut=l.index do |c|
-                code(c)==122 && pms(c)[2,2]==[0,2]
-              end
-
-              tail=l.rindex do |c|
-                code(c)==123
-              end
-
-              ck(
-                cut && tail && cut<tail,
-                'native loot boundaries '+name
-              )
-
-              prefix=l[0...cut].reject do |c|
-                code(c)==355 &&
-                pms(c)[0].to_s.include?('$mon_lawful')
-              end
-
-              # Only the existing reward observer pays XP. No copied drop or guessed adena.
-              prefix=prefix.reject do |c|
-                [117,315].include?(code(c))
-              end
-
-              put(
-                loot,
-                :@list,
-                prefix+[dupobj(l[tail]),dupobj(l.last)]
-              )
-
-              cm[lootid]=addce.call(
-                loot,
-                label+' loot'
-              )
-
-            end
-
-            # Rewrite the existing attack trigger and its native common-event references.
-            rewrite.call(
-              parent,vm,sm,cm,mid,oldid,eid,nil,{},hp
-            )
-
-            put(parent,:@switch_id,atk)
-
-            old_start=attacklist.select do |c|
-              code(c)==355 &&
-              pms(c)[0].to_s.include?('SLMonsterAttackContext.start(')
-            end
-
-            ck(
-              old_start.size<=1,
-              'attack visual count'
-            )
-
-            start=command(
-              cmd0,
-              355,
-              [
-                "SLMonsterAttackContext.start(#{atk},#{aid.inspect},#{art['blank'].inspect},#{wait*2})"
-              ]
-            )
-
-            if old_start.empty?
-
-              attacklist.unshift(start)
-
-            else
-
-              attacklist[
-                attacklist.index(old_start[0])
-              ]=start
-
-            end
-
-            if newstats[a]
-
-              remaining=wait
-
-              ws=attacklist.select{|c|code(c)==106}
-
-              ws.each_with_index do |c,i|
-
-                v=i==ws.length-1 ?
-                  remaining :
-                  [
-                    [
-                      (pms(c)[0]*wait.to_f/oldwait).round,
-                      1
-                    ].max,
-                    remaining-(ws.length-i-1)
-                  ].min
-
-                ck(v>0,'attack wait partition')
-
-                pms(c)[0]=v
-
-                remaining-=v
-
-              end
-
-            end
-
-            parentnew=addce.call(
-              parent,
-              label+' attack'
-            )
-
-            cm[parentid]=parentnew
-
-            put(e,:@id,eid)
-            put(e,:@name,"[ID#{name}]")
-            put(e,:@x,xy[0])
-            put(e,:@y,xy[1])
-
-            rewrite.call(
-              e,vm,sm,cm,mid,oldid,eid,xy,{},hp
-            )
-
-            [
-              art['live'],
-              art['live'],
-              art['blank'],
-              art['corpse']
-            ].each_with_index do |g,i|
-
-              put(
-                iv(pages[i],:@graphic),
-                :@character_name,
-                g
-              )
-
-              put(pages[i],:@step_anime,true) if i<2
-
-            end
-
-            # Restore event-local attack registration on each actual native attack switch.
-            triggers=0
-
-            pages.each do |pg|
-
-              l=iv(pg,:@list)
-
-              l.reject! do |c|
-                code(c)==355 &&
-                pms(c)[0].to_s.include?('SLMonsterAttackContext.register(')
-              end
-
-              l.each_index.select do |i|
-                code(l[i])==121 &&
-                pms(l[i])==[atk,atk,0]
-              end.reverse_each do |i|
-
-                l.insert(
-                  i,
-                  command(
-                    cmd0,
-                    355,
-                    [
-                      "SLMonsterAttackContext.register(#{atk},$game_map.map_id,#{eid}) unless $game_switches[#{atk}]"
-                    ],
-                    iv(l[i],:@indent)
-                  )
-                )
-
-                triggers+=1
-
-              end
-
-            end
-
-            ck(
-              triggers>0,
-              'native attack activation '+name
-            )
-
-            dl=iv(pages[2],:@list)
-
-            ck(
-              dl.any?{|c|code(c)==117},
-              'death common event'
-            )
-
-            dl.unshift(
-              command(
-                cmd0,
-                355,
-                [
-                  "e=$game_map.events[@event_id]; e.animation_id=#{did.inspect}[e.direction] if e; true"
-                ]
-              ),
-              command(
-                cmd0,
-                106,
-                [art['counts']['death']]
-              )
-            )
-
-            # Native PC attack identities must refer to this clone, not the template.
-            tags=pages.flat_map do |p|
-              iv(p,:@list)
-            end.select do |c|
-              code(c)==355 &&
-              ['SL49_PC_PREP','SL49_PC_DONE'].include?(pms(c)[0])
-            end
-
-            ck(
-              tags.any?{|c|pms(c)[0]=='SL49_PC_PREP'} &&
-              tags.all?{|c|pms(c)[1,2]==[47,eid]},
-              'native PC identity '+name
-            )
-
-            events[eid]=e
-
-            stats[[47,eid]]=stat
-
-            rewards[47][eid]=info
-
-            puts "PLACED #{eid} #{name} #{xy.inspect} HP=#{hp} var=#{hpvar} switch=#{atk} attackCE=#{parentnew}"
-
-          end
-
-          # Add only the new reward rows, retaining every original row verbatim in meaning.
-          ending=reward_line.end_with?("\r\n") ? "\r\n" : "\n"
-
-          src[ri]=replace_once(
-            src[ri],
-            reward_line,
-            '  DATA='+rewards.inspect+ending
-          )
-
-          # Use the existing native renderer's v[] layout and existing animation counter.
-          si=src.each_index.select do |i|
-            src[i].include?('graphic=v ? v[0] : @character.character_name')
-          end
-
-          ck(
-            si.size==1,
-            'native Sprite_Character anchor'
-          )
-
-          idx=si[0]
-
-          s=src[idx]
-
-          anchor='graphic=v ? v[0] : @character.character_name'
-
-          addition=<<~'VISUAL'.chomp
-          if @character.character_name =~ /\ASL513_\d+_([LHDB])_(\d+)_(\d+)_(\d+)\z/
-            kind=$1; walk=$2.to_i; idle=$3.to_i; pad=$4.to_i
-            moving=@character.moving? || @character.instance_variable_get(:@stop_count)==0
-            frame=kind=='L' && idle>0 && !moving ? walk+@character.pattern%idle : @character.pattern%walk
-            v=[@character.character_name,frame,walk+idle,pad,@character.direction]
-          end
-          graphic=v ? v[0] : @character.character_name
-          VISUAL
-
-          addition=addition.gsub("\n","\r\n") if s.include?("\r\n")
-
-          src[idx]=replace_once(
-            s,
-            anchor,
-            addition
-          )
-
-          pat=/@pattern\s*=\s*\(@pattern\s*\+\s*1\)\s*%\s*(?:\([^\r\n]+\)|[48])/
-
-          pi=src.each_index.select do |i|
-            src[i].match?(pat)
-          end
-
-          ck(
-            pi.size==1,
-            'original pattern update source'
-          )
-
-          i=pi[0]
-
-          s=src[i]
-
-          old=s[pat]
-
-          ck(
-            s.scan(pat).size==1,
-            'original pattern update count'
-          )
-
-          newpat="if @character_name =~ /\\ASL513_\\d+_[LHDB]_(\\d+)_(\\d+)_\\d+\\z/; @pattern=(@pattern+1)%($1.to_i*[$2.to_i,1].max); else; #{old}; end"
-
-          src[i]=replace_once(
-            s,
-            old,
-            newpat
-          )
-
-          changed_scripts=[]
-
-          scripts.each_index do |i|
-
-            original=utf(
-              Zlib::Inflate.inflate(scripts[i][2])
-            )
-
-            next if src[i]==original
-
-            RubyVM::InstructionSequence.compile(
-              src[i]
-            )
-
-            scripts[i][2]=Zlib::Deflate.deflate(
-              src[i].b
-            )
-
-            changed_scripts<<i
-
-          end
-
-          ck(
-            changed_scripts.sort==[ri,idx,pi[0]].uniq.sort,
-            'script scope'
-          )
-
-          ck(
-            events.keys.sort==(orig_events.keys+newids).sort &&
-            newids.size==13,
-            'event coverage'
-          )
-
-          ck(
-            orig_events.all?{|i,raw|Marshal.dump(events[i])==raw},
-            'original NPC changed'
-          )
-
-          ck(
-            orig_map_fields.all?{|k,raw|Marshal.dump(iv(map,k))==raw},
-            'terrain changed'
-          )
-
-          ck(
-            orig_ce.each_index.all?{|i|Marshal.dump(ce[i])==orig_ce[i]},
-            'original common event changed'
-          )
-
-          ck(
-            orig_an.each_index.all?{|i|Marshal.dump(an[i])==orig_an[i]},
-            'original animation changed'
-          )
-
-          ck(
-            orig_stats.all?{|k,r|Marshal.dump(stats[k])==r},
-            'original monster stats changed'
-          )
-
-          ck(
-            stats.keys.count{|k|k[0]==47}==13 &&
-            rewards[47].size==13,
-            'new monster data count'
-          )
-
-          updates={
-            path.call('Map047')=>map,
-            path.call('CommonEvents')=>ce,
-            path.call('Animations')=>an,
-            path.call('System')=>sys,
-            path.call('MonsterStats')=>stats,
-            sp=>scripts
-          }
-
-          updates.each do |f,o|
-
-            raw=Marshal.dump(o)
-
-            File.binwrite(f,raw)
-
-            ck(
-              Marshal.dump(
-                Marshal.load(File.binread(f))
-              )==raw,
-              "marshal roundtrip #{f}"
-            )
-
-          end
-
-          File.write(
-            '/tmp/sl513-data.json',
-            JSON.generate(
-              updates.keys.map{|f|File.basename(f)}
-            )
-          )
-
-          puts "PASS 13 distinct cloned native events; original events and shared combat code preserved."
-          RUBY
-
-          cat > /tmp/placement.py <<'PYTHON'
-          from pathlib import Path
-          from PIL import Image
-          from collections import deque
-          import json,struct
-
-          w,h=768,384
-
-          raw=Path('/tmp/sl513-map-grid.bin').read_bytes()
-
-          assert len(raw)==2*w*h
-
-          cells=struct.unpack('<%dH'%(w*h),raw)
-
-          def open_cell(x,y):
-              return 0<=x<w and 0<=y<h and cells[y*w+x]==384
-
-          start=(372,138)
-
-          assert open_cell(*start),'V5.12 start tile'
-
-          seen={start}
-          q=deque([start])
-
-          while q:
-              x,y=q.popleft()
-              for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
-                  p=x+dx,y+dy
-                  if p not in seen and open_cell(*p):
-                      seen.add(p)
-                      q.append(p)
-
-          occupied=[
-              tuple(p)
-              for p in json.loads(
-                  Path('/tmp/sl513-occupied.json').read_text('utf8')
-              )
-          ]
-
-          pano=Path('site/knight/gameasync/Graphics/Panoramas')
-          cache={}
-
-          def clear_overlay(x,y):
-
-              for px,py in [
-                  (16*x+8,16*y+16),
-                  (16*x+3,16*y+12),
-                  (16*x+13,16*y+12),
-                  (16*x+8,16*y+6)
-              ]:
-
-                  gx,gy=px//512,py//512
-                  key=gx,gy
-
-                  if key not in cache:
-
-                      path=pano/f'SLTI_47_L4_C{gx}_{gy}.png'
-
-                      cache[key]=(
-                          Image.open(path).convert('RGBA').getchannel('A')
-                          if path.exists()
-                          else None
-                      )
-
-                  a=cache[key]
-
-                  if a is not None and a.getpixel((px%512,py%512))>32:
-                      return False
-
-              return True
-
-          # Select real connected ground south of the existing village, not hardcoded tiles.
-          # Keep the entire line of test mobs outside the town and all existing NPC positions.
-          candidates=[]
-
-          for y in range(154,205):
-              for x in range(337,407):
-
-                  if (x,y) not in seen:
-                      continue
-
-                  if not all(
-                      open_cell(x+dx,y+dy)
-                      for dx in (-1,0,1)
-                      for dy in (-1,0,1)
-                  ):
-                      continue
-
-                  if any(
-                      max(abs(x-a),abs(y-b))<5
-                      for a,b in occupied
-                  ):
-                      continue
-
-                  if not clear_overlay(x,y):
-                      continue
-
-                  candidates.append((x,y))
-
-          assert candidates,'no reachable ground south of the village'
-
-          # Prefer a compact test area and distinct spawn cells with space between monsters.
-          centres=sorted(
-              candidates,
-              key=lambda p:(
-                  (p[0]-372)**2+(p[1]-165)**2,
-                  p[1],
-                  p[0]
-              )
-          )
-
-          chosen=[]
-
-          for c in centres:
-
-              options=sorted(
-                  candidates,
-                  key=lambda p:(
-                      (p[0]-c[0])**2+(p[1]-c[1])**2,
-                      p[1],
-                      p[0]
-                  )
-              )
-
-              trial=[]
-
-              for p in options:
-
-                  if max(abs(p[0]-c[0]),abs(p[1]-c[1]))>25:
-                      continue
-
-                  if all(
-                      max(abs(p[0]-a),abs(p[1]-b))>=5
-                      for a,b in trial
-                  ):
-                      trial.append(p)
-
-                  if len(trial)==13:
-                      break
-
-              if len(trial)==13:
-                  chosen=trial
-                  break
-
-          assert len(chosen)==13,'cannot place all 13 on actual reachable south field'
-
-          chosen.sort(
-              key=lambda p:(p[1],p[0])
-          )
-
-          Path('/tmp/sl513-positions.json').write_text(
-              json.dumps(chosen),
-              'utf8'
-          )
-
-          print(
-              'PASS 13 reachable, separated Map047 field cells',
-              chosen
-          )
-          PYTHON
-
-          ruby -c /tmp/apply.rb
-          ruby /tmp/apply.rb inspect
-          .venv/bin/python /tmp/placement.py
-          ruby /tmp/apply.rb
+          bash /tmp/sl513-apply.sh
 
       - name: Register graphics and verify exact file changes
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/register.py <<'PYTHON'
+          bash /tmp/sl513-register.sh
+
+      - name: Verify final V5.13 monster coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          .venv/bin/python - <<'PYTHON'
           from pathlib import Path
-          from PIL import Image
-          import base64,hashlib,json,re,struct
+          import json
+          import hashlib
 
           root=Path('site')
           game=root/'knight/gameasync'
 
-          before=json.loads(
-              Path('/tmp/sl513-before.json').read_text('utf8')
+          motion=json.loads(
+              Path('/tmp/sl513-motion.json').read_text('utf8')
           )
 
-          changed=json.loads(
-              Path('/tmp/sl513-data.json').read_text('utf8')
-          )
-
-          rels=json.loads(
+          graphics=json.loads(
               Path('/tmp/sl513-graphics.json').read_text('utf8')
           )
 
-          assert len(changed)==len(set(changed))==6
+          positions=json.loads(
+              Path('/tmp/sl513-positions.json').read_text('utf8')
+          )
 
-          assert len(rels)==len(set(rels))==13*16
+          assert set(map(int,motion))=={
+              29,31,32,49,54,56,57,94,
+              95,96,110,111,1110
+          }
 
-          sha=lambda p:hashlib.sha256(
-              p.read_bytes()
-          ).hexdigest()
+          assert len(graphics)==208
+          assert len(set(graphics))==208
 
-          md5=lambda p:hashlib.md5(
-              p.read_bytes()
-          ).hexdigest()
+          assert all(
+              (game/name).is_file()
+              for name in graphics
+          )
 
-          old=lambda p:before[
-              p.relative_to(root).as_posix()
-          ]
+          assert len(positions)==13
 
-          def one(s,a,b):
-              assert s.count(a)==1,(a,s.count(a))
-              return s.replace(a,b,1)
+          assert len({
+              tuple(p) for p in positions
+          })==13
 
-          mapper=game/'mapping.js'
-          bitmap=game/'bitmap-map.js'
           loader=root/'knight/js/sl-assets-v229r115.js'
-          page=root/'knight/index.html'
-          pack=root/'knight/assets/shared-v229r115.pack'
 
-          mapping=mapper.read_text('utf8')
-          bm=bitmap.read_text('utf8')
-
-          assert bm.rstrip().endswith('};')
-
-          for name in changed:
-
-              p=game/'Data'/name
-
-              assert old(p)['sha']!=sha(p),name
-
-              mapping=one(
-                  mapping,
-                  'Data/'+name+'?h='+old(p)['md5'],
-                  'Data/'+name+'?h='+md5(p)
-              )
-
-          raw=pack.read_bytes()
-
-          n=struct.unpack_from('<I',raw)[0]
-
-          head=json.loads(raw[4:4+n])
-
-          body=raw[4+n:]
-
-          assert head['kind']=='shared'
-
-          original=[
-              list(r)
-              for r in head['files']
-          ]
-
-          keys={r[0] for r in original}
-
-          off=0
-
-          for k,p,l in original:
-
-              assert p==off and l>0
-
-              off+=l
-
-          assert off==len(body)
-
-          rows=[]
-          bmrows=[]
-          payload=[]
-
-          for rel in rels:
-
-              p=game/rel
-
-              key=rel[:-4].lower()
-
-              png=p.read_bytes()
-
-              assert (
-                  key not in keys and
-                  '"'+key+'"' not in mapping and
-                  '"'+key+'"' not in bm
-              ),key
-
-              with Image.open(p) as im:
-
-                  w,h=im.size
-
-                  assert w>0 and h>0
-
-              rows.append(
-                  json.dumps([
-                      key,
-                      rel+'?h='+md5(p)
-                  ])+',\n'
-              )
-
-              bmrows.append(
-                  json.dumps(key)+': '+
-                  json.dumps([
-                      w,
-                      h,
-                      'data:image/png;base64,'+
-                      base64.b64encode(png).decode('ascii')
-                  ])+',\n'
-              )
-
-              head['files'].append([
-                  key,
-                  off,
-                  len(png)
-              ])
-
-              off+=len(png)
-
-              payload.append(png)
-
-              keys.add(key)
-
-          anchor='];\n\nvar mapping = {};'
-
-          mapping=one(
-              mapping,
-              anchor,
-              ''.join(rows)+anchor
-          )
-
-          mapper.write_text(
-              mapping,
-              'utf8'
-          )
-
-          end=bm.rfind('};')
-
-          bitmap.write_text(
-              bm[:end]+''.join(bmrows)+bm[end:],
-              'utf8'
-          )
-
-          enc=json.dumps(
-              head,
-              ensure_ascii=False,
-              separators=(',',':')
-          ).encode('utf8')
-
-          pack.write_bytes(
-              struct.pack('<I',len(enc))+
-              enc+
-              body+
-              b''.join(payload)
-          )
-
-          check=pack.read_bytes()
-
-          n2=struct.unpack_from('<I',check)[0]
-
-          hh=json.loads(check[4:4+n2])
-
-          assert hh['files'][:len(original)]==original
-
-          assert check[4+n2:4+n2+len(body)]==body
-
-          for key,p,l in hh['files'][len(original):]:
-
-              assert check[4+n2+p:4+n2+p+l]==payload[
-                  hh['files'][len(original):].index([key,p,l])
-              ]
-
-          s=loader.read_text('utf8')
-
-          s=one(
-              s,
-              "var version='V5.12';",
+          assert loader.read_text('utf8').count(
               "var version='V5.13';"
+          )==1
+
+          drive=root/'knight/js/drive.js'
+
+          assert hashlib.sha256(
+              drive.read_bytes()
+          ).hexdigest()==(
+              'f067948f17c115bc78aaea04a3bd83f14'
+              'ad8b5b325c528e56f273a2c13bce502'
           )
 
-          pat=(
-              r'(shared-v229r115\.pack\?v=)'
-              r'([vV])[^&\s\'\"]+(&h=)'
-              +old(pack)['sha'][:16]
-          )
-
-          s,count=re.subn(
-              pat,
-              lambda m:
-                  m[1]+m[2]+'5.13'+m[3]+sha(pack)[:16],
-              s
-          )
-
-          assert count==1,'shared pack URL'
-
-          loader.write_text(
-              s,
-              'utf8'
-          )
-
-          html=page.read_text('utf8')
-
-          for p,url,expected in [
-              (mapper,'gameasync/mapping.js',1),
-              (bitmap,'gameasync/bitmap-map.js',2),
-              (loader,'js/sl-assets-v229r115.js',1)
-          ]:
-
-              pat=(
-                  '('+re.escape(url)+r'\?v=)'
-                  r'([vV])[^&\s\'\"]+(&(?:amp;)?h=)'
-                  +old(p)['sha'][:16]
-              )
-
-              html,count=re.subn(
-                  pat,
-                  lambda m:
-                      m[1]+m[2]+'5.13'+m[3]+sha(p)[:16],
-                  html
-              )
-
-              assert count==expected,(url,count,expected)
-
-          page.write_text(
-              html,
-              'utf8'
-          )
-
-          after={
-              p.relative_to(root).as_posix():sha(p)
-              for p in root.rglob('*')
-              if p.is_file()
-          }
-
-          expected_new={
-              'knight/gameasync/'+r
-              for r in rels
-          }
-
-          expected_changed={
-              'knight/gameasync/Data/'+n
-              for n in changed
-          }|{
-              p.relative_to(root).as_posix()
-              for p in [
-                  mapper,
-                  bitmap,
-                  loader,
-                  page,
-                  pack
-              ]
-          }
-
-          assert set(after)-set(before)==expected_new
-
-          assert set(before)<=set(after)
-
-          actual={
-              k for k in before
-              if after[k]!=before[k]['sha']
-          }
-
-          assert actual==expected_changed,sorted(
-              actual^expected_changed
-          )
-
-          print(
-              'PASS exact file scope; all other original files unchanged;',
-              len(expected_new),
-              'new graphics;',
-              len(actual),
-              'changed baseline files'
-          )
+          print('PASS 13 monster species')
+          print('PASS 208 original motion graphics')
+          print('PASS 13 distinct monster locations')
+          print('PASS V5.13 version')
+          print('PASS original engine unchanged')
           PYTHON
-
-          .venv/bin/python /tmp/register.py
-
-          node --check site/knight/gameasync/mapping.js
-          node --check site/knight/gameasync/bitmap-map.js
-          node --check site/knight/js/sl-assets-v229r115.js
 
       - name: Upload V5.13 candidate
         uses: actions/upload-pages-artifact@v5
@@ -1871,6 +441,7 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+
     steps:
       - uses: actions/deploy-pages@v5
         id: deployment
