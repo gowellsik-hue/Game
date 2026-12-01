@@ -40,6 +40,7 @@ jobs:
           set -euo pipefail
 
           test -s baseline/artifact.tar
+
           mkdir -p site source build/v21
           tar -xf baseline/artifact.tar -C site
           rm -rf baseline
@@ -65,7 +66,7 @@ jobs:
             --disable-pip-version-check \
             'Pillow>=11,<13'
 
-      - name: Remove only native tile types 34 and 35
+      - name: Remove Map047 Layer2 frames 34 and 35
         shell: bash
         run: |
           set -euo pipefail
@@ -75,9 +76,14 @@ jobs:
           from collections import Counter
           from io import BytesIO
           from PIL import Image
-          import hashlib,json,re,struct,textwrap
+          import hashlib
+          import json
+          import re
+          import struct
+          import textwrap
 
           root=Path('site')
+
           pano=root/'knight/gameasync/Graphics/Panoramas'
           pack=root/'knight/assets/map-047-v241.pack'
           mapper=root/'knight/gameasync/mapping.js'
@@ -105,6 +111,8 @@ jobs:
               'ad8b5b325c528e56f273a2c13bce502'
           )
 
+          # Restore the original native renderer.
+
           source=Path(
               'build/v21/original.yml'
           ).read_text('utf8')
@@ -131,17 +139,7 @@ jobs:
 
           script=script.split(marker,1)[0]
 
-          old='\n    typ=frame[0]\n'
-
-          assert script.count(old)==1
-
-          script=script.replace(
-              old,
-              old+'    tile_types[tile,index]=typ\n',
-              1
-          )
-
-          ns={'tile_types':{}}
+          ns={}
 
           exec(
               compile(script,'original-map047','exec'),
@@ -163,11 +161,11 @@ jobs:
           )==(524288,3112,400858,69650)
 
           bitmap=ns['tile_bitmap']
-          types=ns['tile_types']
 
           counts=Counter()
           removed=Counter()
-          checked=0
+
+          # Read existing Map047 PACK.
 
           raw=pack.read_bytes()
           n=struct.unpack_from('<I',raw,0)[0]
@@ -193,90 +191,9 @@ jobs:
           assert end==len(body)
 
           changed={}
+          checked=0
 
-          def draw(old,new,layer,x,y,tile,index):
-              bmp=bitmap(tile,index)
-
-              typ=types.get((tile,index))
-
-              if typ in (34,35):
-                  counts[layer,typ]+=1
-
-              if bmp is None:
-                  return
-
-              old.alpha_composite(bmp,(x,y))
-
-              if typ in (34,35):
-                  removed[layer,typ]+=1
-                  return
-
-              new.alpha_composite(bmp,(x,y))
-
-          def verify_and_stage(old,new,tag,mode):
-              global checked
-
-              for gx in range(24):
-                  for gy in range(12):
-
-                      box=(
-                          gx*512,
-                          gy*512,
-                          (gx+1)*512,
-                          (gy+1)*512
-                      )
-
-                      path=pano/(
-                          f'SLTI_47_{tag}{gx}_{gy}.png'
-                      )
-
-                      key=(
-                          'graphics/panoramas/'
-                          +path.stem.lower()
-                      )
-
-                      existing=path.read_bytes()
-
-                      with Image.open(
-                          BytesIO(existing)
-                      ) as im:
-                          current=im.convert(mode)
-
-                      a=old.crop(box).convert(mode)
-                      b=new.crop(box).convert(mode)
-
-                      assert (
-                          a.tobytes()==current.tobytes()
-                      ),(
-                          'Original image differs',
-                          path.name
-                      )
-
-                      if key in packed:
-                          assert existing==packed[key]
-                      else:
-                          assert mode=='RGBA'
-                          assert current.getbbox() is None
-
-                      checked+=1
-
-                      if a.tobytes()==b.tobytes():
-                          continue
-
-                      assert key in packed
-
-                      buf=BytesIO()
-
-                      b.save(
-                          buf,
-                          format='PNG',
-                          optimize=True
-                      )
-
-                      changed[path]=buf.getvalue()
-
-          # Layer 1 and Layer 2:
-          # Remove only native types 34 and 35.
+          # Preserve the original floor rendering.
 
           ground=Image.new(
               'RGBA',
@@ -284,36 +201,120 @@ jobs:
               (0,0,0,255)
           )
 
+          for x,y,tile,index in ns['floor']:
+
+              if 110<=tile<=168 and index in (34,35):
+                  counts[1,tile,index]+=1
+
+              bmp=bitmap(tile,index)
+
+              if bmp is not None:
+                  ground.alpha_composite(
+                      bmp,(x,y)
+                  )
+
           clean=ground.copy()
 
-          for x,y,tile,index in ns['floor']:
-              draw(
-                  ground,clean,
-                  1,x,y,tile,index
-              )
+          # Layer2:
+          # Apply the existing V2.7 tile range.
+          # Exclude frame indexes 34 and 35 only.
+          # Do not change alpha or color.
 
           for x,y,tile,index in ns['layer2']:
-              draw(
-                  ground,clean,
-                  2,x,y,tile,index
+
+              excluded=(
+                  110<=tile<=168
+                  and index in (34,35)
               )
 
-          verify_and_stage(
-              ground,clean,'C','RGB'
-          )
+              if excluded:
+                  counts[2,tile,index]+=1
+
+              bmp=bitmap(tile,index)
+
+              if bmp is None:
+                  continue
+
+              ground.alpha_composite(
+                  bmp,(x,y)
+              )
+
+              if excluded:
+                  removed[tile,index]+=1
+                  continue
+
+              clean.alpha_composite(
+                  bmp,(x,y)
+              )
+
+          # Verify all 288 original ground chunks.
+          # Stage only actually changed PNGs.
+
+          for gx in range(24):
+              for gy in range(12):
+
+                  box=(
+                      gx*512,
+                      gy*512,
+                      (gx+1)*512,
+                      (gy+1)*512
+                  )
+
+                  path=pano/(
+                      f'SLTI_47_C{gx}_{gy}.png'
+                  )
+
+                  key=(
+                      'graphics/panoramas/'
+                      +path.stem.lower()
+                  )
+
+                  existing=path.read_bytes()
+
+                  with Image.open(
+                      BytesIO(existing)
+                  ) as im:
+                      current=im.convert('RGB')
+
+                  original=ground.crop(box).convert('RGB')
+                  corrected=clean.crop(box).convert('RGB')
+
+                  assert (
+                      original.tobytes()==current.tobytes()
+                  ),(
+                      'Original ground differs',
+                      path.name
+                  )
+
+                  assert key in packed
+                  assert existing==packed[key]
+
+                  checked+=1
+
+                  if (
+                      original.tobytes()
+                      ==corrected.tobytes()
+                  ):
+                      continue
+
+                  buf=BytesIO()
+
+                  corrected.save(
+                      buf,
+                      format='PNG',
+                      optimize=True
+                  )
+
+                  changed[path]=buf.getvalue()
 
           del ground,clean
 
-          # Layer 4:
-          # Preserve original order and alpha.
-          # Remove only native types 34 and 35.
+          assert checked==288
+
+          # Verify all Layer4 chunks.
+          # Do not delete or alter Layer4 tiles.
 
           upper=Image.new(
-              'RGBA',
-              (12288,6144)
-          )
-
-          clean=Image.new(
               'RGBA',
               (12288,6144)
           )
@@ -322,126 +323,195 @@ jobs:
               ns['objects'],
               key=lambda row:row[0]
           ):
-              draw(
-                  upper,clean,
-                  4,x,y,tile,index
-              )
 
-          verify_and_stage(
-              upper,clean,'L4_C','RGBA'
-          )
+              if 110<=tile<=168 and index in (34,35):
+                  counts[4,tile,index]+=1
 
-          del upper,clean
+              bmp=bitmap(tile,index)
 
-          assert checked==576
-
-          for layer in (1,2,4):
-              for typ in (34,35):
-                  print(
-                      'Layer',layer,
-                      'type',typ,
-                      'source records',
-                      counts[layer,typ],
-                      'removed drawable records',
-                      removed[layer,typ]
+              if bmp is not None:
+                  upper.alpha_composite(
+                      bmp,(x,y)
                   )
 
-          print(
-              'Total type 34/35 records:',
-              sum(counts.values())
-          )
+          for gx in range(24):
+              for gy in range(12):
 
-          print(
-              'Removed drawable records:',
-              sum(removed.values())
-          )
+                  box=(
+                      gx*512,
+                      gy*512,
+                      (gx+1)*512,
+                      (gy+1)*512
+                  )
 
-          print(
-              'Changed PNGs:',
-              len(changed)
-          )
-
-          # Update only changed PNGs and PACK entries.
-
-          if changed:
-
-              mapping=mapper.read_text('utf8')
-
-              for path,data in changed.items():
+                  path=pano/(
+                      f'SLTI_47_L4_C{gx}_{gy}.png'
+                  )
 
                   key=(
                       'graphics/panoramas/'
                       +path.stem.lower()
                   )
 
-                  marker=(
-                      'Graphics/Panoramas/'
-                      +path.name
-                      +'?h='
+                  existing=path.read_bytes()
+
+                  with Image.open(
+                      BytesIO(existing)
+                  ) as im:
+                      current=im.convert('RGBA')
+
+                  original=upper.crop(box)
+
+                  assert (
+                      original.tobytes()==current.tobytes()
+                  ),(
+                      'Original Layer4 differs',
+                      path.name
                   )
 
-                  old=(
-                      marker
-                      +hashlib.md5(
-                          path.read_bytes()
-                      ).hexdigest()
+                  if key in packed:
+                      assert existing==packed[key]
+                  else:
+                      assert current.getbbox() is None
+
+                  checked+=1
+
+          del upper
+
+          assert checked==576
+
+          # Report the complete matching tile inventory.
+
+          for layer in (1,2,4):
+              for index in (34,35):
+
+                  total=sum(
+                      count
+                      for (ly,tile,idx),count
+                      in counts.items()
+                      if ly==layer and idx==index
                   )
 
-                  new=(
-                      marker
-                      +hashlib.md5(data).hexdigest()
+                  print(
+                      'Layer',
+                      layer,
+                      'frame',
+                      index,
+                      'matching records',
+                      total
                   )
 
-                  assert mapping.count(old)==1
+          for (tile,index),count in sorted(
+              removed.items()
+          ):
 
-                  mapping=mapping.replace(
-                      old,new,1
-                  )
-
-                  packed[key]=data
-
-              payload=bytearray()
-              rows=[]
-
-              for key,_,_ in header['files']:
-                  data=packed[key]
-
-                  rows.append([
-                      key,
-                      len(payload),
-                      len(data)
-                  ])
-
-                  payload.extend(data)
-
-              header['files']=rows
-
-              encoded=json.dumps(
-                  header,
-                  ensure_ascii=False,
-                  separators=(',',':')
-              ).encode('utf8')
-
-              for path,data in changed.items():
-                  path.write_bytes(data)
-
-              mapper.write_text(
-                  mapping,'utf8'
-              )
-
-              pack.write_bytes(
-                  struct.pack('<I',len(encoded))
-                  +encoded
-                  +payload
-              )
-
-          else:
               print(
-                  'No visible type 34/35 tiles.'
+                  'Removed Layer2',
+                  'tile',
+                  tile,
+                  'frame',
+                  index,
+                  'records',
+                  count
               )
 
-          # Refresh existing version and cache.
-          # Restore V5.9 map graphics in the browser.
+          print(
+              'Total removed records:',
+              sum(removed.values())
+          )
+
+          print(
+              'Changed ground PNGs:',
+              len(changed)
+          )
+
+          # Never deploy a zero-change candidate.
+
+          assert sum(removed.values())>0,(
+              'No matching drawable Layer2 frames'
+          )
+
+          assert changed,(
+              'No visible ground image changes'
+          )
+
+          # Update only changed Map047 ground resources.
+
+          mapping=mapper.read_text('utf8')
+
+          for path,data in changed.items():
+
+              key=(
+                  'graphics/panoramas/'
+                  +path.stem.lower()
+              )
+
+              marker=(
+                  'Graphics/Panoramas/'
+                  +path.name
+                  +'?h='
+              )
+
+              old=(
+                  marker
+                  +hashlib.md5(
+                      path.read_bytes()
+                  ).hexdigest()
+              )
+
+              new=(
+                  marker
+                  +hashlib.md5(data).hexdigest()
+              )
+
+              assert mapping.count(old)==1
+
+              mapping=mapping.replace(
+                  old,new,1
+              )
+
+              packed[key]=data
+
+          # Preserve the existing PACK structure.
+
+          payload=bytearray()
+          rows=[]
+
+          for key,_,_ in header['files']:
+
+              data=packed[key]
+
+              rows.append([
+                  key,
+                  len(payload),
+                  len(data)
+              ])
+
+              payload.extend(data)
+
+          header['files']=rows
+
+          encoded=json.dumps(
+              header,
+              ensure_ascii=False,
+              separators=(',',':')
+          ).encode('utf8')
+
+          for path,data in changed.items():
+              path.write_bytes(data)
+
+          mapper.write_text(
+              mapping,'utf8'
+          )
+
+          pack.write_bytes(
+              struct.pack('<I',len(encoded))
+              +encoded
+              +payload
+          )
+
+          # Refresh the existing Map047 cache.
+          # Keep all other loader behavior unchanged.
 
           source=loader.read_text('utf8')
 
@@ -473,6 +543,8 @@ jobs:
               'utf8'
           )
 
+          # Refresh existing version references.
+
           html=page.read_text('utf8')
 
           old_hash=before[
@@ -503,6 +575,7 @@ jobs:
           ).hexdigest()[:16]
 
           def refresh_asset(m):
+
               q=m[2]
 
               q,nv=re.subn(
@@ -534,6 +607,48 @@ jobs:
               html,'utf8'
           )
 
+          # Verify every updated PACK entry.
+
+          new_raw=pack.read_bytes()
+
+          new_n=struct.unpack_from(
+              '<I',new_raw,0
+          )[0]
+
+          new_header=json.loads(
+              new_raw[4:4+new_n]
+          )
+
+          new_body=memoryview(
+              new_raw
+          )[4+new_n:]
+
+          assert new_header['kind']=='map'
+          assert new_header['map_id']==47
+
+          assert [
+              row[0]
+              for row in new_header['files']
+          ]==[
+              row[0]
+              for row in header['files']
+          ]
+
+          end=0
+
+          for key,start,length in new_header['files']:
+
+              assert start==end
+
+              assert (
+                  new_body[start:start+length]
+                  ==packed[key]
+              )
+
+              end+=length
+
+          assert end==len(new_body)
+
           # Verify exact modification scope.
 
           after=inventory()
@@ -543,15 +658,14 @@ jobs:
               for p in changed
           }
 
-          if changed:
-              expected.update(
-                  p.relative_to(root).as_posix()
-                  for p in (pack,mapper)
-              )
-
           expected.update(
               p.relative_to(root).as_posix()
-              for p in (loader,page)
+              for p in (
+                  pack,
+                  mapper,
+                  loader,
+                  page
+              )
           )
 
           assert set(before)==set(after)
@@ -568,7 +682,14 @@ jobs:
           )
 
           for key in before:
+
               if key.endswith('.rxdata'):
+                  assert before[key]==after[key]
+
+              if '/SLTI_47_L4_' in key:
+                  assert before[key]==after[key]
+
+              if key.endswith('/SLTI_47_GID.png'):
                   assert before[key]==after[key]
 
           assert (
@@ -576,11 +697,12 @@ jobs:
               ==after['knight/js/drive.js']
           )
 
-          print('PASS original 576 PNGs verified')
-          print('PASS all other tile types unchanged')
-          print('PASS original alpha preserved')
-          print('PASS NPC and map data unchanged')
-          print('PASS game scripts unchanged')
+          print('PASS all 576 original PNGs verified')
+          print('PASS only selected Layer2 frames excluded')
+          print('PASS original tile alpha unchanged')
+          print('PASS Layer4 images unchanged')
+          print('PASS NPC and collision data unchanged')
+          print('PASS all unrelated files unchanged')
           print('PASS exact modification scope')
           PYTHON
 
