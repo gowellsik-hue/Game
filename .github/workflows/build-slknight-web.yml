@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.11 | Companion Separation and Ground Alignment
+name: build-slknight-web.yml | V5.12 | Companion Separation and Ground Alignment
 
 "on":
   workflow_dispatch:
@@ -23,578 +23,1442 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Restore V5.10 deployment
+      - name: Restore V5.11 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46576000383
+          run-id: 46580695894
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Retrieve original message position source
+      - name: Retrieve verified original SPR records
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46410911152
-          name: github-pages
+          run-id: 46552165714
+          name: sanctuary-v53-part-0001
           github-token: ${{ github.token }}
-          path: reference
+          path: spr
 
-      - name: Prepare original sources
+      - name: Verify V5.11 source
         shell: bash
         run: |
           set -euo pipefail
 
           test -s baseline/artifact.tar
-          test -s reference/artifact.tar
+          test -s spr/current.zip
 
           mkdir -p site
           tar -xf baseline/artifact.tar -C site
-
-          mapfile -t entries < <(
-            tar -tf reference/artifact.tar |
-            grep -E '^(\./)?knight/gameasync/Data/Scripts\.rxdata$'
-          )
-
-          test "${#entries[@]}" -eq 1
-
-          tar -xOf reference/artifact.tar "${entries[0]}" \
-            > /tmp/sl511-original-scripts.rxdata
-
-          test -s /tmp/sl511-original-scripts.rxdata
-
-          rm -rf baseline reference
+          rm -rf baseline
 
           python3 - <<'PYTHON'
           from pathlib import Path
           import hashlib,json
 
           root=Path('site')
+          before={}
 
-          before={
-              p.relative_to(root).as_posix():
-              hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in root.rglob('*')
-              if p.is_file()
-          }
+          for p in root.rglob('*'):
+              if p.is_file():
+                  b=p.read_bytes()
+                  before[p.relative_to(root).as_posix()]={
+                      'sha':hashlib.sha256(b).hexdigest(),
+                      'md5':hashlib.md5(b).hexdigest()
+                  }
 
           assert len(before)==6095
 
-          loader=root/'knight/js/sl-assets-v229r115.js'
-
-          assert loader.read_text('utf8').count(
-              "var version='V5.10';"
-          )==1
-
-          assert before['knight/js/drive.js']==(
+          assert before['knight/js/drive.js']['sha']==(
               'f067948f17c115bc78aaea04a3bd83f14'
               'ad8b5b325c528e56f273a2c13bce502'
           )
 
-          script=root/'knight/gameasync/Data/Scripts.rxdata'
-          mapping=root/'knight/gameasync/mapping.js'
-
-          digest=hashlib.md5(
-              script.read_bytes()
-          ).hexdigest()
-
-          assert mapping.read_text('utf8').count(
-              'Data/Scripts.rxdata?h='+digest
+          assert (
+              root/'knight/js/sl-assets-v229r115.js'
+          ).read_text('utf8').count(
+              "var version='V5.11';"
           )==1
 
-          Path('/tmp/sl511-before.json').write_text(
+          Path('/tmp/sl512-before.json').write_text(
               json.dumps(before),'utf8'
           )
 
-          Path('/tmp/sl511-script-md5.txt').write_text(
-              digest,'ascii'
-          )
-
-          print('PASS original V5.10 deployment')
+          print('PASS V5.11 deployed baseline')
           PYTHON
 
-      - name: Restore only original message position
+          python3 -m venv .venv
+
+          .venv/bin/python -m pip install \
+            --quiet --disable-pip-version-check \
+            pillow==11.3.0 \
+            opencv-python-headless==4.11.0.86
+
+      - name: Build original hire NPC body and shadow
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl511-position.rb <<'RUBY'
+          .venv/bin/python - <<'PYTHON'
+          from pathlib import Path
+          from PIL import Image
+          import struct,hashlib,zipfile
+
+          class Reader:
+              def __init__(self,data):
+                  self.data=data
+                  self.pos=0
+
+              def read(self,fmt):
+                  sz=struct.calcsize(fmt)
+                  if self.pos+sz>len(self.data):
+                      raise ValueError('Truncated SPR')
+                  out=struct.unpack_from(fmt,self.data,self.pos)
+                  self.pos+=sz
+                  return out[0] if len(out)==1 else out
+
+              def decode(self):
+                  count=self.read('<B')
+                  palette=None
+
+                  if count==255:
+                      n=self.read('<B') or 256
+                      palette=[self.read('<H') for _ in range(n)]
+                      count=self.read('<B')
+
+                  assert count>0,count
+                  frames=[]
+
+                  for _ in range(count):
+                      self.read('<hhhh')
+                      self.read('<HH')
+                      n=self.read('<H')
+                      assert n<=1500
+                      frames.append([
+                          self.read('<bbBH')
+                          for _ in range(n)
+                      ])
+
+                  nblocks=self.read('<i')
+                  assert 0<=nblocks<=20000
+
+                  offsets=[
+                      self.read('<i')
+                      for _ in range(nblocks)
+                  ]
+
+                  self.read('<i')
+                  start=self.pos
+
+                  used={
+                      b[3]
+                      for group in frames
+                      for b in group
+                  }
+
+                  assert all(i<nblocks for i in used)
+
+                  decoded={}
+
+                  for block_id in sorted(used):
+                      p=start+offsets[block_id]
+                      assert p>=start and p+4<=len(self.data)
+
+                      def byte():
+                          nonlocal p
+                          if p>=len(self.data):
+                              raise ValueError('Truncated pixel data')
+                          x=self.data[p]
+                          p+=1
+                          return x
+
+                      sx=byte()
+                      sy=byte()
+                      byte()
+                      h=byte()
+                      pixels=[]
+
+                      for y in range(h):
+                          x=sx
+
+                          for _ in range(byte()):
+                              x+=byte()//2
+
+                              for _ in range(byte()):
+                                  if palette is None:
+                                      color=byte()|(byte()<<8)
+                                  else:
+                                      n=byte()
+                                      assert n<len(palette)
+                                      color=palette[n]
+
+                                  assert x<24 and sy+y<24
+
+                                  if color!=32768:
+                                      pixels.append((x,sy+y,color))
+
+                                  x+=1
+
+                      decoded[block_id]=pixels
+
+                  images=[]
+
+                  for group in frames:
+                      pixels={}
+
+                      for a,b,kind,blockid in group:
+                          adjusted=a-1 if a<0 else a
+                          half=int(adjusted/2)
+
+                          x=24*(b+a-half)
+                          y=12*(b-half)
+
+                          for px,py,c in decoded[blockid]:
+                              pixels[x+px,y+py]=(
+                                  ((c>>10)&31)*255//31,
+                                  ((c>>5)&31)*255//31,
+                                  (c&31)*255//31,
+                                  255
+                              )
+
+                      assert pixels
+                      images.append(pixels)
+
+                  return images
+
+          records={
+              (460,5):(65541,'4b34f0fd7e3a2f2bc8de018aa7d92330a33e9accaad726e0bd3e8d14cc6ffe1b'),
+              (460,7):(65543,'961e7b36514cd111c13e64a185366a07b601a949bf1ba9caba06acf4df36726d'),
+              (460,3):(65521,'16a2269cff1f125e6dd2c378d3a6437fb425cccb3f47754d04eab89d9f1a3122'),
+              (460,1):(65499,'e335bd9adf878b518457650cc4486c541b2624830a1401db442bc1e071debb0d'),
+              (461,5):(65953,'6f23616fab4f2109526758a631e4e61a6827bda436b7a923fba8975e954a5b4c'),
+              (461,7):(65955,'da27a639978718d57fa2d86955fbdd99b19f93a010fb073cceb9e8d0626c12e7'),
+              (461,3):(65933,'300643e4b1c20a75fa686c6437f4b58d979b2cf1031a3a47a07ed9d83c3f6f18'),
+              (461,1):(65911,'7231d96c13e547d1ef004d1a3fe3d54cd78d01499b19792eb6c46c6c5c72f240')
+          }
+
+          with zipfile.ZipFile('spr/current.zip') as z:
+              frames={}
+
+              for (actor,d),(entry,sha) in records.items():
+                  raw=z.read(
+                      f'raw/Sprite/{entry:06d}/{actor}-{d}.SPR'
+                  )
+
+                  assert hashlib.sha256(raw).hexdigest()==sha
+
+                  frames[actor,d]=Reader(raw).decode()
+
+                  assert len(frames[actor,d])==6
+
+          cells=[]
+
+          for d in (5,7,3,1):
+              bp=frames[460,d][0]
+              sp=frames[461,d][0]
+
+              top=min(y for x,y in bp)
+
+              head=[
+                  x for x,y in bp
+                  if y<top+12
+              ]
+
+              ax=(2*sum(head)+len(head))//(2*len(head))
+              ay=max(y for x,y in bp)+1
+
+              cells.append({
+                  (x-ax,y-ay):rgba
+                  for layer in (sp,bp)
+                  for (x,y),rgba in layer.items()
+              })
+
+          pts=[
+              xy
+              for cell in cells
+              for xy in cell
+          ]
+
+          half=max(
+              24,
+              -min(x for x,y in pts),
+              max(x for x,y in pts)+1
+          )
+
+          ground=max(
+              17,
+              max(y for x,y in pts)+1
+          )
+
+          cw=half*2
+
+          ch=max(
+              96,
+              ground-min(y for x,y in pts)
+          )
+
+          im=Image.new('RGBA',(cw*4,ch*4))
+
+          for row,cell in enumerate(cells):
+              for col in range(4):
+                  for (x,y),rgba in cell.items():
+                      px=col*cw+half+x
+                      py=row*ch+ch-ground+y
+
+                      assert col*cw<=px<(col+1)*cw
+                      assert row*ch<=py<(row+1)*ch
+
+                      im.putpixel((px,py),rgba)
+
+          assert im.size==(192,384)
+
+          assert hashlib.sha256(
+              im.tobytes()
+          ).hexdigest()==(
+              '3340b775ec2ecfb118c418641a11eed5359f67a47ea609e39a48d22ebb8bca45'
+          )
+
+          path=Path(
+              'site/knight/gameasync/Graphics/Characters/'
+              'SL512_NPC_460.png'
+          )
+
+          assert not path.exists()
+
+          im.save(path,optimize=True)
+
+          print('PASS verified original SPR460/461')
+          print('PASS four directions, eight source records')
+          PYTHON
+
+          rm -rf spr
+
+      - name: Inspect actual NPCs and plan reachable village placements
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl512-map.rb <<'RUBY'
           # encoding: UTF-8
+
+          require 'json'
           require 'zlib'
-          require 'digest'
 
-          path,reference=ARGV
+          module RPG
+            %w[
+              Map MapInfo Tileset Event EventCommand
+              MoveRoute MoveCommand AudioFile CommonEvent
+              System Item Weapon Armor Class Actor
+            ].each{|n|const_set(n,::Class.new)}
 
-          rows=Marshal.load(
-            File.binread(path)
-          )
-
-          prior=Marshal.load(
-            File.binread(reference)
-          )
-
-          raise 'Script count' unless
-            rows.size==137 && prior.size==137
-
-          raise 'Script identity' unless
-            [rows,prior].all?{
-              |r|r[60][1].to_s=='Window_Message'
-            }
-
-          raw=Zlib::Inflate.inflate(
-            rows[60][2]
-          )
-
-          old_raw=Zlib::Inflate.inflate(
-            prior[60][2]
-          )
-
-          raise 'Reference source mismatch' unless
-            Digest::SHA256.hexdigest(old_raw)==
-            'bfaf6e85fb775bc26b047675a3c24b22834c198f5ee93a0b7f4682bd5956a4e3'
-
-          current=raw.dup.force_encoding(
-            'UTF-8'
-          ).gsub("\r\n","\n")
-
-          old=old_raw.dup.force_encoding(
-            'UTF-8'
-          ).gsub("\r\n","\n")
-
-          raise 'Encoding' unless
-            current.valid_encoding? &&
-            old.valid_encoding?
-
-          pattern=/^  def reset_window\n.*?^  end\n/m
-
-          raise 'Reset method count' unless
-            current.scan(pattern).size==1 &&
-            old.scan(pattern).size==1
-
-          old_method=old[pattern]
-
-          # Build-time source extraction only.
-
-          def fragment(n,s,offsets)
-
-            a=offsets[n.first_lineno-1]+n.first_column
-            b=offsets[n.last_lineno-1]+n.last_column
-
-            s.byteslice(a,b-a)
-
+            Event.const_set(:Page,::Class.new)
+            Event::Page.const_set(:Condition,::Class.new)
+            Event::Page.const_set(:Graphic,::Class.new)
+            System.const_set(:Words,::Class.new)
+            System.const_set(:TestBattler,::Class.new)
           end
 
-          def find_position(n,s,offsets,scroll,hits)
-
-            return unless n.is_a?(
-              RubyVM::AbstractSyntaxTree::Node
-            )
-
-            if n.type==:IF
-
-              cond,yes,no=n.children
-
-              special=cond &&
-                fragment(cond,s,offsets).include?(
-                  'sltp_teleport_scroll?'
-                )
-
-              find_position(
-                yes,s,offsets,scroll||special,hits
-              )
-
-              find_position(
-                no,s,offsets,scroll,hits
-              )
-
-              return
-
-            end
-
-            if n.type==:CASE && !scroll
-
-              cond=n.children[0]
-
-              if cond &&
-                fragment(cond,s,offsets).strip==
-                '$game_system.message_position'
-
-                hits << n
-                return
-
+          %w[Table Tone Color].each do |n|
+            Object.const_set(n,Class.new do
+              def self._load(raw)
+                o=allocate
+                o.instance_variable_set(:@raw,raw)
+                o
               end
 
-            end
-
-            n.children.each do |c|
-
-              find_position(
-                c,s,offsets,scroll,hits
-              )
-
-            end
-
+              def _dump(_depth)
+                @raw
+              end
+            end)
           end
 
-          offsets=[0]
+          ROOT='site/knight/gameasync/Data'
+          PRE='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
-          old_method.each_line do |line|
-
-            offsets << offsets[-1]+line.bytesize
-
+          def iv(o,k)
+            o.instance_variable_get(k)
           end
 
-          hits=[]
+          def set(o,k,v)
+            o.instance_variable_set(k,v)
+          end
 
-          find_position(
-            RubyVM::AbstractSyntaxTree.parse(old_method),
-            old_method,
-            offsets,
-            false,
-            hits
-          )
+          def utf(v)
+            v.to_s.dup.force_encoding('UTF-8')
+          end
 
-          raise 'Unique original normal position branch required' unless
-            hits.size==1
+          def dupdata(o)
+            Marshal.load(Marshal.dump(o))
+          end
 
-          node=hits[0]
+          def xy(e)
+            [iv(e,:@x),iv(e,:@y)]
+          end
 
-          block=fragment(
-            node,old_method,offsets
-          )
+          def pages(e)
+            iv(e,:@pages)
+          end
 
-          raise 'Original y assignment missing' unless
-            block.match?(/(?:self\.)?y\s*=/)
+          def commands(e)
+            pages(e).flat_map{|p|iv(p,:@list)}
+          end
 
-          puts 'ORIGINAL POSITION BRANCH:'
-          puts block
+          def code(c)
+            iv(c,:@code)
+          end
 
-          # Validate coordinates without treating
-          # original comments as executable statements.
+          def graphic(p)
+            iv(p,:@graphic)
+          end
 
-          block.each_line do |line|
+          def gfx(e)
+            pages(e).map{
+              |p|utf(iv(graphic(p),:@character_name))
+            }
+          end
 
-            line=line.strip
+          def title(e)
+            utf(iv(e,:@name))
+          end
 
-            next if line.empty?
-            next if line.start_with?('#')
-
-            next if line=='case $game_system.message_position'
-            next if line=='end'
-
-            if line.start_with?('when ')
-
-              line=line.sub(
-                /\Awhen\s+[012]\s*(?:then\s*|;\s*)?/,
-                ''
-              )
-
-            end
-
-            line=line.sub(
-              /\Aelse(?:\s+|\z)/,
-              ''
+          def appearance(e,sprite)
+            path=File.join(
+              ROOT,'..','Graphics','Characters',
+              sprite+'.png'
             )
 
-            next if line.empty?
-            next if line.start_with?('#')
+            raise "Missing sprite #{sprite}" unless File.file?(path)
 
-            raise "Non-position statement: #{line}" unless
-              line.match?(
-                /\A(?:self\.)?[xy]\s*=(?!=).+\z/
-              ) &&
-              !line.include?(';')
+            pages(e).each do |p|
+              g=graphic(p)
 
+              next if utf(iv(g,:@character_name)).empty?
+              next if iv(g,:@tile_id)!=0
+
+              set(g,:@character_name,sprite)
+              set(g,:@character_hue,0)
+            end
           end
 
-          # Preserve current compact window dimensions.
-          # Restore only original position expressions.
+          def signature(e)
+            c=dupdata(e)
 
-          lines=block.lines
+            [:@name,:@x,:@y].each{
+              |k|set(c,k,nil)
+            }
 
-          lines=lines.each_with_index.map do |line,i|
-
-            if i!=0
-
-              line=line.sub(
-                /\A[ ]{#{node.first_column}}/,
-                ''
-              )
-
+            pages(c).each do |p|
+              [:@character_name,:@character_hue].each{
+                |k|set(graphic(p),k,nil)
+              }
             end
 
-            line=line.gsub(
-              /\bself\.([xy])\s*=(?!=)/,
-              '\1='
-            )
-
-            line=line.gsub(
-              /\bself\.width\b/,
-              'w'
-            ).gsub(
-              /\bself\.height\b/,
-              'h'
-            )
-
-            '      '+line.rstrip
-
+            Marshal.dump(c)
           end
 
-          replacement=lines.join("\n")+"\n"
+          files=Dir.glob(
+            File.join(
+              ROOT,
+              PRE+'Map[0-9][0-9][0-9].rxdata'
+            )
+          ).sort
 
-          # Remove only the incorrect HUD-based position block.
-
-          anchor=<<'ANCHOR'
-                bottom=$WINDOW_HEIGHT-80
-                case $game_system.message_position
-                when 0 then y=16
-                when 1 then y=[260,bottom-h].min
-                else y=bottom-h
-                end
-          ANCHOR
-
-          raise 'Current position anchor count' unless
-            current.scan(anchor).size==1 &&
-            current[pattern].include?(anchor)
-
-          raise 'No position change' if
-            anchor==replacement
-
-          updated=current.sub(anchor){
-            replacement
+          maps=files.to_h{
+            |f|[
+              f[/Map(\d{3})\.rxdata$/,1].to_i,
+              [f,Marshal.load(File.binread(f))]
+            ]
           }
 
-          # All other source code must remain identical.
+          raise 'Original map count' unless maps.size==46
 
-          raise 'Non-position change' unless
-            updated.sub(replacement){anchor}==current
+          island=maps.fetch(47)[1]
+          events=iv(island,:@events)
 
-          puts 'RESTORED POSITION BRANCH:'
-          puts replacement
+          raise 'Map047 identity' unless
+            [iv(island,:@width),iv(island,:@height)]==[768,384] &&
+            events.keys.sort==(1..14).to_a
 
-          RubyVM::InstructionSequence.compile(
-            updated
+          names={
+            1=>'도린',
+            2=>'게렝',
+            3=>'판도라',
+            4=>'저장',
+            5=>'루카스',
+            6=>'라다르',
+            7=>'발심',
+            14=>'고용사'
+          }
+
+          raise 'Existing NPC identity' unless
+            names.all?{
+              |i,n|title(events.fetch(i))=="[ID#{n}]"
+            }
+
+          terrain=iv(
+            iv(island,:@data),
+            :@raw
           )
 
-          if raw.include?("\r\n")
+          raise 'Map047 terrain' unless
+            terrain.byteslice(0,20).unpack('V5')==
+              [3,768,384,3*768*384] &&
+            terrain.bytesize==20+6*768*384
 
-            updated=updated.gsub(
-              "\n","\r\n"
+          cells=terrain.byteslice(
+            20,2*768*384
+          ).unpack('v*')
+
+          raise 'Tile palette' unless cells.uniq.sort==[384,385]
+
+          if ARGV[0]=='scan'
+            File.binwrite(
+              '/tmp/sl512-collision.bin',
+              terrain.byteslice(20,2*768*384)
             )
 
+            File.write(
+              '/tmp/sl512-events.json',
+              JSON.generate(
+                events.transform_values{
+                  |e|xy(e)+[title(e)]
+                }
+              )
+            )
+
+            exit
           end
 
-          before=rows.map{
-            |r|Marshal.dump(r)
+          positions=JSON.parse(
+            File.read('/tmp/sl512-positions.json')
+          ).to_h{|i,p|[i.to_i,p]}
+
+          raise 'Position scope' unless
+            (positions.keys-[1,2,4,5,6,7,14,15]).empty? &&
+            positions.key?(15)
+
+          old=maps.transform_values{
+            |f,m|Marshal.dump(m)
           }
 
-          rows[60][2]=Zlib::Deflate.deflate(
-            updated.b
-          )
+          changed={}
 
-          changed=rows.each_index.select{
-            |i|Marshal.dump(rows[i])!=before[i]
+          labels={
+            1=>'창고지기 도린',
+            2=>'마법사 게렝',
+            3=>'잡화상 판도라',
+            4=>'기록관 에드윈',
+            5=>'텔레포트 관리인 루카스',
+            6=>'대장장이 라다르',
+            7=>'방어구상 발심',
+            14=>'고용사 로이'
           }
 
-          raise 'Script change scope' unless
-            changed==[60]
+          labels.each{
+            |i,n|set(events.fetch(i),:@name,"[ID#{n}]")
+          }
 
-          File.binwrite(
-            path,
-            Marshal.dump(rows)
+          warehouse='창고'
+          teleporter='SL51_NPC_940'
+          hire='SL512_NPC_460'
+
+          [
+            [1,warehouse],
+            [5,teleporter],
+            [14,hire]
+          ].each{
+            |i,s|appearance(events.fetch(i),s)
+          }
+
+          # Restore the original dock NPC separately.
+          # Preserve existing save event 4.
+
+          prototype=iv(
+            maps.fetch(29)[1],
+            :@events
+          ).fetch(32)
+
+          raise 'Original dock template changed' unless
+            pages(prototype).size==1 &&
+            commands(prototype).map{|c|code(c)}==[101,0]
+
+          dock=dupdata(prototype)
+
+          set(dock,:@id,15)
+          set(dock,:@name,'[ID선착장 관리인 카론]')
+
+          p=pages(dock).first
+          g=graphic(p)
+
+          set(g,:@character_name,teleporter)
+          set(g,:@character_hue,0)
+          set(g,:@tile_id,0)
+
+          set(p,:@move_type,0)
+          set(p,:@trigger,0)
+
+          set(
+            iv(p,:@list).first,
+            :@parameters,
+            ['선착장 관리인 카론 - 선착장']
           )
 
-          raise 'Roundtrip' unless
-            Marshal.load(File.binread(path))==rows
+          events[15]=dock
 
-          puts 'PASS only Window_Message normal position branch changed'
+          positions.each do |i,(x,y)|
+            set(events.fetch(i),:@x,x)
+            set(events.fetch(i),:@y,y)
+          end
+
+          positions.each do |i,(x,y)|
+            raise "NPC position #{i}" unless
+              x.between?(1,766) &&
+              y.between?(1,382) &&
+              cells[y*768+x]==384
+
+            raise "NPC overlap #{i}" if
+              events.any?{|j,e|i!=j && xy(e)==[x,y]}
+
+            neighbors=[
+              [x-1,y],
+              [x+1,y],
+              [x,y-1],
+              [x,y+1]
+            ]
+
+            raise "NPC approach #{i}" unless
+              neighbors.count{
+                |a,b|
+                cells[b*768+a]==384 &&
+                events.none?{|_,e|xy(e)==[a,b]}
+              }>=2
+          end
+
+          # Unify only confirmed service NPCs.
+          # Preserve all other maps' NPC coordinates.
+
+          pool={
+            hire:%w[
+              레온 칼릭 루벤 데릭 라온 에릭 테오 로웬
+              카일 리온 알렌 마렉 로렌 카르 벤 로한
+              루카 테린 제론 리안
+            ],
+            warehouse:%w[
+              브론 토린 바른 드룬 모린 베른 카딘 오린
+            ],
+            teleport:%w[
+              실반 에론 라엘 니콜 아론 로엘 카일란
+              세론 노엘 카린 다엘 페린 로안 베일
+              오렌 린다 세린 미엘
+            ],
+            dock:%w[
+              마르코 에단 리오 다린 로한 세일
+            ]
+          }
+
+          role_title={
+            hire:'고용사',
+            warehouse:'창고지기',
+            teleport:'텔레포트 관리인',
+            dock:'선착장 관리인'
+          }
+
+          role_sprite={
+            hire:hire,
+            warehouse:warehouse,
+            teleport:teleporter,
+            dock:teleporter
+          }
+
+          used=labels.values+['선착장 관리인 카론']
+          reserved_roles={}
+
+          maps.each do |mid,(f,m)|
+            next if mid==47
+
+            iv(m,:@events).sort.each do |eid,e|
+              n=title(e)
+              cs=commands(e)
+              gs=gfx(e)
+
+              next unless
+                gs.any?{|s|!s.empty?} &&
+                pages(e).any?{|p|iv(p,:@trigger)==0}
+
+              is_wh=cs.any?{
+                |c|
+                code(c)==355 &&
+                iv(c,:@parameters).any?{
+                  |v|
+                  v.is_a?(String) &&
+                  utf(v).include?('call_depository')
+                }
+              }
+
+              is_hire=n=='[ID고용사]'
+
+              is_tp=(
+                mid==29 && eid==11
+              ) || (
+                (
+                  gs.include?('텔레포터') ||
+                  gs.include?(teleporter) ||
+                  n.match?(/텔레포트|텔레포터|공간\s*이동사/)
+                ) &&
+                cs.any?{|c|code(c)==201}
+              )
+
+              role=is_wh ? :warehouse :
+                   is_hire ? :hire :
+                   is_tp ? (
+                     n.include?('선착장') ? :dock : :teleport
+                   ) : nil
+
+              next unless role
+
+              base=n[/\A\[ID(.+)\]\z/,1]
+
+              generic=base.nil? ||
+                base.match?(
+                  /\A(?:고용사|창고|창고지기|텔레포터|텔레포트|공간\s*이동사|이동사|텔레포트 관리인|선착장 관리인)\z/
+                )
+
+              personal=generic ?
+                pool.fetch(role).shift :
+                base.sub(
+                  /\A(?:고용사|창고지기|텔레포트 관리인|선착장 관리인)\s+/,
+                  ''
+                )
+
+              raise "Missing unique name #{mid}:#{eid}" if
+                personal.nil? || personal.empty?
+
+              label=role_title.fetch(role)+' '+personal
+
+              while used.include?(label)
+                personal=pool.fetch(role).shift
+
+                raise 'NPC name pool exhausted' unless personal
+
+                label=role_title.fetch(role)+' '+personal
+              end
+
+              used << label
+
+              set(e,:@name,"[ID#{label}]")
+              appearance(e,role_sprite.fetch(role))
+
+              reserved_roles[[mid,eid]]=role
+
+              puts "ROLE #{mid}:#{eid} #{n} -> #{label}"
+            end
+          end
+
+          raise 'Original warehouse role not found' unless
+            reserved_roles[[29,25]]==:warehouse &&
+            reserved_roles[[32,4]]==:warehouse
+
+          raise 'Original teleporter role not found' unless
+            reserved_roles[[29,11]]==:teleport
+
+          maps.each do |mid,(f,m)|
+            prev=Marshal.load(old.fetch(mid))
+            a=iv(prev,:@events)
+            b=iv(m,:@events)
+
+            raise "Unexpected event keys #{mid}" unless
+              b.keys.sort==(
+                mid==47 ? (a.keys+[15]).sort : a.keys.sort
+              )
+
+            prev.instance_variables.reject{
+              |k|k==:@events
+            }.each do |k|
+              raise "Map field changed #{mid}:#{k}" unless
+                Marshal.dump(iv(prev,k))==
+                Marshal.dump(iv(m,k))
+            end
+
+            a.each do |eid,e|
+              now=b.fetch(eid)
+
+              allowed=mid==47 ?
+                labels.key?(eid) :
+                reserved_roles.key?([mid,eid])
+
+              if allowed
+                raise "NPC logic changed #{mid}:#{eid}" unless
+                  signature(e)==signature(now)
+
+                raise "Unexpected NPC move #{mid}:#{eid}" unless
+                  xy(e)==xy(now) ||
+                  (mid==47 && positions.key?(eid))
+              else
+                raise "Unrelated event changed #{mid}:#{eid}" unless
+                  Marshal.dump(e)==Marshal.dump(now)
+              end
+            end
+
+            bytes=Marshal.dump(m)
+
+            next if bytes==old[mid]
+
+            File.binwrite(f,bytes)
+
+            raise "Map roundtrip #{mid}" unless
+              Marshal.dump(
+                Marshal.load(File.binread(f))
+              )==bytes
+
+            changed[File.basename(f)]=mid
+          end
+
+          raise 'Island missing' unless changed.value?(47)
+
+          File.write(
+            '/tmp/sl512-changed-maps.json',
+            JSON.generate(changed.keys)
+          )
+
+          puts 'PASS existing NPC commands preserved'
+          puts 'PASS terrain preserved'
+          puts 'PASS unrelated events preserved'
           RUBY
 
-          ruby -c /tmp/sl511-position.rb
+          ruby -c /tmp/sl512-map.rb
+          ruby /tmp/sl512-map.rb scan
 
-          ruby /tmp/sl511-position.rb \
-            site/knight/gameasync/Data/Scripts.rxdata \
-            /tmp/sl511-original-scripts.rxdata
+          .venv/bin/python - <<'PYTHON'
+          from pathlib import Path
+          from PIL import Image
+          import base64,zlib,json
+          import numpy as np
+          import cv2
 
-      - name: Refresh script references and V5.11 version
+          root=Path(
+              'site/knight/gameasync/Graphics/Panoramas'
+          )
+
+          meta=json.loads(
+              Path('/tmp/sl512-events.json').read_text()
+          )
+
+          cells=np.fromfile(
+              '/tmp/sl512-collision.bin',
+              dtype='<u2'
+          ).reshape(384,768)==384
+
+          assert cells.any()
+
+          origin_x,origin_y=8*512,2*512
+
+          size=(7*512,5*512)
+
+          base=Image.new('RGBA',size)
+          upper=Image.new('RGBA',size)
+
+          for gy in range(2,7):
+              for gx in range(8,15):
+                  off=(
+                      gx*512-origin_x,
+                      gy*512-origin_y
+                  )
+
+                  path=root/f'SLTI_47_C{gx}_{gy}.png'
+
+                  with Image.open(path) as tile:
+                      assert tile.size==(512,512)
+                      base.paste(tile.convert('RGBA'),off)
+
+                  path=root/f'SLTI_47_L4_C{gx}_{gy}.png'
+
+                  if path.is_file():
+                      with Image.open(path) as tile:
+                          assert tile.size==(512,512)
+                          upper.paste(tile.convert('RGBA'),off)
+
+          image=Image.alpha_composite(
+              base,upper
+          ).convert('L').resize(
+              (size[0]//2,size[1]//2),
+              Image.Resampling.BOX
+          )
+
+          img=np.asarray(image,dtype=np.float32)
+
+          alpha=np.asarray(
+              upper.getchannel('A'),
+              dtype=np.uint8
+          )
+
+          # Static architecture from the supplied forge screenshot.
+
+          refs=[
+              (
+                  4,52,58,32,
+                  'eNodkTFz2zYAhX8DKfcHyLr0utqilNkmIGUOAVC5dqoIgMpaEQCdrVcTgLzGJgF3bCKS6tqLKXXvJb+qat/6vXfv3T2MBSYMRQirIgExidJPp4G7/Z3/u3NwwVJIUQIIE1GazR+rVjwc3FAXZecIIRmm0RqmiCZksWXDk9KM29PR2j2FHCC4RBQiBAnf16VvK6URMYfW0JTOMISkwGkSwTKXxtz5w2Foed4fKSMAg5gSYiTlegJNLaV1z1+NlWwN1oJkQHB3Yt8EqRhCTDRK7XznzGOUEUwX0Bwb8WLp25lkmBy8TGvrTxlmkDGKJXszWGuUYIwLSgnnlepitJ5QPOPTzDQHp41tfStmubyfKy0xpZhhsdl84sa5vrPaavNEKTMU8wohBKDgDed7bLwoT82qa4qykZgBtCKIVULyneRfpVDmru+tdLK6MxTkz7tsZY/KmIoZp2qZl875rnV1+phY9+P9st71kpp9xMrmQXJuSv/7kBcs+ZjvN1raxnTDqTeSGcUbQY2rSQHxT6+d7oxWdxWz39SmkyTvtP9nVWCGYs617zRrtGqM8YPkWu65SQEC6XSZFblx+eBfrBGq17ntn2y9RBC/Pj8ptgnMu3vlT25XyXO+O7wUEbwl8YJm6jPO1rN3rdHl0bpaLMq2noIIgChiSU0LjiCKFsJo63vtRR5HZ8EZ4hjv/ih/o7gAU8C1ap+/yNl0Aq+mkzjK8fsn5jfZjDCSAPiurxWILvE0GI/GF3PMHnad+wtHsMUwvp6x+e0luAyCIByPRlg5O3SqwjjF+DqBt9/H+Cr4H0ajtbwnD0btVZbI/DaEPy/QVRCe4SiOgqD9c0vbXf5iISr7G4iWN2cyPcObs6X0Wzr/0n0wGtH3v77KlldhcBkmweh6HIx9pYtF3raf/QpmCaQ/wGASTEIahOE4NNxu4WL1YVNbAQCkb0Z0HITTi7f/rWocyzBewcZ688v1d3KZXIjxq2AcnnuDfwGA1Hz/'
+              ),
+              (
+                  150,12,46,28,
+                  'eNolkb9uE0EQxv0KF/EA4Dg0VHZ8/CmDdx1Hokl8u3ZEl/h27bTx7axNSe521hIVTrJ7ES3kHIk6QXRIREg8AA3vwsZMN7/5ZkbfTCEOpBZMHEVRVI8f12oNytiA6nbKFFdrvBE3a7U2oYymIlE0HQAcP+D+ThS1KWFUslQwbY1KnwTeaUZRI2EshZTnbF4BqIP9KNoMtUeUrQtcTFZCJzwoNwJukIQzAZBlYIZ5V/ejdTQI6U5HAKBdcbikZtj8jymn58wArlaLKpEwdDsPeLPdlfM7zGflh+9fRqTzBovWeghdfL3H5e58+PeWYbY30yZt1aN6a2vOy2Lj7U+ebCGjE3cplUxIEh9Jm7J35+o4Tgk99E4LoaDPEmV98WmKS77NOq9KB1Ib/TpOjgO+SSDDDqe+QpgVeNpNnnJbLR1jz38RPgSNDnOUaE7MzL+Xvv/sx/ZLiRrtJeiThZkYdP5qNUKfSW3HlTPlxV5IzKK6W1VDh9avvPPX2dXv9M+uLLwtvcXSo0VnS5fZnHDSA3tzjWgdGiyNgYoozGM1mPlviFobBG0LCW6Tdjq9i8Gt98YaCUJpD2M09cbg4wvhpENEUKDBBjOIZ42T+wF3DscGhQymnQ2nRzyNdd7Dz0FoQCkNEszDiuloUihAqYNnkAZCCwghz9jcjBFDojNZ6IyFr2ZcHhGqgu4fZzkH5A=='
+              )
+          ]
+
+          def template(w,h,b):
+              p=np.frombuffer(
+                  zlib.decompress(base64.b64decode(b)),
+                  dtype=np.uint8
+              )
+
+              assert p.size*2==w*h
+
+              a=np.empty(p.size*2,dtype=np.uint8)
+
+              a[::2]=p>>4
+              a[1::2]=p&15
+
+              return (
+                  a.reshape(h,w).astype(np.float32)*16+8
+              )
+
+          H=img.shape[0]-130+1
+          W=img.shape[1]-200+1
+
+          scores=[]
+
+          for x,y,w,h,b in refs:
+              r=cv2.matchTemplate(
+                  img,
+                  template(w,h,b),
+                  cv2.TM_CCOEFF_NORMED
+              )
+
+              scores.append(
+                  r[y:y+H,x:x+W]
+              )
+
+          joint=(scores[0]+scores[1])/2
+
+          y,x=np.unravel_index(
+              np.argmax(joint),
+              joint.shape
+          )
+
+          value=float(joint[y,x])
+
+          a,b=(
+              float(s[y,x])
+              for s in scores
+          )
+
+          other=joint.copy()
+
+          other[
+              max(0,y-12):y+13,
+              max(0,x-12):x+13
+          ]=-1
+
+          margin=value-float(other.max())
+
+          forge=(
+              origin_x+2*x,
+              origin_y+2*y
+          ) if min(a,b)>=.82 and margin>=.04 else None
+
+          print(
+              'Forge landmarks',
+              a,b,
+              'margin',margin,
+              'origin',forge,
+              flush=True
+          )
+
+          _,labels=cv2.connectedComponents(
+              cells.astype(np.uint8),
+              connectivity=4
+          )
+
+          spawn=(372,138)
+
+          assert cells[spawn[1],spawn[0]],(
+              'Original village spawn not walkable'
+          )
+
+          component=labels[spawn[1],spawn[0]]
+
+          assert component>0
+
+          def near_world(px,py):
+              return (
+                  int(round((px-8)/16)),
+                  int(round((py-16)/16))
+              )
+
+          def native(nx,ny):
+              return near_world(
+                  12*(nx+ny-65024)+12,
+                  6*(ny-nx)
+              )
+
+          def clear(x,y):
+              xx=16*x+8-origin_x
+              yy=16*y+16-origin_y
+
+              if (
+                  xx<10 or yy<28 or
+                  xx+11>=size[0] or
+                  yy+6>=size[1]
+              ):
+                  return False
+
+              return (
+                  np.count_nonzero(
+                      alpha[yy-24:yy+3,xx-9:xx+10]>32
+                  )/(27*19)
+              )<=.12
+
+          moves={}
+
+          fixed={
+              tuple(v[:2])
+              for v in meta.values()
+          }
+
+          fixed.add(spawn)
+
+          def choose(target,radius):
+              tx,ty=target
+              candidates=[]
+
+              for y in range(
+                  max(1,ty-radius),
+                  min(383,ty+radius+1)
+              ):
+                  for x in range(
+                      max(1,tx-radius),
+                      min(767,tx+radius+1)
+                  ):
+                      if labels[y,x]!=component:
+                          continue
+
+                      if not clear(x,y):
+                          continue
+
+                      if any(
+                          abs(x-u)+abs(y-v)<3
+                          for u,v in fixed
+                      ):
+                          continue
+
+                      adj=[
+                          (x-1,y),
+                          (x+1,y),
+                          (x,y-1),
+                          (x,y+1)
+                      ]
+
+                      if sum(
+                          labels[v,u]==component and
+                          (u,v) not in fixed
+                          for u,v in adj
+                      )<3:
+                          continue
+
+                      openness=int(
+                          cells[y-1:y+2,x-1:x+2].sum()
+                      )
+
+                      candidates.append((
+                          (x-tx)**2+(y-ty)**2,
+                          -openness,
+                          y,x
+                      ))
+
+              if not candidates:
+                  return None
+
+              _,_,y,x=min(candidates)
+
+              return (x,y)
+
+          def put(eid,target,radius):
+              old=(
+                  tuple(meta[str(eid)][:2])
+                  if str(eid) in meta else None
+              )
+
+              if (
+                  old is not None and
+                  old!=spawn and
+                  sum(
+                      tuple(v[:2])==old
+                      for v in meta.values()
+                  )==1
+              ):
+                  fixed.discard(old)
+
+              pos=choose(target,radius)
+
+              if pos is None:
+                  print(
+                      'HOLD position',
+                      eid,target,
+                      flush=True
+                  )
+
+                  if old is not None:
+                      fixed.add(old)
+
+                  return False
+
+              moves[str(eid)]=pos
+              fixed.add(pos)
+
+              print(
+                  'PLACEMENT',
+                  eid,target,'->',pos,
+                  flush=True
+              )
+
+              return True
+
+          # Smith and armor merchant: actual forge area.
+
+          if forge:
+              for eid,(dx,dy) in (
+                  (6,(131,200)),
+                  (7,(313,87))
+              ):
+                  put(
+                      eid,
+                      near_world(
+                          forge[0]+dx,
+                          forge[1]+dy
+                      ),
+                      3
+                  )
+          else:
+              print(
+                  'HOLD smith and armor positions: '
+                  'screenshot not uniquely located',
+                  flush=True
+              )
+
+          # Existing village marker and verified spawn.
+
+          cx,cy=native(32579,32934)
+
+          cx=(cx+spawn[0])//2
+          cy=(cy+spawn[1])//2
+
+          for eid,dx,dy in (
+              (1,-4,-2),
+              (5,4,-2),
+              (14,-4,3),
+              (4,4,3),
+              (2,0,-5)
+          ):
+              put(eid,(cx+dx,cy+dy),6)
+
+          # Restore original dock reference in current projection.
+
+          assert put(
+              15,
+              native(32633,32968),
+              6
+          ),'No verified accessible dock tile'
+
+          Path('/tmp/sl512-positions.json').write_text(
+              json.dumps(moves),
+              encoding='utf8'
+          )
+          PYTHON
+
+          ruby /tmp/sl512-map.rb apply
+
+      - name: Register one NPC sheet and verify exact change scope
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PYTHON'
+          .venv/bin/python - <<'PYTHON'
           from pathlib import Path
-          import hashlib,json,re
+          from PIL import Image
+          import base64,hashlib,json,re,struct
 
           root=Path('site')
+          game=root/'knight/gameasync'
 
-          scripts=root/'knight/gameasync/Data/Scripts.rxdata'
-          mapper=root/'knight/gameasync/mapping.js'
+          before=json.loads(
+              Path('/tmp/sl512-before.json').read_text('utf8')
+          )
+
+          changed=json.loads(
+              Path('/tmp/sl512-changed-maps.json').read_text('utf8')
+          )
+
+          assert len(changed)==len(set(changed))
+          assert changed
+
+          assert all(
+              re.fullmatch(
+                  r'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIOMap\d{3}\.rxdata',
+                  name
+              )
+              for name in changed
+          )
+
+          def sha(p):
+              return hashlib.sha256(
+                  p.read_bytes()
+              ).hexdigest()
+
+          def md5(p):
+              return hashlib.md5(
+                  p.read_bytes()
+              ).hexdigest()
+
+          def old(p):
+              return before[
+                  p.relative_to(root).as_posix()
+              ]
+
+          def one(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+
+          mapper=game/'mapping.js'
+          bitmap=game/'bitmap-map.js'
+
           loader=root/'knight/js/sl-assets-v229r115.js'
           page=root/'knight/index.html'
 
-          before=json.loads(
-              Path('/tmp/sl511-before.json').read_text('utf8')
-          )
-
-          old_md5=Path(
-              '/tmp/sl511-script-md5.txt'
-          ).read_text('ascii')
-
-          new_md5=hashlib.md5(
-              scripts.read_bytes()
-          ).hexdigest()
-
-          assert old_md5!=new_md5
+          pack=root/'knight/assets/shared-v229r115.pack'
 
           mapping=mapper.read_text('utf8')
 
-          old_marker='Data/Scripts.rxdata?h='+old_md5
-          new_marker='Data/Scripts.rxdata?h='+new_md5
+          for name in changed:
+              p=game/'Data'/name
 
-          assert mapping.count(old_marker)==1
+              assert old(p)['sha']!=sha(p)
 
-          mapper.write_text(
-              mapping.replace(
-                  old_marker,
-                  new_marker,
-                  1
-              ),
+              mapping=one(
+                  mapping,
+                  'Data/'+name+'?h='+old(p)['md5'],
+                  'Data/'+name+'?h='+md5(p)
+              )
+
+          rel='Graphics/Characters/SL512_NPC_460.png'
+
+          sprite=game/rel
+          key=rel[:-4].lower()
+          png=sprite.read_bytes()
+
+          with Image.open(sprite) as im:
+              assert im.size==(192,384)
+
+              assert hashlib.sha256(
+                  im.convert('RGBA').tobytes()
+              ).hexdigest()==(
+                  '3340b775ec2ecfb118c418641a11eed5359f67a47ea609e39a48d22ebb8bca45'
+              )
+
+          assert '"'+key+'"' not in mapping
+
+          anchor='];\n\nvar mapping = {};'
+
+          mapping=one(
+              mapping,
+              anchor,
+              json.dumps([
+                  key,
+                  rel+'?h='+md5(sprite)
+              ])+',\n'+anchor
+          )
+
+          mapper.write_text(mapping,'utf8')
+
+          text=bitmap.read_text('utf8')
+
+          assert '"'+key+'"' not in text
+          assert text.rstrip().endswith('};')
+
+          end=text.rfind('};')
+
+          row=json.dumps(key)+': '+json.dumps([
+              192,
+              384,
+              'data:image/png;base64,'+
+              base64.b64encode(png).decode('ascii')
+          ])+',\n'
+
+          bitmap.write_text(
+              text[:end]+row+text[end:],
               'utf8'
           )
 
-          # Update only the existing version string.
-          # Preserve the V5.10 map cache behavior.
+          raw=pack.read_bytes()
 
-          source=loader.read_text('utf8')
+          n=struct.unpack_from('<I',raw)[0]
 
-          old="var version='V5.10';"
-          new="var version='V5.11';"
+          head=json.loads(raw[4:4+n])
+          body=raw[4+n:]
 
-          assert source.count(old)==1
+          entries=[
+              list(r)
+              for r in head['files']
+          ]
 
-          loader.write_text(
-              source.replace(old,new,1),
-              'utf8'
+          assert head['kind']=='shared'
+
+          assert key not in {
+              r[0] for r in entries
+          }
+
+          offset=0
+
+          for k,p,length in entries:
+              assert p==offset and length>0
+              offset+=length
+
+          assert offset==len(body)
+
+          head['files'].append([
+              key,len(body),len(png)
+          ])
+
+          encoded=json.dumps(
+              head,
+              ensure_ascii=False,
+              separators=(',',':')
+          ).encode('utf8')
+
+          pack.write_bytes(
+              struct.pack('<I',len(encoded))+
+              encoded+body+png
           )
 
-          # Update existing mapping and loader references.
+          check=pack.read_bytes()
+
+          n2=struct.unpack_from('<I',check)[0]
+
+          h2=json.loads(check[4:4+n2])
+
+          assert h2['files'][:-1]==entries
+          assert check[4+n2:4+n2+len(body)]==body
+          assert check[4+n2+len(body):]==png
+
+          src=loader.read_text('utf8')
+
+          src=one(
+              src,
+              "var version='V5.11';",
+              "var version='V5.12';"
+          )
+
+          pat=(
+              r'(shared-v229r115\.pack\?v=)'
+              r'([vV])[^&\s\'\"]+(&h=)'
+              +old(pack)['sha'][:16]
+          )
+
+          src,count=re.subn(
+              pat,
+              lambda m:
+                  m[1]+m[2]+'5.12'+m[3]+sha(pack)[:16],
+              src
+          )
+
+          assert count==1,'Shared pack URL'
+
+          loader.write_text(src,'utf8')
 
           html=page.read_text('utf8')
 
-          old_hash=before[
-              mapper.relative_to(root).as_posix()
-          ][:16]
-
-          new_hash=hashlib.sha256(
-              mapper.read_bytes()
-          ).hexdigest()[:16]
-
-          pattern=(
-              r'(gameasync/mapping\.js\?v=)'
-              r'([vV])5\.10(&h=)'
-              +old_hash
-          )
-
-          html,n=re.subn(
-              pattern,
-              lambda m:
-                  m[1]+m[2]+'5.11'+m[3]+new_hash,
-              html
-          )
-
-          assert n==1
-
-          digest=hashlib.sha256(
-              loader.read_bytes()
-          ).hexdigest()[:16]
-
-          def refresh_asset(m):
-
-              q=m[2]
-
-              q,nv=re.subn(
-                  r'([?&](?:amp;)?v=)V5\.10',
-                  lambda x:x[1]+'V5.11',
-                  q
+          for p,url,expected in (
+              (mapper,'gameasync/mapping.js',1),
+              (bitmap,'gameasync/bitmap-map.js',2),
+              (loader,'js/sl-assets-v229r115.js',1)
+          ):
+              pat=(
+                  '('+re.escape(url)+r'\?v=)'
+                  r'([vV])[^&\s\'\"]+(&(?:amp;)?h=)'
+                  +old(p)['sha'][:16]
               )
 
-              q,nh=re.subn(
-                  r'([?&](?:amp;)?h=)[0-9a-f]{16}',
-                  lambda x:x[1]+digest,
-                  q
+              html,count=re.subn(
+                  pat,
+                  lambda m:
+                      m[1]+m[2]+'5.12'+m[3]+sha(p)[:16],
+                  html
               )
 
-              assert nv==1 and nh==1
+              assert count==expected,(
+                  url,count,expected
+              )
 
-              return m[1]+q
-
-          html,n=re.subn(
-              r"(js/sl-assets-v229r115\.js)"
-              r"(\?[^\"'\s<>]*)",
-              refresh_asset,
-              html
-          )
-
-          assert n>=1
-
-          page.write_text(
-              html,'utf8'
-          )
-
-          # Verify exact modification scope.
+          page.write_text(html,'utf8')
 
           after={
-              p.relative_to(root).as_posix():
-              hashlib.sha256(p.read_bytes()).hexdigest()
+              p.relative_to(root).as_posix():sha(p)
               for p in root.rglob('*')
               if p.is_file()
           }
 
-          assert len(before)==len(after)==6095
-          assert set(before)==set(after)
-
-          expected={
-              'knight/gameasync/Data/Scripts.rxdata',
-              'knight/gameasync/mapping.js',
-              'knight/js/sl-assets-v229r115.js',
-              'knight/index.html'
+          new={
+              sprite.relative_to(root).as_posix()
           }
 
+          assert set(after)-set(before)==new
+          assert set(before)<=set(after)
+
           actual={
-              key
-              for key in before
-              if before[key]!=after[key]
+              k for k in before
+              if after[k]!=before[k]['sha']
+          }
+
+          expected={
+              p.relative_to(root).as_posix()
+              for p in (
+                  mapper,bitmap,loader,page,pack
+              )
+          }|{
+              'knight/gameasync/Data/'+n
+              for n in changed
           }
 
           assert actual==expected,(
-              'Unauthorized changes',
+              'Unexpected changes',
               sorted(actual^expected)
           )
 
-          for key in before:
+          assert after[
+              'knight/gameasync/Data/Scripts.rxdata'
+          ]==before[
+              'knight/gameasync/Data/Scripts.rxdata'
+          ]['sha']
 
-              if key.endswith('.pack'):
-                  assert before[key]==after[key]
+          assert all(
+              after[k]==v['sha']
+              for k,v in before.items()
+              if k.startswith('knight/assets/map-') or
+              '/Graphics/' in k
+          )
 
-              if '/Graphics/' in key:
-                  assert before[key]==after[key]
-
-              if key.endswith('.rxdata') and key not in expected:
-                  assert before[key]==after[key]
-
-          print('PASS V5.10 black object removal preserved')
-          print('PASS all map graphics unchanged')
-          print('PASS all window skin images unchanged')
-          print('PASS all PACK resources unchanged')
-          print('PASS all unrelated files unchanged')
-          print('PASS exactly four modified files')
+          print('PASS exact NPC map changes')
+          print('PASS one new hire NPC sprite')
+          print('PASS all existing graphics unchanged')
+          print('PASS all game scripts unchanged')
+          print('PASS all map packs unchanged')
+          print('PASS original shared entries unchanged')
           PYTHON
 
           node --check site/knight/gameasync/mapping.js
+          node --check site/knight/gameasync/bitmap-map.js
           node --check site/knight/js/sl-assets-v229r115.js
 
-      - name: Upload V5.11 candidate
+      - name: Upload V5.12 candidate
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
