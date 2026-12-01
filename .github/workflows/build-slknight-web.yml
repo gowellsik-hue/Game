@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.10 | Companion Separation and Ground Alignment
+name: build-slknight-web.yml | V5.11 | Companion Separation and Ground Alignment
 
 "on":
   workflow_dispatch:
@@ -21,281 +21,580 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      GH_TOKEN: ${{ github.token }}
+
     steps:
-      - name: Restore V5.9 deployment
+      - name: Restore V5.10 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 46441004346
+          run-id: 46576000383
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Restore original Map047 source
+      - name: Retrieve original message position source
+        uses: actions/download-artifact@v4
+        with:
+          repository: gowellsik-hue/Game
+          run-id: 46410911152
+          name: github-pages
+          github-token: ${{ github.token }}
+          path: reference
+
+      - name: Prepare original sources
         shell: bash
         run: |
           set -euo pipefail
+
           test -s baseline/artifact.tar
-          mkdir -p site source build/v21
+          test -s reference/artifact.tar
+
+          mkdir -p site
           tar -xf baseline/artifact.tar -C site
-          rm -rf baseline
 
-          gh api 'repos/gowellsik-hue/Game/contents/.github/workflows/build-slknight-web.yml?ref=aeaa4d74f395fff4af63a598972de640a1270692' --jq .content | base64 -d > build/v21/original.yml
+          mapfile -t entries < <(
+            tar -tf reference/artifact.tar |
+            grep -E '^(\./)?knight/gameasync/Data/Scripts\.rxdata$'
+          )
 
-          gh release download v1.0.0 -R gowellsik-hue/Game \
-            -p 'Sanctuary.of.Aden.-.Copy.z32' \
-            -p 'Sanctuary.of.Aden.-.Copy.z33' \
-            -p 'Sanctuary.of.Aden.-.Copy.z34' \
-            -p 'Sanctuary.of.Aden.-.Copy.z35' \
-            -p 'Sanctuary.of.Aden.-.Copy.z36' \
-            -p 'Sanctuary.of.Aden.-.Copy.zip' \
-            -D source --clobber
+          test "${#entries[@]}" -eq 1
 
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --quiet --disable-pip-version-check 'Pillow>=11,<13'
+          tar -xOf reference/artifact.tar "${entries[0]}" \
+            > /tmp/sl511-original-scripts.rxdata
 
-      - name: Remove confirmed black object frames from Map047
-        shell: bash
-        run: |
-          set -euo pipefail
-          .venv/bin/python - <<'PYTHON'
+          test -s /tmp/sl511-original-scripts.rxdata
+
+          rm -rf baseline reference
+
+          python3 - <<'PYTHON'
           from pathlib import Path
-          from collections import Counter
-          from io import BytesIO
-          from PIL import Image
-          import hashlib,json,re,struct,textwrap
+          import hashlib,json
 
           root=Path('site')
-          pano=root/'knight/gameasync/Graphics/Panoramas'
-          pack=root/'knight/assets/map-047-v241.pack'
+
+          before={
+              p.relative_to(root).as_posix():
+              hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in root.rglob('*')
+              if p.is_file()
+          }
+
+          assert len(before)==6095
+
+          loader=root/'knight/js/sl-assets-v229r115.js'
+
+          assert loader.read_text('utf8').count(
+              "var version='V5.10';"
+          )==1
+
+          assert before['knight/js/drive.js']==(
+              'f067948f17c115bc78aaea04a3bd83f14'
+              'ad8b5b325c528e56f273a2c13bce502'
+          )
+
+          script=root/'knight/gameasync/Data/Scripts.rxdata'
+          mapping=root/'knight/gameasync/mapping.js'
+
+          digest=hashlib.md5(
+              script.read_bytes()
+          ).hexdigest()
+
+          assert mapping.read_text('utf8').count(
+              'Data/Scripts.rxdata?h='+digest
+          )==1
+
+          Path('/tmp/sl511-before.json').write_text(
+              json.dumps(before),'utf8'
+          )
+
+          Path('/tmp/sl511-script-md5.txt').write_text(
+              digest,'ascii'
+          )
+
+          print('PASS original V5.10 deployment')
+          PYTHON
+
+      - name: Restore only original message position
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl511-position.rb <<'RUBY'
+          # encoding: UTF-8
+          require 'zlib'
+          require 'digest'
+
+          path,reference=ARGV
+
+          rows=Marshal.load(
+            File.binread(path)
+          )
+
+          prior=Marshal.load(
+            File.binread(reference)
+          )
+
+          raise 'Script count' unless
+            rows.size==137 && prior.size==137
+
+          raise 'Script identity' unless
+            [rows,prior].all?{
+              |r|r[60][1].to_s=='Window_Message'
+            }
+
+          raw=Zlib::Inflate.inflate(
+            rows[60][2]
+          )
+
+          old_raw=Zlib::Inflate.inflate(
+            prior[60][2]
+          )
+
+          raise 'Reference source mismatch' unless
+            Digest::SHA256.hexdigest(old_raw)==
+            'bfaf6e85fb775bc26b047675a3c24b22834c198f5ee93a0b7f4682bd5956a4e3'
+
+          current=raw.dup.force_encoding(
+            'UTF-8'
+          ).gsub("\r\n","\n")
+
+          old=old_raw.dup.force_encoding(
+            'UTF-8'
+          ).gsub("\r\n","\n")
+
+          raise 'Encoding' unless
+            current.valid_encoding? &&
+            old.valid_encoding?
+
+          pattern=/^  def reset_window\n.*?^  end\n/m
+
+          raise 'Reset method count' unless
+            current.scan(pattern).size==1 &&
+            old.scan(pattern).size==1
+
+          old_method=old[pattern]
+
+          # Build-time source extraction only.
+          # Do not add methods to the game.
+
+          def fragment(n,s,offsets)
+
+            a=offsets[n.first_lineno-1]+n.first_column
+            b=offsets[n.last_lineno-1]+n.last_column
+
+            s.byteslice(a,b-a)
+
+          end
+
+          def find_position(n,s,offsets,scroll,hits)
+
+            return unless n.is_a?(
+              RubyVM::AbstractSyntaxTree::Node
+            )
+
+            if n.type==:IF
+
+              cond,yes,no=n.children
+
+              special=cond &&
+                fragment(cond,s,offsets).include?(
+                  'sltp_teleport_scroll?'
+                )
+
+              find_position(
+                yes,s,offsets,scroll||special,hits
+              )
+
+              find_position(
+                no,s,offsets,scroll,hits
+              )
+
+              return
+
+            end
+
+            if n.type==:CASE && !scroll
+
+              cond=n.children[0]
+
+              if cond &&
+                fragment(cond,s,offsets).strip==
+                '$game_system.message_position'
+
+                hits << n
+                return
+
+              end
+
+            end
+
+            n.children.each do |c|
+
+              find_position(
+                c,s,offsets,scroll,hits
+              )
+
+            end
+
+          end
+
+          offsets=[0]
+
+          old_method.each_line do |line|
+
+            offsets << offsets[-1]+line.bytesize
+
+          end
+
+          hits=[]
+
+          find_position(
+            RubyVM::AbstractSyntaxTree.parse(old_method),
+            old_method,
+            offsets,
+            false,
+            hits
+          )
+
+          raise 'Unique original normal position branch required' unless
+            hits.size==1
+
+          node=hits[0]
+
+          block=fragment(
+            node,old_method,offsets
+          )
+
+          raise 'Original y assignment missing' unless
+            block.match?(/(?:self\.)?y\s*=/)
+
+          # Permit only existing coordinate assignments.
+          # Never restore old width, height or opacity settings.
+
+          block.each_line do |line|
+
+            line=line.strip
+
+            next if line.empty?
+            next if line.start_with?('#')
+
+            next if line=='case $game_system.message_position'
+            next if line=='end'
+
+            if line.start_with?('when ')
+
+              line=line.sub(
+                /\Awhen\s+[012]\s*(?:then\s*|;\s*)?/,
+                ''
+              )
+
+            end
+
+            line=line.sub(
+              /\Aelse(?:\s+|\z)/,
+              ''
+            )
+
+            next if line.empty?
+
+            raise "Non-position statement: #{line}" unless
+              line.match?(
+                /\A(?:self\.)?[xy]\s*=(?!=).+\z/
+              ) &&
+              !line.include?(';')
+
+          end
+
+          # Preserve the current compact window dimensions.
+          # Restore only the previous position expressions.
+
+          lines=block.lines
+
+          lines=lines.each_with_index.map do |line,i|
+
+            if i!=0
+
+              line=line.sub(
+                /\A[ ]{#{node.first_column}}/,
+                ''
+              )
+
+            end
+
+            line=line.gsub(
+              /\bself\.([xy])\s*=(?!=)/,
+              '\1='
+            )
+
+            line=line.gsub(
+              /\bself\.width\b/,
+              'w'
+            ).gsub(
+              /\bself\.height\b/,
+              'h'
+            )
+
+            '      '+line.rstrip
+
+          end
+
+          replacement=lines.join("\n")+"\n"
+
+          # Remove only the incorrect HUD-based position block.
+
+          anchor=<<'ANCHOR'
+                bottom=$WINDOW_HEIGHT-80
+                case $game_system.message_position
+                when 0 then y=16
+                when 1 then y=[260,bottom-h].min
+                else y=bottom-h
+                end
+          ANCHOR
+
+          raise 'Current position anchor count' unless
+            current.scan(anchor).size==1 &&
+            current[pattern].include?(anchor)
+
+          raise 'No position change' if
+            anchor==replacement
+
+          updated=current.sub(anchor){
+            replacement
+          }
+
+          # All other source code must remain identical.
+
+          raise 'Non-position change' unless
+            updated.sub(replacement){anchor}==current
+
+          puts 'ORIGINAL POSITION BRANCH:'
+          puts block
+
+          puts 'RESTORED POSITION BRANCH:'
+          puts replacement
+
+          RubyVM::InstructionSequence.compile(
+            updated
+          )
+
+          if raw.include?("\r\n")
+
+            updated=updated.gsub(
+              "\n","\r\n"
+            )
+
+          end
+
+          before=rows.map{
+            |r|Marshal.dump(r)
+          }
+
+          rows[60][2]=Zlib::Deflate.deflate(
+            updated.b
+          )
+
+          changed=rows.each_index.select{
+            |i|Marshal.dump(rows[i])!=before[i]
+          }
+
+          raise 'Script change scope' unless
+            changed==[60]
+
+          File.binwrite(
+            path,
+            Marshal.dump(rows)
+          )
+
+          raise 'Roundtrip' unless
+            Marshal.load(File.binread(path))==rows
+
+          puts 'PASS only Window_Message normal position branch changed'
+          RUBY
+
+          ruby -c /tmp/sl511-position.rb
+
+          ruby /tmp/sl511-position.rb \
+            site/knight/gameasync/Data/Scripts.rxdata \
+            /tmp/sl511-original-scripts.rxdata
+
+      - name: Refresh script references and V5.11 version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import hashlib,json,re
+
+          root=Path('site')
+
+          scripts=root/'knight/gameasync/Data/Scripts.rxdata'
           mapper=root/'knight/gameasync/mapping.js'
           loader=root/'knight/js/sl-assets-v229r115.js'
           page=root/'knight/index.html'
 
-          def inventory():
-              return {p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
-                      for p in root.rglob('*') if p.is_file()}
+          before=json.loads(
+              Path('/tmp/sl511-before.json').read_text('utf8')
+          )
 
-          before=inventory()
-          assert len(before)==6095
-          assert loader.read_bytes().count(b"var version='V5.9';")==1
-          assert before['knight/js/drive.js']=='f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
+          old_md5=Path(
+              '/tmp/sl511-script-md5.txt'
+          ).read_text('ascii')
 
-          source=Path('build/v21/original.yml').read_text('utf8')
-          head="          cat > build/v21/build_map047_original.py <<'V21_SOURCE_EOF'\n"
-          tail='\n          V21_SOURCE_EOF'
-          assert source.count(head)==1
-          script=textwrap.dedent(source.split(head,1)[1].split(tail,1)[0])
-          marker='# Pixel-perfect source renderer; no interpolation or invented scenery.'
-          assert script.count(marker)==1
-          ns={}
-          exec(compile(script.split(marker,1)[0],'original-map047','exec'),ns)
-          assert (ns['W'],ns['H'])==(768,384)
-          assert len(ns['blocks'])==64 and len(ns['files'])==4958
-          assert tuple(len(ns[k]) for k in ('floor','layer2','objects','layer5'))==(524288,3112,400858,69650)
-          bitmap=ns['tile_bitmap']
+          new_md5=hashlib.md5(
+              scripts.read_bytes()
+          ).hexdigest()
 
-          # Exact reviewed frame intervals. All other frames remain unchanged.
-          ranges={3189:(241,255),3190:(0,255),3191:(0,255),
-                  3192:(0,255),3193:(0,255),3194:(0,236)}
-          assert sum(hi-lo+1 for lo,hi in ranges.values())==1276
-          verified={
-              3189:'8ee5edc779b541ee4684ca612cd3d9e8e35e95cc9921e3f24b2b9bd579eee104',
-              3190:'95b0365a856a7e2a62ecf478b5a35b7ae4f0c4b0e010c33c29091cbddf2a4cce',
-              3191:'061a91d3f80a029b0d6915683847c8ede98c5f6e4212a0e20478d06917544ee7',
-              3192:'bd8a7578006a6da492c30c342bf238833ce9a4354a6f4cbb239e7c64b98ac5db',
-              3193:'2846b7a9afbc8cb32f405d142affeb0884b9ebd7dbcf63aec52a0c25032a0df5',
-              3194:'df056b8238770fa9f535a71ab9310901b11c7247c16f2a551a0e7924ea4993da',
-          }
-          for tile,digest in verified.items():
-              off,size=ns['files'][f'{tile}.til']
-              blob=memoryview(ns['pak'])[off:off+size]
-              assert hashlib.sha256(blob).hexdigest()==digest,('Tile source differs',tile)
-              assert struct.unpack_from('<I',blob,0)[0]==256
+          assert old_md5!=new_md5
 
-          raw=pack.read_bytes()
-          n=struct.unpack_from('<I',raw,0)[0]
-          header=json.loads(raw[4:4+n])
-          body=memoryview(raw)[4+n:]
-          assert header['kind']=='map' and header['map_id']==47
-          packed={}
-          end=0
-          for key,start,length in header['files']:
-              assert key not in packed and start==end
-              assert length>0 and start+length<=len(body)
-              packed[key]=body[start:start+length]
-              end+=length
-          assert end==len(body)
-          original_keys=list(packed)
-          original_hashes={k:hashlib.sha256(v).hexdigest() for k,v in packed.items()}
-
-          matched=Counter()
-          removed=Counter()
-          changed={}
-          checked=0
-
-          def draw(old,new,layer,x,y,tile,index):
-              interval=ranges.get(tile)
-              excluded=interval is not None and interval[0]<=index<=interval[1]
-              if excluded:
-                  matched[layer,tile,index]+=1
-              bmp=bitmap(tile,index)
-              if bmp is None:
-                  return
-              old.alpha_composite(bmp,(x,y))
-              if excluded:
-                  removed[layer,tile,index]+=1
-                  return
-              new.alpha_composite(bmp,(x,y))
-
-          def verify_and_stage(old,new,tag,mode):
-              global checked
-              for gx in range(24):
-                  for gy in range(12):
-                      box=(gx*512,gy*512,(gx+1)*512,(gy+1)*512)
-                      path=pano/f'SLTI_47_{tag}{gx}_{gy}.png'
-                      key='graphics/panoramas/'+path.stem.lower()
-                      existing=path.read_bytes()
-                      with Image.open(BytesIO(existing)) as im:
-                          current=im.convert(mode)
-                      a=old.crop(box).convert(mode)
-                      b=new.crop(box).convert(mode)
-                      assert a.tobytes()==current.tobytes(),('Original image differs',path.name)
-                      if key in packed:
-                          assert existing==packed[key],('PACK image differs',path.name)
-                      else:
-                          assert mode=='RGBA' and current.getbbox() is None
-                      checked+=1
-                      if a.tobytes()==b.tobytes():
-                          continue
-                      assert key in packed
-                      buf=BytesIO()
-                      b.save(buf,format='PNG',optimize=True)
-                      changed[path]=buf.getvalue()
-
-          # Reuse the original floor and Layer2 compositing order.
-          ground=Image.new('RGBA',(12288,6144),(0,0,0,255))
-          clean=ground.copy()
-          for layer,dataset in ((1,ns['floor']),(2,ns['layer2'])):
-              for x,y,tile,index in dataset:
-                  draw(ground,clean,layer,x,y,tile,index)
-          verify_and_stage(ground,clean,'C','RGB')
-          del ground,clean
-
-          # Reuse the original Layer4 order and original alpha values.
-          upper=Image.new('RGBA',(12288,6144))
-          clean=Image.new('RGBA',(12288,6144))
-          for layer,x,y,tile,index in sorted(ns['objects'],key=lambda row:row[0]):
-              draw(upper,clean,4,x,y,tile,index)
-          verify_and_stage(upper,clean,'L4_C','RGBA')
-          del upper,clean
-          assert checked==576
-
-          for layer in (1,2,4):
-              for tile in sorted(ranges):
-                  found=sum(v for (l,t,i),v in matched.items() if l==layer and t==tile)
-                  count=sum(v for (l,t,i),v in removed.items() if l==layer and t==tile)
-                  print('Layer',layer,'tile',tile,'matched',found,'removed',count)
-          for (layer,tile,index),count in sorted(removed.items()):
-              print('Removed',layer,tile,index,count)
-          print('Matched records:',sum(matched.values()))
-          print('Removed drawable records:',sum(removed.values()))
-          print('Changed PNGs:',len(changed))
-          assert sum(removed.values())>0,'Confirmed tile family absent or not drawable in Map047'
-          assert changed,'No visible image changes'
-
-          # Update only changed PNGs and their existing PACK entries.
           mapping=mapper.read_text('utf8')
-          changed_keys=set()
-          for path,data in changed.items():
-              key='graphics/panoramas/'+path.stem.lower()
-              marker='Graphics/Panoramas/'+path.name+'?h='
-              old=marker+hashlib.md5(path.read_bytes()).hexdigest()
-              new=marker+hashlib.md5(data).hexdigest()
-              assert mapping.count(old)==1
-              mapping=mapping.replace(old,new,1)
-              packed[key]=data
-              changed_keys.add(key)
 
-          payload=bytearray()
-          rows=[]
-          for key,_,_ in header['files']:
-              data=packed[key]
-              rows.append([key,len(payload),len(data)])
-              payload.extend(data)
-          header['files']=rows
-          encoded=json.dumps(header,ensure_ascii=False,separators=(',',':')).encode('utf8')
-          for path,data in changed.items():
-              path.write_bytes(data)
-          mapper.write_text(mapping,'utf8')
-          pack.write_bytes(struct.pack('<I',len(encoded))+encoded+payload)
+          old_marker='Data/Scripts.rxdata?h='+old_md5
+          new_marker='Data/Scripts.rxdata?h='+new_md5
 
-          new_raw=pack.read_bytes()
-          new_n=struct.unpack_from('<I',new_raw,0)[0]
-          new_header=json.loads(new_raw[4:4+new_n])
-          new_body=memoryview(new_raw)[4+new_n:]
-          assert new_header['kind']=='map' and new_header['map_id']==47
-          assert [r[0] for r in new_header['files']]==original_keys
-          actual_pack_changes=set()
-          end=0
-          for key,start,length in new_header['files']:
-              assert start==end and length>0 and start+length<=len(new_body)
-              data=new_body[start:start+length]
-              assert data==packed[key]
-              if hashlib.sha256(data).hexdigest()!=original_hashes[key]:
-                  actual_pack_changes.add(key)
-              end+=length
-          assert end==len(new_body)
-          assert actual_pack_changes==changed_keys
+          assert mapping.count(old_marker)==1
 
-          # Refresh only the existing Map047 cache and version references.
+          mapper.write_text(
+              mapping.replace(
+                  old_marker,
+                  new_marker,
+                  1
+              ),
+              'utf8'
+          )
+
+          # Update only the existing version string.
+          # Preserve the V5.10 map cache behavior.
+
           source=loader.read_text('utf8')
-          old="var version='V5.9';"
+
+          old="var version='V5.10';"
+          new="var version='V5.11';"
+
           assert source.count(old)==1
-          source=source.replace(old,"var version='V5.10';",1)
-          old="cache:filename==='map-050-v229r115.pack'?'reload':'force-cache'"
-          new="cache:(filename==='map-050-v229r115.pack'||filename==='map-047-v241.pack')?'reload':'force-cache'"
-          assert source.count(old)==1
-          loader.write_text(source.replace(old,new,1),'utf8')
+
+          loader.write_text(
+              source.replace(old,new,1),
+              'utf8'
+          )
+
+          # Update existing mapping and loader references.
 
           html=page.read_text('utf8')
-          old_hash=before[mapper.relative_to(root).as_posix()][:16]
-          new_hash=hashlib.sha256(mapper.read_bytes()).hexdigest()[:16]
-          pattern=r'(gameasync/mapping\.js\?v=)([vV])5\.9(&h=)'+old_hash
-          html,n=re.subn(pattern,lambda m:m[1]+m[2]+'5.10'+m[3]+new_hash,html)
-          assert n==1
-          digest=hashlib.sha256(loader.read_bytes()).hexdigest()[:16]
-          def refresh_asset(m):
-              q=m[2]
-              q,nv=re.subn(r'([?&](?:amp;)?v=)V5\.9',lambda x:x[1]+'V5.10',q)
-              q,nh=re.subn(r'([?&](?:amp;)?h=)[0-9a-f]{16}',lambda x:x[1]+digest,q)
-              assert nv==1 and nh==1
-              return m[1]+q
-          html,n=re.subn(r"(js/sl-assets-v229r115\.js)(\?[^\"'\s<>]*)",refresh_asset,html)
-          assert n>=1
-          page.write_text(html,'utf8')
 
-          after=inventory()
-          expected={p.relative_to(root).as_posix() for p in changed}
-          expected.update(p.relative_to(root).as_posix() for p in (pack,mapper,loader,page))
+          old_hash=before[
+              mapper.relative_to(root).as_posix()
+          ][:16]
+
+          new_hash=hashlib.sha256(
+              mapper.read_bytes()
+          ).hexdigest()[:16]
+
+          pattern=(
+              r'(gameasync/mapping\.js\?v=)'
+              r'([vV])5\.10(&h=)'
+              +old_hash
+          )
+
+          html,n=re.subn(
+              pattern,
+              lambda m:
+                  m[1]+m[2]+'5.11'+m[3]+new_hash,
+              html
+          )
+
+          assert n==1
+
+          digest=hashlib.sha256(
+              loader.read_bytes()
+          ).hexdigest()[:16]
+
+          def refresh_asset(m):
+
+              q=m[2]
+
+              q,nv=re.subn(
+                  r'([?&](?:amp;)?v=)V5\.10',
+                  lambda x:x[1]+'V5.11',
+                  q
+              )
+
+              q,nh=re.subn(
+                  r'([?&](?:amp;)?h=)[0-9a-f]{16}',
+                  lambda x:x[1]+digest,
+                  q
+              )
+
+              assert nv==1 and nh==1
+
+              return m[1]+q
+
+          html,n=re.subn(
+              r"(js/sl-assets-v229r115\.js)"
+              r"(\?[^\"'\s<>]*)",
+              refresh_asset,
+              html
+          )
+
+          assert n>=1
+
+          page.write_text(
+              html,'utf8'
+          )
+
+          # Verify exact modification scope.
+
+          after={
+              p.relative_to(root).as_posix():
+              hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in root.rglob('*')
+              if p.is_file()
+          }
+
+          assert len(before)==len(after)==6095
           assert set(before)==set(after)
-          actual={key for key in before if before[key]!=after[key]}
-          assert actual==expected,('Unauthorized changes',sorted(actual^expected))
+
+          expected={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/mapping.js',
+              'knight/js/sl-assets-v229r115.js',
+              'knight/index.html'
+          }
+
+          actual={
+              key
+              for key in before
+              if before[key]!=after[key]
+          }
+
+          assert actual==expected,(
+              'Unauthorized changes',
+              sorted(actual^expected)
+          )
+
           for key in before:
-              if key.endswith('.rxdata') or key.endswith('/SLTI_47_GID.png'):
+
+              if key.endswith('.pack'):
                   assert before[key]==after[key]
-          print('PASS 576 original PNGs verified')
-          print('PASS only confirmed black object frame ranges excluded')
-          print('PASS original colors and alpha unchanged for remaining tiles')
-          print('PASS all other PACK entries unchanged')
+
+              if '/Graphics/' in key:
+                  assert before[key]==after[key]
+
+              if key.endswith('.rxdata') and key not in expected:
+                  assert before[key]==after[key]
+
+          print('PASS V5.10 black object removal preserved')
+          print('PASS all map graphics unchanged')
+          print('PASS all window skin images unchanged')
+          print('PASS all PACK resources unchanged')
           print('PASS all unrelated files unchanged')
+          print('PASS exactly four modified files')
           PYTHON
+
           node --check site/knight/gameasync/mapping.js
           node --check site/knight/js/sl-assets-v229r115.js
 
-      - name: Upload V5.10 candidate
+      - name: Upload V5.11 candidate
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
