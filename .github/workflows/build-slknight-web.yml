@@ -27,7 +27,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: "46824687881"
+          run-id: "46829053191"
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
@@ -50,11 +50,14 @@ jobs:
 
           root=Path('site')
           data=root/'knight/gameasync/Data'
+
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
           def digest(p,kind='sha256'):
               with p.open('rb') as f:
-                  return hashlib.file_digest(f,kind).hexdigest()
+                  return hashlib.file_digest(
+                      f,kind
+                  ).hexdigest()
 
           files={
               p.relative_to(root).as_posix():digest(p)
@@ -75,9 +78,11 @@ jobs:
               'ad8b5b325c528e56f273a2c13bce502'
           )
 
-          assert len(list(
+          maps=sorted(
               data.glob(pre+'Map[0-9][0-9][0-9].rxdata')
-          ))==46
+          )
+
+          assert len(maps)==46
 
           assert digest(
               data/(pre+'MonsterStats.rxdata')
@@ -102,539 +107,1019 @@ jobs:
           Path('/tmp/sl516/old-md5').write_text(old)
 
           print('PASS exact V5.16 deployment')
+          print('PASS original inventory and monster data')
           PYTHON
 
-      - name: Disconnect legacy combat and unify L1J calculations
+      - name: Simplify combat HP DPS and target marker
         shell: bash
         run: |
           set -euo pipefail
 
           cat > /tmp/sl516/patch.rb <<'RUBY'
           # encoding: UTF-8
+
           require 'zlib'
           require 'digest'
+
+          module RPG
+
+            %w[
+              CommonEvent EventCommand
+              MoveRoute MoveCommand
+              AudioFile Map MapInfo
+              Event Animation System
+              Actor Item Weapon Armor
+              Class Tileset
+            ].each do |n|
+              const_set(n,::Class.new)
+            end
+
+            Event.const_set(:Page,::Class.new)
+
+            Event::Page.const_set(
+              :Condition,::Class.new
+            )
+
+            Event::Page.const_set(
+              :Graphic,::Class.new
+            )
+
+            Animation.const_set(
+              :Frame,::Class.new
+            )
+
+            Animation.const_set(
+              :Timing,::Class.new
+            )
+
+            System.const_set(
+              :Words,::Class.new
+            )
+
+            System.const_set(
+              :TestBattler,::Class.new
+            )
+
+          end
+
+          %w[Table Tone Color].each do |n|
+
+            Object.const_set(n,Class.new do
+
+              def self._load(raw)
+                o=allocate
+
+                o.instance_variable_set(
+                  :@raw,raw
+                )
+
+                o
+              end
+
+              def _dump(d)
+                @raw
+              end
+
+            end)
+
+          end
 
           def ck(v,m)
             raise m unless v
           end
 
           def one(s,a,b)
+
             ck(
               s.scan(
                 Regexp.new(Regexp.escape(a))
               ).size==1,
-              "anchor: #{a[0,100]}"
+              "anchor #{a[0,100]}"
             )
 
             s.sub(a){b}
+
           end
 
           def body(s,n)
-            v=s.scan(
+
+            pattern=
               /^  def #{Regexp.escape(n)}(?:\([^\n]*\))?[ \t]*\n.*?^  end[ \t]*$/m
+
+            a=s.scan(pattern)
+
+            ck(
+              a.size==1,
+              "method #{n}: #{a.size}"
             )
 
-            ck(v.size==1,"method #{n}: #{v.size}")
+            a[0]
 
-            v[0]
           end
 
-          def replace_method(s,n,v)
-            one(s,body(s,n),v.chomp)
+          def replace(s,n,b)
+            one(s,body(s,n),b.chomp)
           end
 
-          WEAPON=<<'SRC'
-            def self.weapon(a)
-              id=a.weapon_id
+          def iv(o,k)
+            o.instance_variable_get(k)
+          end
 
-              return WEAPON_IDS[0] if id==0
-              return nil unless $data_weapons[id]
+          def rx(p)
+            Marshal.load(File.binread(p))
+          end
 
-              WEAPON_IDS[id]
+          HP=<<'SRC'
+            def sl516_enter_hp(mid)
+
+              @sl516_hp_mid=mid
+
+              @sl516_hp_maps||={}
+
+              @sl516_hp_maps[mid]||={}
+
+              @sl516_hp_index=
+                SL49::HP_BINDINGS[mid] || {}
+
+              @sl516_hp=@sl516_hp_maps[mid]
+
             end
-          SRC
 
-          RAW_STATS=<<'SRC'
-            def self.combat_stats(a)
-              s,d=origin(a)
+            def sl516_hp_row(var)
 
-              if a.id==1
+              @sl516_hp_index &&
+                @sl516_hp_index[var]
 
-                s=$game_variables[425] if
-                  $game_variables[425]>0
+            end
 
-                d=$game_variables[469] if
-                  $game_variables[469]>0
+            def sl516_hit(mid,eid,var,damage)
 
-                s+=5 if $game_switches[66]
-                d+=5 if $game_switches[69]
+              r=sl516_hp_row(var)
 
-                if $game_switches[1089]
-                  s+=5
-                  d+=5
-                end
+              return nil unless
+                mid==@sl516_hp_mid &&
+                r &&
+                r[0]==eid
 
-              end
+              hp=@sl516_hp.fetch(
+                eid,r[1]
+              )
 
-              a.equipments.compact.each do |item|
+              return nil if hp<=0
 
-                m=item.instance_variable_get(:@sl_l1j) || {}
+              rest=[hp-damage,0].max
 
-                if item.is_a?(RPG::Weapon)
-
-                  w=WEAPON_IDS[item.id]
-
-                  next unless w
-
-                  s+=m.key?(:add_str) ?
-                    m[:add_str].to_i :
-                    ({61=>2,217=>2,259=>1}[w[0]] || 0)
-
-                  d+=m.key?(:add_dex) ?
-                    m[:add_dex].to_i :
-                    (w[0]==12 ? 2 : 0)
-
-                elsif item.is_a?(RPG::Armor)
-
-                  s+=m.key?(:add_str) ?
-                    m[:add_str].to_i :
-                    item.str_plus.to_i
-
-                  d+=m.key?(:add_dex) ?
-                    m[:add_dex].to_i :
-                    (item.id==493 ? 1 : item.dex_plus.to_i)
-
-                end
-
-              end
+              @sl516_hp[eid]=rest
 
               [
-                [[s,1].max,127].min,
-                [[d,1].max,127].min
+                r[1]-hp,
+                r[1]-rest,
+                r
               ]
+
             end
 
-            def self.dex(a)
-              combat_stats(a)[1]
-            end
-          SRC
+            def sl516_external_reset(
+              first,last,value
+            )
 
-          PC=<<'SRC'
-            def self.pc_attack(a,mid,eid,w)
+              @sl516_hp_maps||={}
 
-              return nil unless a && a.hp>0 &&
-                w && w==weapon(a)
+              SL49::HP_BINDINGS.each do |mid,rows|
 
-              s=stats(mid,eid)
+                next if mid==@sl516_hp_mid
 
-              return nil unless s && s[:sl49_traits]
+                rows.each do |var,r|
 
-              t=s[:sl49_traits]
-              bow=w[6]=='bow'
+                  next unless
+                    var>=first &&
+                    var<=last
 
-              return nil if bow &&
-                $game_party.item_number(1006)<1
+                  next if value==0 &&
+                    !@sl516_hp_maps[mid]
 
-              $game_party.lose_item(1006,1) if bow
+                  h=@sl516_hp_maps[mid]||={}
 
-              if @sl516_system.equal?($game_system) &&
-                @sl516_regen
+                  h[r[0]]=[
+                    [r[1]-value,0].max,
+                    r[1]
+                  ].min
 
-                r=@sl516_regen[a.id]
-
-                r[3]=1 if r && r[0].equal?(a)
+                end
 
               end
 
+            end
+
+            def [](variable_id)
+
+              r=sl516_hp_row(variable_id)
+
+              return r[1]-
+                @sl516_hp.fetch(r[0],r[1]) if r
+
+              if variable_id <= 5000 and @data[variable_id] != nil
+
+                return @data[variable_id]
+
+              else
+
+                return 0
+
+              end
+
+            end
+
+            def []=(variable_id, value)
+
+              r=sl516_hp_row(variable_id)
+
+              if r
+
+                @sl516_hp[r[0]]=[
+                  [r[1]-value.to_i,0].max,
+                  r[1]
+                ].min
+
+              elsif variable_id <= 5000
+
+                @data[variable_id]=value
+
+              end
+
+            end
+          SRC
+
+          TERMS=<<'SRC'
+            def self.attack_terms(a,w)
+
+              return nil unless a && w
+
+              s,d=origin(a)
+
+              main=a.id==1
+
+              key=[
+                a,
+                a.level,
+                w,
+                s,
+                d,
+                kind(a),
+                a.weapon_ids.dup,
+                a.armor_ids.dup
+              ]
+
+              if main
+
+                key.concat([
+                  $game_variables[425],
+                  $game_variables[469],
+                  $game_variables[1030],
+                  $game_switches[66],
+                  $game_switches[69],
+                  $game_switches[1089],
+                  $game_switches[21]
+                ])
+
+              end
+
+              @sl516_terms||={}
+
+              old=@sl516_terms[a.id]
+
+              return old[1] if
+                old && old[0]==key
+
               st,dx=combat_stats(a)
+
+              bow=w[6]=='bow'
 
               en=w[8].to_i
 
               en-=$game_variables[1030].to_i if
-                a.id==1 && !bow && w[0]!=0
+                main && !bow && w[0]!=0
 
-              hit=base_bonus(a,bow)[0]+
+              bh,bd=base_bonus(a,bow)
+
+              hit=bh+
                 a.level+
                 STR_HIT[[st,59].min-1]+
                 DEX_HIT[[dx,60].min-1]+
                 w[3]+
                 (en/2.0).to_i
 
-              die=roll(20)+hit-10
+              fixed=w[4]+en
 
-              return nil if die<=hit-9 ||
-                (die<hit+10 && die<=10-s[:ac])
+              fixed+=2 if
+                main && $game_switches[21]
 
-              dmg=physical_damage(
-                a,w,t,s[:dr],false
-              )
+              extra=bd+
+                (bow ? DEX_DMG[dx] : STR_DMG[st])
 
-              dmg>0 ? dmg : nil
+              terms=[hit,fixed,extra]
+
+              @sl516_terms[a.id]=[
+                key,terms
+              ]
+
+              terms
+
             end
 
-            def self.physical_damage(a,w,t,dr,average=false)
+            def self.dice_mean(n,offset,mult=1)
+
+              return [offset,0].max.to_f if
+                n<=0
+
+              lo=[
+                1,
+                (-offset).div(mult)+1
+              ].max
+
+              return 0.0 if lo>n
+
+              (
+                mult*(lo+n)/2.0+offset
+              )*(n-lo+1)/n
+
+            end
+
+            def self.physical_damage(
+              a,w,t,dr,average=false,terms=nil
+            )
+
+              terms||=attack_terms(a,w)
+
+              return 0 unless terms
 
               if w[0]==0
 
                 if average
 
-                  return (0..4).inject(0.0) do |sum,n|
-                    sum+[(n+4)/4-dr,0].max
-                  end/5.0
+                  return (
+                    [1-dr,0].max*4+
+                    [2-dr,0].max
+                  )/5.0
 
                 end
 
-                return [(rand(5)+4)/4-dr,0].max
+                return [
+                  (rand(5)+4)/4-dr,
+                  0
+                ].max
 
               end
 
               bow=w[6]=='bow'
 
-              st,dx=combat_stats(a)
-
-              en=w[8].to_i
-
-              en-=$game_variables[1030].to_i if
-                a.id==1 && !bow
-
-              fixed=w[4]+en
-
-              fixed+=2 if a.id==1 &&
-                $game_switches[21]
-
-              extra=base_bonus(a,bow)[1]+
-                (bow ? DEX_DMG[dx] : STR_DMG[st])
-
-              dice=lambda do |max|
-
-                if max<=0
-
-                  [[0,1.0]]
-
-                elsif average
-
-                  (1..max).map do |n|
-                    [n,1.0/max]
-                  end
-
-                else
-
-                  [[roll(max),1.0]]
-
-                end
-
-              end
-
-              chance=lambda do |p|
-
-                if average
-
-                  [
-                    [false,1.0-p/100.0],
-                    [true,p/100.0]
-                  ]
-
-                else
-
-                  [[roll(100)<=p,1.0]]
-
-                end
-
-              end
-
               max=w[t[0]=='large' ? 2 : 1]
 
-              mat=bow ? 'wood' : w[5]
+              fixed=terms[1]
 
-              material=0
+              extra=terms[2]-dr
 
-              material=20 if
-                ['silver','mithril','oriharukon'].include?(mat) &&
-                [1,3,5].include?(t[1])
+              if bow
 
-              material=3 if
-                ['mithril','oriharukon'].include?(mat) &&
-                t[1]==2
+                am=t[0]=='large' ? 5 : 6
 
-              am=bow ? (t[0]=='large' ? 5 : 6) : 0
+                am/=2 if t[2]==1
 
-              am/=2 if bow && t[2]==1
+                return dice_mean(
+                  am,fixed+extra
+                ) if average
 
-              base_options=dice.call(bow ? 0 : max)
-
-              claw_options=w[6]=='claw' ?
-                chance.call(w[7]) :
-                [[false,1.0]]
-
-              dual_options=w[6]=='edoryu' ?
-                chance.call(w[7]) :
-                [[false,1.0]]
-
-              total=0.0
-
-              base_options.each do |base,p1|
-
-                claw_options.each do |claw,p2|
-
-                  dice.call(material).each do |m,p3|
-
-                    damage=(claw ? max : base)+fixed+m
-
-                    dual_options.each do |dual,p4|
-
-                      dmg=dual ? damage*2 : damage
-
-                      dice.call(am).each do |arrow,p5|
-
-                        total+=[
-                          dmg+extra+arrow-dr,
-                          0
-                        ].max*p1*p2*p3*p4*p5
-
-                      end
-
-                    end
-
-                  end
-
-                end
+                return [
+                  roll(am)+fixed+extra,
+                  0
+                ].max
 
               end
 
-              average ? total : total.to_i
+              if average
+
+                # Neutral target, no material bonus.
+
+                p=w[7]/100.0
+
+                if w[6]=='claw'
+
+                  return dice_mean(
+                    max,fixed+extra
+                  )*(1-p)+[
+                    max+fixed+extra,
+                    0
+                  ].max*p
+
+                elsif w[6]=='edoryu'
+
+                  return dice_mean(
+                    max,fixed+extra
+                  )*(1-p)+dice_mean(
+                    max,fixed*2+extra,2
+                  )*p
+
+                end
+
+                return dice_mean(
+                  max,fixed+extra
+                )
+
+              end
+
+              dmg=roll(max)
+
+              dmg=max if
+                w[6]=='claw' &&
+                roll(100)<=w[7]
+
+              dmg+=fixed
+
+              mat=w[5]
+
+              dmg+=roll(20) if
+                [
+                  'silver',
+                  'mithril',
+                  'oriharukon'
+                ].include?(mat) &&
+                [1,3,5].include?(t[1])
+
+              dmg+=roll(3) if
+                [
+                  'mithril',
+                  'oriharukon'
+                ].include?(mat) &&
+                t[1]==2
+
+              dmg*=2 if
+                w[6]=='edoryu' &&
+                roll(100)<=w[7]
+
+              [dmg+extra,0].max
 
             end
           SRC
 
-          PREP=<<'SRC'
-              when 'SL49_PC_PREP'
+          APPLY=<<'SRC'
+            def self.apply_damage(
+              mid,eid,var,damage,actor_id=1
+            )
 
-                mid,eid=@parameters[1,2]
+              return true unless
+                damage &&
+                damage>0 &&
+                $game_map.map_id==mid
 
-                @sl49_active=true
-                @sl49_damage=nil
-                @sl49_pc_context=nil
+              e=$game_map.events[eid]
 
-                fin=@list[(@index+1)..-1].find do |c|
+              return true unless e
 
-                  c.code==355 &&
-                    c.parameters[0,3]==[
-                      'SL49_PC_DONE',mid,eid
-                    ]
+              hit=$game_variables.sl516_hit(
+                mid,eid,var,damage
+              )
 
-                end
+              return true unless hit
 
-                return true unless fin &&
-                  mid==$game_map.map_id &&
-                  eid==@event_id
+              before,after,row=hit
 
-                @sl49_pc_context=[
-                  mid,eid,fin.parameters[3]
+              SLV541.record_damage(
+                mid,var,before,after,actor_id
+              )
+
+              if row[2].any?{|v|before<v && after>=v}
+
+                e.refresh
+
+              end
+
+              if row[3].any?{|v|before<v && after>=v}
+
+                $game_map.need_refresh=true
+
+              end
+
+              true
+
+            end
+          SRC
+
+          def patch(src,data)
+
+            pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+
+            paths=Dir.glob(
+              File.join(
+                data,
+                pre+'Map[0-9][0-9][0-9].rxdata'
+              )
+            ).sort
+
+            ck(paths.size==46,'map count')
+
+            ck(
+              paths.map do |p|
+                p[/Map(\d+)\.rxdata$/,1].to_i
+              end==((1..42).to_a+(47..50).to_a),
+              'map inventory'
+            )
+
+            stats=rx(
+              File.join(
+                data,
+                pre+'MonsterStats.rxdata'
+              )
+            )
+
+            ck(
+              stats.size==434,
+              'stats count'
+            )
+
+            meta=eval(
+              src[134].lines.find do |l|
+                l.start_with?('  DATA={')
+              end.split('=',2)[1]
+            )
+
+            ck(
+              meta.values.inject(0) do |n,h|
+                n+h.size
+              end==504,
+              'metadata count'
+            )
+
+            bindings={}
+
+            count=0
+            extra=0
+            other=0
+            phase=0
+
+            paths.each do |p|
+
+              mid=p[/Map(\d+)\.rxdata$/,1].to_i
+
+              events=iv(rx(p),:@events)
+
+              h={}
+
+              (meta[mid]||{}).each do |eid,r|
+
+                pg=iv(
+                  events.fetch(eid),
+                  :@pages
+                )[r[5]]
+
+                c=iv(pg,:@condition)
+
+                ck(
+                  iv(c,:@variable_valid) &&
+                  iv(c,:@variable_id)==r[6] &&
+                  iv(c,:@variable_value)==r[4],
+                  "death #{mid}/#{eid}"
+                )
+
+                ck(
+                  !h[r[6]],
+                  'duplicate HP variable'
+                )
+
+                h[r[6]]=[
+                  eid,r[4],[],[]
                 ]
 
-                a=$game_actors[1]
+                count+=1
 
-                w=a && SL49.weapon(a)
+              end
 
-                SL411.mark_target(mid,eid)
+              stats.each do |(m,eid),s|
 
-                @sl49_damage=SL49.pc_attack(
-                  a,mid,eid,w
-                ) if w
+                next unless
+                  m==mid &&
+                  !(meta[mid]||{})[eid]
 
-                return true
+                pages=iv(
+                  events.fetch(eid),
+                  :@pages
+                )
 
-              when 'SL49_PC_DONE'
+                vars=pages.flat_map do |pg|
 
-                ctx=@sl49_pc_context
-                damage=@sl49_damage
-                active=@sl49_active
+                  iv(pg,:@list).select do |c|
 
-                @sl49_active=false
-                @sl49_damage=nil
-                @sl49_pc_context=nil
+                    iv(c,:@code)==355 &&
+                    iv(c,:@parameters)[0]=='SL49_PC_DONE'
 
-                if active && ctx==@parameters[1,3]
+                  end.map do |c|
 
-                  SL49.apply_damage(
-                    ctx[0],
-                    ctx[1],
-                    ctx[2],
-                    damage
-                  )
+                    iv(c,:@parameters)[3]
+
+                  end
+
+                end.uniq
+
+                ck(
+                  vars.size==1,
+                  'native damage variable'
+                )
+
+                v=vars[0]
+
+                conds=pages.map do |pg|
+
+                  iv(pg,:@condition)
+
+                end.select do |c|
+
+                  iv(c,:@variable_valid) &&
+                  iv(c,:@variable_id)==v
 
                 end
 
-                return true
+                ck(
+                  conds.size==1 && !h[v],
+                  'native death condition'
+                )
 
-          SRC
+                h[v]=[
+                  eid,
+                  iv(conds[0],:@variable_value),
+                  [],
+                  []
+                ]
 
-          NPC=<<'SRC'
-              when 'SL49_NPC_PREP'
+                extra+=1
 
-                @sl49_npc=SL49.npc_context(
-                  @event_id,
-                  @sl_attack_target,
-                  @parameters[1]
-                ) || false
+              end
 
-                @sl49_nhit=@sl49_npc ?
-                  SL49.npc_hit(@sl49_npc) :
-                  false
+              events.each do |eid,e|
 
-                return true
-          SRC
+                iv(e,:@pages).each do |pg|
 
-          def patch_sources(src)
+                  c=iv(pg,:@condition)
+
+                  v=iv(c,:@variable_id)
+
+                  r=h[v]
+
+                  next unless r &&
+                    iv(c,:@variable_valid)
+
+                  n=iv(c,:@variable_value)
+
+                  if eid==r[0]
+
+                    phase+=1 if n!=r[1]
+
+                    r[2]<<n
+
+                  else
+
+                    other+=1
+
+                    r[3]<<n
+
+                  end
+
+                end
+
+              end
+
+              h.each_value do |r|
+
+                r[2].uniq!
+                r[3].uniq!
+
+                ck(
+                  r[2].include?(r[1]),
+                  'missing death threshold'
+                )
+
+              end
+
+              bindings[mid]=h unless h.empty?
+
+            end
+
+            ck(
+              [count,extra,other,phase]==[
+                438,3,10,7
+              ],
+              "HP audit #{[count,extra,other,phase].inspect}"
+            )
+
+            puts "PASS HP definitions #{count+extra}"
+            puts "PASS phase conditions #{phase}"
+            puts "PASS external conditions #{other}"
+
+            # Independent per-map and per-event HP.
+
+            src[8]=replace(
+              src[8],
+              '[]',
+              HP.sub(
+                /\n  def \[\]=.*\z/m,
+                ''
+              )
+            )
+
+            src[8]=replace(
+              src[8],
+              '[]=',
+              HP[HP.index('  def []=')..-1]
+            )
+
+            # Bind HP and preload monster data before
+            # constructing map events.
+
+            src[21]=one(
+              src[21],
+              "    @map_id = map_id\n",
+              "    @map_id = map_id\n"+
+              "    $game_variables.sl516_enter_hp(map_id)\n"+
+              "    SL49.stats(map_id,0)\n"
+            )
+
+            # Reuse authoritative L1J combat inputs.
 
             s=src[71]
 
-            s=replace_method(
-              s,'self.weapon',WEAPON
+            s=one(
+              s,
+              "module SL49\n",
+              "module SL49\n"+
+              "  HP_BINDINGS=#{bindings.inspect}\n"
             )
 
-            s=replace_method(
-              s,'self.dex',RAW_STATS
+            pc=body(s,'self.pc_attack')
+
+            a=pc.index(
+              '    st,dx=combat_stats(a)'
             )
 
-            s=replace_method(
-              s,'self.pc_attack',PC
+            b=pc.index(
+              '    die=roll(20)',a
             )
+
+            ck(a&&b,'PC hit input')
+
+            pc=pc[0...a]+
+              "    terms=attack_terms(a,w)\n"+
+              "    hit=terms[0]\n"+
+              pc[b..-1]
+
+            pattern=
+              /physical_damage\(\s*a,w,t,s\[:dr\],false\s*\)/
+
+            ck(
+              pc.scan(pattern).size==1,
+              'physical damage call'
+            )
+
+            pc=pc.sub(
+              pattern,
+              'physical_damage(a,w,t,s[:dr],false,terms)'
+            )
+
+            s=replace(
+              s,'self.pc_attack',pc
+            )
+
+            s=replace(
+              s,'self.physical_damage',TERMS
+            )
+
+            s=replace(
+              s,'self.apply_damage',APPLY
+            )
+
+            # Do not execute obsolete special-weapon
+            # calculations within L1J physical attacks.
 
             s=one(
               s,
-              'result = @sl49_active ? !@sl49_damage.nil? : $game_variables[334] >= $game_variables[335]',
-              'result = @sl49_active && !@sl49_damage.nil?'
-            )
-
-            s=one(
-              s,
-              'result = @sl49_npc ? @sl49_nhit : $game_variables[336] >= $game_variables[337]',
-              'result = !!(@sl49_npc && @sl49_nhit)'
-            )
-
-            s=one(
-              s,
-              '$game_variables[26]=SL49.npc_damage(@sl49_npc) if @sl49_npc',
-              '$game_variables[26]=@sl49_npc ? SL49.npc_damage(@sl49_npc) : 0'
-            )
-
-            s=one(
-              s,
-              "  def command_117\n",
-              "  def command_117\n    return true if @sl49_pc_context && @parameters[0]==62\n"
-            )
-
-            s=one(
-              s,
-              '@child_interpreter.instance_variable_set(:@sl_attack_target, @sl_attack_target)',
-              "@child_interpreter.instance_variable_set(:@sl_attack_target, @sl_attack_target)\n      @child_interpreter.instance_variable_set(:@sl49_pc_context, @sl49_pc_context)"
+              'return true if @sl49_pc_context && @parameters[0]==62',
+              'return true if @sl49_pc_context && [62,78].include?(@parameters[0])'
             )
 
             src[71]=s
 
-            s=src[75]
-
-            a=s.index(
-              "    when 'SL49_PC_PREP'\n"
-            )
-
-            b=s.index(
-              "    when 'SL49_NPC_PREP'\n",a
-            )
-
-            c=s.index(
-              "    end\n    # script",b
-            )
-
-            ck(a&&b&&c,'combat dispatch')
-
-            src[75]=s[0...a]+PREP+NPC+s[c..-1]
+            # Preserve original global monster reset
+            # events without merging map HP states.
 
             s=src[72]
 
-            s=one(
-              s,
-              'return true if @sl49_active && @parameters[-1]==:sl49_pc_legacy',
-              'return true if @parameters[-1]==:sl49_pc_legacy'
-            )
+            anchor=
+              "    # \uC77C\uAD04 \uC870\uC791\uC744 \uC704\uD574\uC11C \uB8E8\uD504\n"+
+              "    slv117_hpvar"
+
+            reset=<<'SRC'
+              if @parameters[2]==0 &&
+                @parameters[3]==0 &&
+                [64,417,802].any?{|id|$data_common_events[id] && @list.equal?($data_common_events[id].list)}
+
+                $game_variables.sl516_external_reset(
+                  @parameters[0],
+                  @parameters[1],
+                  value
+                )
+
+              end
+
+          SRC
+
+            reset=reset.lines.map do |l|
+              '  '+l
+            end.join
 
             s=one(
               s,
-              'return true if @sl49_npc && @parameters[-1]==:sl49_npc_legacy',
-              'return true if @parameters[-1]==:sl49_npc_legacy'
-            )
-
-            s=one(
-              s,
-              '  def command_122',
-              "  def command_122\n    if @sl49_pc_context && @sl49_pc_context[0]==@map_id\n      v=@sl49_pc_context[2]\n      return true if @parameters[0]==v && @parameters[1]==v\n    end"
+              anchor,
+              reset+anchor
             )
 
             src[72]=s
 
-            src[69]=one(
-              src[69],
-              "    @sl49_active = false\n",
-              "    @sl49_active = false\n    @sl49_pc_context = nil\n    @sl49_nhit = false\n"
-            )
+            # DPS: small and large, mean damage only.
+            # Recalculate only when combat terms or
+            # attack speed have changed.
 
             s=src[78]
 
-            i=s.index(
-              "    bow=w[6]=='bow'",
-              s.index('  def calculated_dps(a)')
+            m=body(
+              s,'calculated_dps'
             )
 
-            j=s.index(
-              '    speed=SLV229::Speed',i
+            m=one(
+              m,
+              "    mean=SL49.physical_damage(a,w,['small',0,0],0,true)\n",
+              "    terms=SL49.attack_terms(a,w)\n"
             )
 
-            ck(i&&j,'DPS calculation')
+            dps=<<'SRC'
+              fps=speed.fps
 
-            src[78]=s[0...i]+
-              "    mean=SL49.physical_damage(a,w,['small',0,0],0,true)\n\n"+
-              s[j..-1]
+              @sl516_dps||={}
 
-            src
+              key=[
+                a,w,terms,frames,fps
+              ]
+
+              old=@sl516_dps[a.id]
+
+              return old[1] if
+                old && old[0]==key
+
+              value=['small','large'].map do |size|
+
+                SL49.physical_damage(
+                  a,
+                  w,
+                  [size,0,0],
+                  0,
+                  true,
+                  terms
+                )*fps/frames.to_f
+
+              end
+
+              @sl516_dps[a.id]=[
+                key,value
+              ]
+
+              value
+          SRC
+
+            dps=dps.lines.map do |l|
+              '  '+l
+            end.join.chomp
+
+            m=one(
+              m,
+              '    mean*speed.fps/frames.to_f',
+              dps
+            )
+
+            s=replace(
+              s,'calculated_dps',m
+            )
+
+            s=one(
+              s,
+              "dps.nil? ? 'DPS --' : sprintf('DPS %.1f',dps)",
+              "dps.nil? ? 'DPS --/--' : sprintf('DPS %.1f/%.1f',dps[0],dps[1])"
+            )
+
+            src[78]=s
+
+            # Move the existing marker creation into
+            # map initialization. Preserve every pixel.
+
+            s=src[97]
+
+            init=body(s,'initialize')
+
+            upd=body(s,'update')
+
+            start=upd.index(
+              "      unless @sl515_marker\n"
+            )
+
+            stop=upd.index(
+              "      @sl515_marker.x=sp.x",
+              start
+            )
+
+            ck(
+              start&&stop,
+              'marker creation'
+            )
+
+            block=upd[start...stop]
+
+            ls=block.lines
+
+            ck(
+              ls.first.strip=='unless @sl515_marker' &&
+              ls.last.strip=='end',
+              'marker block'
+            )
+
+            create=ls[1...-1].map do |l|
+
+              l.sub(/^    /,'')
+
+            end.join
+
+            create+=
+              "    @sl515_marker.visible=false\n"
+
+            init=one(
+              init,
+              "    @character_sprites = []\n",
+              "    @character_sprites = []\n"+
+              "    @sl515_event_sprites={}\n"
+            )
+
+            init=one(
+              init,
+              "      @character_sprites.push(sprite)\n",
+              "      @character_sprites.push(sprite)\n"+
+              "      @sl515_event_sprites[i]=sprite\n"
+            )
+
+            init=one(
+              init,
+              "    @viewport3.z = 5000\n",
+              "    @viewport3.z = 5000\n"+
+              create
+            )
+
+            upd=one(
+              upd,block,''
+            )
+
+            upd=one(
+              upd,
+              '@character_sprites.find{|x|x.character.equal?(sl515_target)}',
+              '@sl515_event_sprites[sl515_target.id]'
+            )
+
+            src[97]=replace(
+              replace(
+                s,'initialize',init
+              ),
+              'update',upd
+            )
 
           end
 
           path=ARGV.fetch(0)
 
-          rows=Marshal.load(File.binread(path))
+          data=ARGV.fetch(1)
+
+          rows=rx(path)
 
           ck(rows.size==137,'script count')
 
-          before=rows.map{|r|Marshal.dump(r)}
+          before=rows.map do |r|
+            Marshal.dump(r)
+          end
 
           raw=rows.map do |r|
             Zlib::Inflate.inflate(r[2])
           end
 
           src=raw.map do |s|
-            s.dup.force_encoding('UTF-8').gsub("\r\n","\n")
+
+            s.dup.force_encoding(
+              'UTF-8'
+            ).gsub("\r\n","\n")
+
           end
 
           old=src.map(&:dup)
-
-          ck(
-            Digest::SHA256.hexdigest(raw[69])==
-            'f65e709314bc974e2bce04ef0d3f52cb9eaa80cd3b0397ea91bea322d5be8916',
-            'Interpreter source 69'
-          )
-
-          ck(
-            Digest::SHA256.hexdigest(raw[72])==
-            '856734df5cad5b328da02fea4ce67e5b1dc2b5219d9e8c4e906a8ffeb8b88e69',
-            'Interpreter source 72'
-          )
-
-          ck(
-            Digest::SHA256.hexdigest(raw[75])==
-            '20b680c5fcef5d6b4b088e4387f916db6352519fae05072f1e1660607618d4bd',
-            'Interpreter source 75'
-          )
 
           ck(
             src[71].include?('def self.regen_tick'),
@@ -642,21 +1127,33 @@ jobs:
           )
 
           ck(
+            src[71].include?('def self.combat_stats'),
+            'V5.16 combat inputs missing'
+          )
+
+          ck(
+            src[75].include?('@sl49_pc_context=nil'),
+            'V5.16 single-application dispatcher missing'
+          )
+
+          ck(
             src[27].include?(
               'commands=[prep.dup,t.list.last.dup,done.dup,t.list.last.dup]'
             ),
-            'existing direct attack path'
+            'existing ranged attack path missing'
           )
 
-          patch_sources(src)
+          patch(src,data)
 
           changed=src.each_index.select do |i|
+
             src[i]!=old[i]
+
           end
 
           ck(
-            changed==[69,71,72,75,78],
-            "changed #{changed.inspect}"
+            changed==[8,21,71,72,78,97],
+            "scripts #{changed.inspect}"
           )
 
           changed.each do |i|
@@ -665,66 +1162,66 @@ jobs:
               src[i]
             )
 
-            text=raw[i].include?("\r\n") ?
+            t=raw[i].include?("\r\n") ?
               src[i].gsub("\n","\r\n") :
               src[i]
 
-            rows[i][2]=Zlib::Deflate.deflate(text.b)
+            rows[i][2]=Zlib::Deflate.deflate(t.b)
 
           end
 
-          [
-            'self.npc_context',
-            'self.apply_damage',
-            'self.npc_hit',
-            'self.npc_damage',
-            'self.regen_tick',
-            'self.base_bonus',
-            'self.origin'
+          %w[
+            self.npc_context
+            self.npc_hit
+            self.npc_damage
+            self.combat_stats
+            self.base_bonus
+            self.weapon
+            self.origin
+            self.regen_tick
           ].each do |n|
 
             ck(
-              body(src[71],n)==body(old[71],n),
-              "unexpected change: #{n}"
+              body(old[71],n)==body(src[71],n),
+              "unexpected change #{n}"
             )
 
           end
+
+          ck(
+            body(old[97],'dispose')==
+            body(src[97],'dispose'),
+            'marker disposal changed'
+          )
+
+          ck(
+            !body(src[97],'update').include?(
+              '@sl515_marker.bitmap.fill_rect'
+            ),
+            'runtime marker generation remains'
+          )
+
+          ck(
+            body(src[97],'initialize').include?(
+              '@sl515_marker.bitmap.fill_rect'
+            ),
+            'preloaded marker missing'
+          )
+
+          ck(
+            !body(src[71],'self.physical_damage').include?(
+              'base_options'
+            ),
+            'old damage enumeration remains'
+          )
 
           ck(
             rows.each_index.select do |i|
+
               Marshal.dump(rows[i])!=before[i]
-            end==[69,71,72,75,78],
-            'exact script scope'
-          )
 
-          pc=body(src[71],'self.pc_attack')
-          pd=body(src[71],'self.physical_damage')
-          dps=body(src[78],'calculated_dps')
-
-          [pc,pd,dps].each do |s|
-
-            ck(
-              s !~ /\ba\.(str|dex|atk)\b/,
-              'legacy actor calculation'
-            )
-
-            ck(
-              s !~ /\$game_variables\[(168|619|897|919|961)\]/,
-              'legacy computed stat or damage'
-            )
-
-          end
-
-          ck(
-            pc.include?('physical_damage(') &&
-            dps.include?('SL49.physical_damage('),
-            'DPS and combat not unified'
-          )
-
-          ck(
-            !src[75].include?('$game_variables[335]') &&
-            !src[75].include?('$game_variables[336]'),
-            'legacy combat fallback remains'
+            end==changed,
+            'script change scope'
           )
 
           out=Marshal.dump(rows)
@@ -737,16 +1234,351 @@ jobs:
           File.binwrite(path,out)
 
           puts "PASS scripts #{changed.inspect}"
-          puts 'PASS raw STR and DEX inputs'
-          puts 'PASS L1J weapon records only'
-          puts 'PASS one shared physical damage calculation'
-          puts 'PASS legacy physical fallback disconnected'
-          puts 'PASS NPC formulas and regeneration preserved'
+          puts 'PASS independent monster HP'
+          puts 'PASS direct physical damage'
+          puts 'PASS small and large DPS'
+          puts 'PASS cached combat terms'
+          puts 'PASS marker initialized before targeting'
+          puts 'PASS original NPC formulas and regeneration'
           RUBY
 
           ruby -c /tmp/sl516/patch.rb
 
           ruby /tmp/sl516/patch.rb \
+            site/knight/gameasync/Data/Scripts.rxdata \
+            site/knight/gameasync/Data
+
+      - name: Verify independent HP and damage means
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl516/test.rb <<'RUBY'
+          # encoding: UTF-8
+
+          require 'zlib'
+
+          def ck(v,m)
+            raise m unless v
+          end
+
+          rows=Marshal.load(
+            File.binread(ARGV.fetch(0))
+          )
+
+          src=rows.map do |r|
+
+            Zlib::Inflate.inflate(
+              r[2]
+            ).force_encoding(
+              'UTF-8'
+            ).gsub("\r\n","\n")
+
+          end
+
+          s=src[71]
+
+          eval(
+            s[s.index("module SL49\n")..-1]
+          )
+
+          eval(src[8])
+
+          module SLV541
+
+            def self.record_damage(*args)
+
+              ($records||=[])<<args
+
+            end
+
+          end
+
+          MapFixture=Struct.new(
+            :map_id,
+            :events,
+            :need_refresh
+          )
+
+          class EventFixture
+
+            attr_reader :refreshes
+
+            def initialize
+              @refreshes=0
+            end
+
+            def refresh
+              @refreshes+=1
+            end
+
+          end
+
+          $game_variables=Game_Variables.new
+
+          $game_variables[2004]=99999
+          $game_variables[2006]=99999
+
+          $game_variables.sl516_enter_hp(47)
+
+          ck(
+            $game_variables[2004]==0 &&
+            $game_variables[2006]==0,
+            'legacy damage contamination'
+          )
+
+          $game_map=MapFixture.new(
+            47,
+            {
+              19=>EventFixture.new,
+              21=>EventFixture.new
+            },
+            false
+          )
+
+          [14,14,14,14].each do |d|
+
+            SL49.apply_damage(
+              47,19,2004,d
+            )
+
+          end
+
+          ck(
+            $game_variables[2004]==30,
+            'wolf accumulated damage'
+          )
+
+          ck(
+            $game_map.events[19].refreshes==1,
+            'wolf death refresh'
+          )
+
+          ck(
+            $records.size==3,
+            'damage after death'
+          )
+
+          ck(
+            $game_variables[2006]==0,
+            'eye HP independence'
+          )
+
+          ck(
+            !$game_map.need_refresh,
+            'unnecessary full map refresh'
+          )
+
+          $game_variables[2004]=0
+
+          ck(
+            $game_variables[2004]==0,
+            'native respawn'
+          )
+
+          $game_variables[2004]+=13
+
+          ck(
+            $game_variables[2004]==13,
+            'native magic damage interface'
+          )
+
+          $game_variables=Marshal.load(
+            Marshal.dump($game_variables)
+          )
+
+          $game_variables.sl516_enter_hp(47)
+
+          ck(
+            $game_variables[2004]==13,
+            'HP save restore'
+          )
+
+          count=0
+
+          SL49::HP_BINDINGS.each do |mid,rs|
+
+            $game_variables.sl516_enter_hp(mid)
+
+            rs.each do |var,r|
+
+              $game_variables[var]=0
+
+              hit=$game_variables.sl516_hit(
+                mid,r[0],var,1
+              )
+
+              ck(
+                hit[0]==0 &&
+                hit[1]==1,
+                "HP #{mid}/#{r[0]}"
+              )
+
+              $game_variables[var]=0
+
+              count+=1
+
+            end
+
+          end
+
+          ck(
+            count==441,
+            'HP inventory'
+          )
+
+          seen={}
+
+          pairs=0
+
+          SL49::HP_BINDINGS.each do |mid,rs|
+
+            rs.each do |var,r|
+
+              if seen[var]
+
+                m2,r2=seen[var]
+
+                $game_variables.sl516_enter_hp(m2)
+
+                $game_variables[var]=1
+
+                $game_variables.sl516_enter_hp(mid)
+
+                $game_variables[var]=0
+
+                ck(
+                  $game_variables[var]==0,
+                  'map B HP'
+                )
+
+                $game_variables.sl516_enter_hp(m2)
+
+                ck(
+                  $game_variables[var]==1,
+                  'map A HP'
+                )
+
+                pairs+=1
+
+              end
+
+              seen[var]=[mid,r]
+
+            end
+
+          end
+
+          ck(
+            pairs==63,
+            'cross-map variable inventory'
+          )
+
+          n=0
+
+          SL49::WEAPON_IDS.values.uniq.each do |w|
+
+            ['small','large'].each do |size|
+
+              (-10..20).each do |fixed|
+
+                (-10..20).each do |extra|
+
+                  terms=[0,fixed,extra]
+
+                  max=w[size=='large' ? 2 : 1]
+
+                  p=w[7]/100.0
+
+                  expected=if w[0]==0
+
+                    1.2
+
+                  elsif w[6]=='bow'
+
+                    k=size=='large' ? 5 : 6
+
+                    (1..k).sum do |x|
+
+                      [x+fixed+extra,0].max
+
+                    end.to_f/k
+
+                  else
+
+                    base=max>0 ?
+                      (1..max).to_a :
+                      [0]
+
+                    base.sum do |x|
+
+                      normal=[
+                        x+fixed+extra,0
+                      ].max
+
+                      case w[6]
+
+                      when 'claw'
+
+                        normal*(1-p)+[
+                          max+fixed+extra,0
+                        ].max*p
+
+                      when 'edoryu'
+
+                        normal*(1-p)+[
+                          (x+fixed)*2+extra,0
+                        ].max*p
+
+                      else
+
+                        normal
+
+                      end
+
+                    end.to_f/base.size
+
+                  end
+
+                  actual=SL49.physical_damage(
+                    nil,
+                    w,
+                    [size,0,0],
+                    0,
+                    true,
+                    terms
+                  )
+
+                  ck(
+                    (actual-expected).abs<1e-8,
+                    "DPS mean #{w.inspect} #{size}"
+                  )
+
+                  n+=1
+
+                end
+
+              end
+
+            end
+
+          end
+
+          ck(
+            n==438216,
+            'mean test inventory'
+          )
+
+          puts "PASS HP entries #{count}"
+          puts "PASS cross-map isolation #{pairs}"
+          puts 'PASS wolf requires three 14-damage hits'
+          puts 'PASS no damage applied after death'
+          puts 'PASS native reset and magic interface'
+          puts 'PASS HP serialization'
+          puts "PASS mean comparisons #{n}"
+          RUBY
+
+          ruby /tmp/sl516/test.rb \
             site/knight/gameasync/Data/Scripts.rxdata
 
       - name: Refresh script hash and verify exact scope
@@ -762,18 +1594,24 @@ jobs:
           game=root/'knight'
 
           script=game/'gameasync/Data/Scripts.rxdata'
+
           mapper=game/'gameasync/mapping.js'
+
           page=game/'index.html'
 
           before=json.loads(
               Path('/tmp/sl516/before.json').read_text()
           )
 
-          old=Path('/tmp/sl516/old-md5').read_text()
+          old=Path(
+              '/tmp/sl516/old-md5'
+          ).read_text()
 
           def digest(p,kind='sha256'):
               with p.open('rb') as f:
-                  return hashlib.file_digest(f,kind).hexdigest()
+                  return hashlib.file_digest(
+                      f,kind
+                  ).hexdigest()
 
           def rel(p):
               return p.relative_to(root).as_posix()
@@ -789,7 +1627,9 @@ jobs:
 
           assert mapping.count(a)==1
 
-          mapper.write_bytes(mapping.replace(a,b,1))
+          mapper.write_bytes(
+              mapping.replace(a,b,1)
+          )
 
           previous=before[rel(mapper)][:16]
 
@@ -829,17 +1669,17 @@ jobs:
               actual^expected
           )
 
-          assert len(after)==6252
-
           assert len(actual)==3
 
-          print('PASS exactly 3 files changed')
+          assert len(after)==6252
+
+          print('PASS exactly 3 changed files')
 
           for n in sorted(actual):
               print('CHANGED',n)
 
           print('PASS all other 6249 files preserved')
-          print('PASS maps, HP, AC, items, motion, engine and saves preserved')
+          print('PASS maps, motion, items, AC, drops and engine unchanged')
           PYTHON
 
           node --check site/knight/gameasync/mapping.js
