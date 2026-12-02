@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.15 | Companion Separation and Ground Alignment
+name: build-slknight-web.yml | V5.16 | Companion Separation and Ground Alignment
 
 "on":
   workflow_dispatch:
@@ -22,26 +22,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - name: Locate exact last deployed V5.15
+      - name: Find last successful V5.16 deployment
         id: base
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha=51f3349c4d9fcf2930e3dcca36974376d4c1e931
-          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/build-slknight-web.yml/runs" -f head_sha="$sha" -f status=success -F per_page=20 > /tmp/sl515-runs.json
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/build-slknight-web.yml/runs" -f branch=main -f status=success -F per_page=20 > /tmp/sl516-runs.json
           python3 - <<'PYTHON'
           import json,os
-          sha='51f3349c4d9fcf2930e3dcca36974376d4c1e931'
-          runs=[r for r in json.load(open('/tmp/sl515-runs.json'))['workflow_runs'] if r['head_sha']==sha and r['conclusion']=='success' and r['path'].split('@')[0]=='.github/workflows/build-slknight-web.yml']
-          assert runs,'Exact V5.15 deployment unavailable'
-          run=max(runs,key=lambda r:r['run_number'])
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write(f"run_id={run['id']}\n")
-          print('PASS exact deployed V5.15 source',run['id'])
+          runs=[r for r in json.load(open('/tmp/sl516-runs.json'))['workflow_runs'] if r['conclusion']=='success' and r['path'].split('@')[0]=='.github/workflows/build-slknight-web.yml' and r['id']!=int(os.environ['GITHUB_RUN_ID'])]
+          assert runs,'No previous successful run'
+          r=max(runs,key=lambda x:x['run_number'])
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write(f"run_id={r['id']}\n")
+          print('Baseline run:',r['id'],r['head_sha'])
           PYTHON
 
-      - name: Restore existing V5.15 deployment without regenerating assets
+      - name: Restore existing deployment without rebuilding engine or assets
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
@@ -50,268 +48,1064 @@ jobs:
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify existing deployment
+      - name: Verify V5.16 target-lock baseline
         shell: bash
         run: |
           set -euo pipefail
           test -s baseline/artifact.tar
-          mkdir -p site /tmp/sl515
+          mkdir -p site /tmp/sl516
           tar -xf baseline/artifact.tar -C site
-          rm -rf baseline
           python3 - <<'PYTHON'
           from pathlib import Path
           import hashlib,json
           root=Path('site')
           files={p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file()}
           assert len(files)==6252,len(files)
-          assert (root/'knight/js/sl-assets-v229r115.js').read_text('utf8').count("var version='V5.15';")==1
+          assert (root/'knight/js/sl-assets-v229r115.js').read_text('utf8').count("var version='V5.16';")==1,'Wrong baseline version'
           assert files['knight/js/drive.js']=='f067948f17c115bc78aaea04a3bd83f14ad8b5b325c528e56f273a2c13bce502'
-          script=root/'knight/gameasync/Data/Scripts.rxdata'
-          old=hashlib.md5(script.read_bytes()).hexdigest()
-          assert (root/'knight/gameasync/mapping.js').read_text('utf8').count('Data/Scripts.rxdata?h='+old)==1
-          Path('/tmp/sl515/before.json').write_text(json.dumps(files),'utf8')
-          Path('/tmp/sl515/old-md5').write_text(old,'ascii')
-          print('PASS exact original file inventory')
-          PYTHON
-
-      - name: Capture exact small source audit
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import zipfile
-          data=Path('site/knight/gameasync/Data')
+          data=root/'knight/gameasync/Data'
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-          paths=[data/'Scripts.rxdata',data/(pre+'CommonEvents.rxdata'),data/(pre+'MonsterStats.rxdata')]+sorted(data.glob(pre+'Map[0-9][0-9][0-9].rxdata'))
-          assert all(p.is_file() for p in paths)
-          dst=Path('/tmp/sl515/combat-source.zip')
-          with zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-              for p in paths:z.write(p,p.name)
-          assert dst.stat().st_size<400*1024**2,'source audit exceeds permitted size'
-          print('AUDIT original runtime files',len(paths),'bytes',dst.stat().st_size)
+          names=['Scripts.rxdata',pre+'CommonEvents.rxdata']
+          md5={n:hashlib.md5((data/n).read_bytes()).hexdigest() for n in names}
+          mapping=(root/'knight/gameasync/mapping.js').read_bytes()
+          for n,h in md5.items():assert mapping.count(('Data/'+n+'?h='+h).encode())==1,n
+          Path('/tmp/sl516/before.json').write_text(json.dumps(files))
+          Path('/tmp/sl516/md5.json').write_text(json.dumps(md5))
           PYTHON
 
-      - name: Validate actual PC motion and apply only direct player attack
+      - name: Replace physical combat and natural recovery calculations
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/sl515/patch.rb <<'RUBY'
+          cat > /tmp/sl516/core.rb <<'CALC'
+          # SLKnight V5.16 calculation core -- standalone, not an installed game patch.
+          # Physical and HP regeneration arithmetic: L1J-TW 3.80c.
+          # MP: existing approved WIS / blue-potion policy; 3.80c full MP source unverified.
+          # All modifiers are named inputs, supplied once by the game adapter.
+          module SL516Calc
+            STR_HIT = [-2]*8 + [-1,-1,0,0,1,1,2,2,3,3,4,4,5,5,5,6,6,6] + (7..17).to_a.map{|n| [n,n,n]}.flatten
+            DEX_HIT = [-2]*6 + [-1,-1,0,0,1,1,2,2,3,3,4,4] + (5..19).to_a + [19,19] + (20..27).to_a.map{|n| [n,n,n]}.flatten + [28]
+            HP_SECONDS = [30,25,20,16,14,12,11,10,9,3,2]
+            MP_POINTS = 64
+
+            def self.stat(n)
+              raise ArgumentError, 'invalid stat' unless n.is_a?(Integer) && n.between?(1,127)
+              n
+            end
+
+            def self.roll(rng, n)
+              raise ArgumentError, 'invalid dice' unless n.is_a?(Integer) && n>0
+              rng.__send__(:rand, n)+1
+            end
+
+            def self.str_damage(s)
+              s=stat(s)
+              value=-6
+              (1..s).each do |n|
+                value+=1 if (n<=22 && n%2==1) || (n>=23 && n<=28 && n%3==2) || (n>=29 && n<=32 && n%2==1) || (n==33 || n==34) || (n>=35 && n%4==1)
+              end
+              value
+            end
+
+            def self.dex_damage(s)
+              s=stat(s)
+              return 0 if s<=14
+              return s-14 if s<=18
+              return 4 if s<=20
+              return 5 if s<=23
+              value=5
+              (24..s).each{|n| value+=1 if (n<=35 && n%3==1) || (n>=36 && n%4==1)}
+              value
+            end
+
+            # hit_bonus includes class, initial stats, armor and applicable buffs only.
+            # The weapon hit bonus and enchantment are separate; no legacy total attack.
+            def self.pc_hit(a,w,m,rng)
+              str=stat(a.fetch(:str)); dex=stat(a.fetch(:dex))
+              hit=a.fetch(:level)+STR_HIT[[str,59].min-1]+DEX_HIT[[dex,60].min-1]+w.fetch(:hit)+w.fetch(:enchant)/2+a.fetch(:hit_bonus)-a.fetch(:weight_hit_penalty)
+              die=roll(rng,20)+hit-10-m.fetch(:dodge)+m.fetch(:reverse_dodge)
+              return false if die<=hit-9
+              return true if die>=hit+10
+              die>10-m.fetch(:ac)
+            end
+
+            def self.material_damage(material,blessed,undead,holy,rng)
+              dmg=0
+              if [14,17,22].include?(material) && [1,3,5].include?(undead)
+                dmg+=roll(rng,20)
+              elsif [17,22].include?(material) && undead==2
+                dmg+=roll(rng,3)
+              end
+              dmg+=roll(rng,4) if blessed && [1,2,3].include?(undead)
+              dmg+=holy if [1,3].include?(undead)
+              dmg
+            end
+
+            # This is damage after a successful hit, not an HP mutation.
+            # In a bow attack, ammo contributes its own size-based damage, not bow base damage.
+            def self.pc_damage(a,w,m,ammo,rng)
+              kind=w.fetch(:kind)
+              return [(rng.__send__(:rand, 5)+4)/4+a.fetch(:extra_skill_damage)-m.fetch(:dr),0].max if kind==:bare
+              large=m.fetch(:size)==:large
+              raise ArgumentError, 'invalid monster size' unless large || m.fetch(:size)==:small
+              undead=m.fetch(:undead)
+
+              if kind==:bow
+                raise ArgumentError, 'arrow missing' unless ammo
+                n=ammo.fetch(large ? :large : :small)
+                n/=2 if m.fetch(:hard)
+                base=w.fetch(:extra)+w.fetch(:enchant)+material_damage(ammo.fetch(:material),ammo.fetch(:blessed),undead,0,rng)+w.fetch(:elemental_damage)
+                dmg=base+dex_damage(a.fetch(:dex))+a.fetch(:damage_bonus)
+                dmg+=roll(rng,n) if n>0
+              else
+                max=w.fetch(large ? :large : :small)
+                base=max>0 ? roll(rng,max) : 0
+                base=max if kind==:claw && roll(rng,100)<=w.fetch(:proc_chance)
+                base+=w.fetch(:extra)+w.fetch(:enchant)
+                base+=material_damage(w.fetch(:material),w.fetch(:blessed),undead,w.fetch(:holy_damage),rng)
+                base*=2 if kind==:dual && roll(rng,100)<=w.fetch(:proc_chance)
+                base+=w.fetch(:elemental_damage)
+                base*=2 if [:claw,:dual].include?(kind) && a.fetch(:double_break) && roll(rng,100)<=33
+                dmg=base+str_damage(a.fetch(:str))+a.fetch(:damage_bonus)
+                # Skill-specific damage, if supported, is calculated separately by the adapter.
+              end
+
+              [dmg+a.fetch(:extra_skill_damage)-m.fetch(:dr),0].max.to_i
+            end
+
+            # An attack outcome is returned exactly once; caller owns ammo and HP application.
+            def self.pc_attack(a,w,m,ammo,rng)
+              return {:attempted=>false,:hit=>false,:damage=>0,:consume_arrow=>false} if w.fetch(:kind)==:bow && !ammo
+              hit=pc_hit(a,w,m,rng)
+              dmg=hit ? pc_damage(a,w,m,ammo,rng) : 0
+              {:attempted=>true,:hit=>hit && dmg>0,:damage=>dmg,:consume_arrow=>w.fetch(:kind)==:bow}
+            end
+
+            def self.npc_hit(m,a,rng)
+              hit=m.fetch(:level)+m.fetch(:hit_bonus)
+              die=roll(rng,20)+hit-1-a.fetch(:dodge)+a.fetch(:reverse_dodge)
+              ac=a.fetch(:ac)
+              defense=ac>=0 ? 10-ac : 10+roll(rng,-ac)
+              landed=die>hit && (die>=hit+19 || die>defense)
+              return false unless landed
+              return roll(rng,100)>a.fetch(:er) if m.fetch(:range)>=10 && m.fetch(:distance)>=2
+              true
+            end
+
+            def self.npc_damage(m,a,rng)
+              lv=m.fetch(:level)
+              dmg=roll(rng,lv)+m.fetch(:str)/2+(lv<10 ? 10 : 0)+m.fetch(:damage_bonus)
+              dmg*=1.1 if m.fetch(:night_undead)
+              dmg=dmg*m.fetch(:leverage)/10.0
+              dmg-=rng.__send__(:rand, a.fetch(:ac_defense_max)+1)
+              dmg/=2.0 if m.fetch(:weapon_broken)
+              dmg-=a.fetch(:dr)
+              [dmg.to_i,0].max
+            end
+
+            # HP target points; idle 4, moving 2, attacking 1 points per second.
+            def self.hp_points(level,knight)
+              raise ArgumentError, 'invalid level' unless level.is_a?(Integer) && level>=1
+              HP_SECONDS[knight && level>=30 ? 10 : [level,10].min-1]*4
+            end
+
+            def self.hp_amount(level,con,original_hpr,equip_hpr,buff_hpr,blocked,rng)
+              stat(con)
+              max=level>11 && con>=14 ? [con-12,14].min : 1
+              return [equip_hpr,0].min if blocked
+              roll(rng,max)+original_hpr+equip_hpr+buff_hpr
+            end
+
+            # Approved base MPR and blue potion rule; no private-server extra WIS term.
+            def self.mp_amount(wis,original_mpr,equip_mpr,buff_mpr,blue,blocked)
+              stat(wis)
+              return [equip_mpr,0].min if blocked
+              base=wis>=17 ? 3 : (wis>=15 ? 2 : 1)
+              base+= [wis-10,1].max if blue
+              base+original_mpr+equip_mpr+buff_mpr
+            end
+
+            # One scheduler invocation per second. Dead actors never regenerate.
+            # Caller passes persistent points for each actor, not a shared global counter.
+            def self.regen_second(points,required,state,current,maximum,amount,dead,min_hp)
+              return [points,current,false] if dead
+              raise ArgumentError,'invalid state' unless [1,2,4].include?(state)
+              p=points+state
+              return [p,current,false] if p<required
+              [0,[[current+amount,min_hp].max,maximum].min,true]
+            end
+          end
+          CALC
+
+          cat > /tmp/sl516/adapter.rb <<'ADAPTER'
+            def self.sl516_stat(mid,eid)
+              @sl516_stats ||= load_data(SL516_STATS_PATH)
+              s=@sl516_stats[[mid,eid]]
+              raise "SL516 missing monster stats #{mid}/#{eid}" unless s
+              t=s[:sl49_traits];raise 'SL516 monster traits' unless t && t.size>=4
+              lv=t[4] || SLV541::DATA[mid][eid][7]
+
+              {:size=>t[0].to_s.downcase.to_sym,:undead=>t[1].to_i,:hard=>t[2]==true||t[2].to_i>0,
+               :range=>t[3].to_i,:level=>lv.to_i,:str=>s[:str].to_i,:ac=>s[:ac].to_i,:dr=>s[:dr].to_i,
+               :dodge=>s[:dodge].to_i,:reverse_dodge=>s[:ndodge].to_i,:hit_bonus=>s[:hitup].to_i,
+               :damage_bonus=>s[:dmgup].to_i,:leverage=>10,:night_undead=>false,:weapon_broken=>false}
+            end
+
+            def self.sl516_actor_class(a)
+              s=[a.instance_variable_get(:@sl43_form),a.instance_variable_get(:@sl43_type),a.instance_variable_get(:@sl417_base_graphic)].join(' ').downcase
+
+              return :darkelf if s =~ /dark.?elf|\uB2E4\uD06C\uC5D8\uD504|\uB2E4\uC5D8/
+              return :knight if s =~ /knight|\uAE30\uC0AC/
+              return :wizard if s =~ /wizard|mage|\uB9C8\uBC95\uC0AC|\uBC95\uC0AC/
+              return :elf if s =~ /elf|fairy|\uC694\uC815/
+
+              :other
+            end
+
+            def self.sl516_actor_stat(a,name,index)
+              v=a.respond_to?(name) ? a.send(name) : nil
+              return v if v.is_a?(Integer)&&v>0
+
+              stats=a.instance_variable_get(:@sl43_stats)
+              v=stats&&stats[index]
+
+              raise "SL516 missing actor #{name} #{a.id}" unless v.is_a?(Integer)&&v>0
+              v
+            end
+
+            def self.sl516_equips(a)
+              slots=(1..4).map{|i|"armor#{i}_id"}
+
+              a.instance_variables.each do |k|
+                n=k.to_s
+                slots<<n[1..-1] if n =~ /\A@armor\d+_id\z/
+              end
+
+              items=slots.uniq.map do |n|
+                id=a.respond_to?(n.to_sym) ? a.send(n.to_sym) : a.instance_variable_get(('@'+n).to_sym)
+                id&&id.to_i>0 ? $data_armors[id.to_i] : nil
+              end.compact
+
+              w=$data_weapons[a.weapon_id]
+              items<<w if w
+              items
+            end
+
+            # Prefer the installed named getter. Read explicit equipment modifiers only if absent.
+            def self.sl516_modifier(a,key)
+              if a.respond_to?(key)
+                v=a.send(key)
+                return v.to_i if v.is_a?(Numeric)
+              end
+
+              labels={
+                :hpr=>/HPR|\uD53C\uD2F1|HP\s*\uD68C\uBCF5/i,
+                :mpr=>/MPR|\uC5E0\uD2F1|MP\s*\uD68C\uBCF5/i,
+                :dr=>/DR|\uB370\uBBF8\uC9C0\s*\uB9AC\uB355\uC158|\uD53C\uD574\s*\uAC10\uC18C/i
+              }
+
+              return 0 unless labels[key]
+
+              sl516_equips(a).inject(0) do |sum,item|
+                v=item.respond_to?(key) ? item.send(key) : item.instance_variable_get(('@'+key.to_s).to_sym)
+
+                unless v.is_a?(Numeric)
+                  desc=item.respond_to?(:description) ? item.description.to_s : ''
+                  m=desc.match(/(?:#{labels[key].source})\s*[:=]?\s*([+-]?\d+)/i)
+                  v=m ? m[1].to_i : 0
+                end
+
+                sum+v.to_i
+              end
+            end
+
+            def self.sl516_named(a,k)
+              v=a.respond_to?(k) ? a.send(k) : a.instance_variable_get(('@'+k.to_s).to_sym)
+              v.is_a?(Numeric) ? v.to_i : 0
+            end
+
+            def self.sl516_material(v)
+              return v if v.is_a?(Integer)
+
+              {
+                'silver'=>14,
+                'mithril'=>17,
+                'oriharukon'=>22,
+                'orichalcum'=>22,
+                "\uC740"=>14,
+                "\uBBF8\uC2A4\uB9B4"=>17,
+                "\uC624\uB9AC\uD558\uB8E8\uCF58"=>22
+              }[v.to_s.downcase] || 0
+            end
+
+            def self.sl516_attack(a,mid,eid,w)
+              return 0 if !a || a.hp<=0
+
+              w=weapon(a) unless w
+              m=sl516_stat(mid,eid)
+
+              kind=w ? w[6].to_s : 'bare'
+              bow=kind=='bow'
+
+              return 0 if bow && $game_party.item_number(1006)<1
+
+              # The existing class/origin modifier is a pair [hit,damage], not a total attack stat.
+              bonus=base_bonus(a,bow)
+              raise 'SL516 bonus adapter' unless bonus.is_a?(Array)&&bonus.size>=2
+
+              st=sl516_actor_stat(a,:str,0)
+              dx=dex(a).to_i
+
+              actor={
+                :level=>a.level,
+                :str=>st,
+                :dex=>dx,
+                :hit_bonus=>bonus[0].to_i,
+                :damage_bonus=>bonus[1].to_i,
+                :weight_hit_penalty=>sl516_named(a,:weight_hit_penalty),
+                :double_break=>false,
+                :extra_skill_damage=>0
+              }
+
+              k=kind=='bow' ? :bow : (kind=='claw' ? :claw : (['dual','edoryu','dual_blade'].include?(kind) ? :dual : (w ? :sword : :bare)))
+
+              x,y,z=SL516_WEAPON_COLUMNS
+
+              weapon_info={
+                :kind=>k,
+                :small=>w ? w[x].to_i : 0,
+                :large=>w ? w[y].to_i : 0,
+                :hit=>w ? w[z].to_i : 0,
+                :extra=>w ? w[4].to_i : 0,
+                :material=>w ? sl516_material(w[5]) : 0,
+                :proc_chance=>w ? w[7].to_i : 0,
+                :enchant=>w ? w[8].to_i : 0,
+                :blessed=>false,
+                :holy_damage=>0,
+                :elemental_damage=>0
+              }
+
+              ammo=bow ? {:small=>6,:large=>5,:material=>0,:blessed=>false} : nil
+
+              @sl516_attack_frames||={}
+              @sl516_attack_frames[a.id]=Graphics.frame_count
+
+              result=SL516Calc.pc_attack(actor,weapon_info,m,ammo,self)
+
+              $game_party.lose_item(1006,1) if result[:consume_arrow]
+
+              result[:damage]
+            end
+
+            def self.sl516_attach_context(ctx,event_id,target)
+              values=ctx.is_a?(Hash) ? ctx.values : (ctx.is_a?(Array) ? ctx : [])
+              a=values.find{|v|v.respond_to?(:hp)&&v.respond_to?(:pdef)&&v.respond_to?(:id)}
+
+              if !a
+                a=target if target.respond_to?(:hp)&&target.respond_to?(:pdef)
+                id=target.is_a?(Array) ? target[0] : target
+                a=$game_actors[id] if !a&&id.is_a?(Integer)&&id>0
+              end
+
+              raise 'SL516 NPC target adapter' unless a
+
+              eid=event_id.respond_to?(:id) ? event_id.id : event_id.to_i
+              m=sl516_stat($game_map.map_id,eid)
+              e=$game_map.events[eid]
+
+              p=a.id==1 ? $game_player : sl516_actor_event(a)
+
+              m[:distance]=e&&p ? [(e.x-p.x).abs,(e.y-p.y).abs].max : 1
+
+              payload=[m,a]
+
+              if ctx.is_a?(Hash)
+                ctx[:sl516_context]=payload
+              elsif ctx.is_a?(Array)
+                ctx<<payload
+              else
+                raise 'SL516 unsupported NPC context'
+              end
+            end
+
+            def self.sl516_npc_inputs(ctx)
+              data=ctx.is_a?(Hash) ? ctx[:sl516_context] : ctx[-1]
+              m,a=data
+
+              ac=10-a.pdef.to_i
+              div={:knight=>2,:elf=>3,:darkelf=>3,:wizard=>5,:other=>3}[sl516_actor_class(a)]
+
+              [
+                m,
+                {
+                  :ac=>ac,
+                  :dr=>sl516_modifier(a,:dr),
+                  :ac_defense_max=>[0,10-ac].max/div,
+                  :dodge=>sl516_named(a,:dodge),
+                  :reverse_dodge=>sl516_named(a,:ndodge),
+                  :er=>sl516_named(a,:er)
+                }
+              ]
+            end
+
+            def self.sl516_npc_hit(ctx)
+              return false unless ctx
+
+              m,a=sl516_npc_inputs(ctx)
+              SL516Calc.npc_hit(m,a,self)
+            end
+
+            def self.sl516_npc_damage(ctx)
+              return 0 unless ctx
+
+              m,a=sl516_npc_inputs(ctx)
+              SL516Calc.npc_damage(m,a,self)
+            end
+
+            def self.sl516_actor_event(a)
+              return $game_player if a.id==1
+
+              $game_map.events.values.find do |e|
+                [:@sl43_actor_id,:@sl411_actor_id,:@sl_actor_id,:@actor_id].any?{|k|e.instance_variable_get(k)==a.id}
+              end
+            end
+
+            def self.sl516_regen_tick
+              return unless $game_party&&$game_map&&$game_player
+
+              now=Graphics.frame_count
+              fps=[Graphics.frame_rate.to_i,1].max
+
+              @sl516_regen||={}
+              @sl516_attack_frames||={}
+
+              if @sl516_regen_last && now<@sl516_regen_last
+                @sl516_regen={}
+                @sl516_attack_frames={}
+              end
+
+              return if @sl516_regen_last && now-@sl516_regen_last<fps
+
+              @sl516_regen_last=now
+
+              members=$game_party.actors.select{|a|a.id==1||a.instance_variable_get(:@sl43_hired)}
+
+              @sl516_regen.delete_if{|id,r|!members.any?{|a|a.id==id&&a.equal?(r[0])}}
+
+              members.each do |a|
+                if a.hp<=0
+                  @sl516_regen.delete(a.id)
+                  next
+                end
+
+                r=@sl516_regen[a.id]||=[a,0,0]
+
+                last=@sl516_attack_frames[a.id]
+                e=sl516_actor_event(a)
+
+                state=last&&now>=last&&now-last<=fps ? 1 : ((e||$game_player).moving? ? 2 : 4)
+
+                con=sl516_actor_stat(a,:con,2)
+                wis=sl516_actor_stat(a,:wis,4)
+
+                blocked=a.respond_to?(:overweight?)&&a.overweight?
+
+                hpmax=SL516Calc.hp_points(a.level,sl516_actor_class(a)==:knight)
+
+                r[1]+=state
+                r[2]+=state
+
+                if r[1]>=hpmax
+                  r[1]=0
+
+                  amount=SL516Calc.hp_amount(
+                    a.level,
+                    con,
+                    sl516_named(a,:original_hpr),
+                    sl516_modifier(a,:hpr),
+                    0,
+                    blocked,
+                    self
+                  )
+
+                  a.hp=[[a.hp+amount,1].max,a.maxhp].min
+                end
+
+                if r[2]>=SL516Calc::MP_POINTS
+                  r[2]=0
+
+                  blue=a.id==1&&SL516_BLUE_SWITCH&&$game_switches[SL516_BLUE_SWITCH]
+
+                  amount=SL516Calc.mp_amount(
+                    wis,
+                    sl516_named(a,:original_mpr),
+                    sl516_modifier(a,:mpr),
+                    0,
+                    blue,
+                    blocked
+                  )
+
+                  a.sp=[[a.sp+amount,0].max,a.maxsp].min
+                end
+              end
+            end
+          ADAPTER
+
+          cat > /tmp/sl516/patch.rb <<'PATCH'
           # encoding: UTF-8
           require 'zlib'
           require 'digest'
 
-          def ck(v,m);raise m unless v;end
-          def one(s,a,b);ck(s.scan(Regexp.new(Regexp.escape(a))).size==1,"source anchor #{a[0,100]}");s.sub(a){b};end
+          def ck(ok,msg)
+            raise msg unless ok
+          end
+
+          def iv(o,k)
+            o.instance_variable_get(k)
+          end
+
+          def put(o,k,v)
+            o.instance_variable_set(k,v)
+          end
+
+          def utf(s)
+            s.to_s.dup.force_encoding('UTF-8')
+          end
+
           def body(s,n)
             a=s.scan(/^  def #{Regexp.escape(n)}(?:\([^\n]*\))?[ \t]*\n.*?^  end[ \t]*$/m)
-            ck(a.size==1,"native method #{n}: #{a.size}");a[0]
-          end
-          def norm(s);s.dup.force_encoding('UTF-8').gsub("\r\n","\n");end
-
-          NATIVE_SHA='fbcc57955791287e699e229027f2cd07df4a20072dfa15bfd10749869a50c2f3'
-
-          # Change only the failed remote contact method, using the verified native
-          # PC command pair and the untransformed player's existing common event 1.
-          EXTRA=<<~'SRC'
-            if triggers==[0,1,2] && SLV229::Speed.form==:knight
-              t=SL411.sl515_target(self)
-              if t && SL411.distance(self,t)>1
-                return false if t.starting || t.lock?
-                return false if $game_party.item_number(1006)<1
-                mid=$game_map.map_id
-                info=SLV541.stat(mid,t.id)
-                return false unless info && t.list && t.list.last && t.list.last.code==0
-                prep=t.list.find{|c|c.code==355 && c.parameters[0,3]==['SL49_PC_PREP',mid,t.id]}
-                done=t.list.find{|c|c.code==355 && c.parameters[0,4]==['SL49_PC_DONE',mid,t.id,info[6]]}
-                return false unless prep && done
-                motion=$data_common_events[1]
-                return false unless motion && SL411.pc_motion
-                # Never run the monster's page; only duplicate its two PC commands.
-                commands=[prep.dup,t.list.last.dup,done.dup,t.list.last.dup]
-                commands[1].instance_variable_set(:@code,117)
-                commands[1].instance_variable_set(:@parameters,[1])
-                commands.each{|c|c.instance_variable_set(:@indent,0)}
-                inter=$game_system.map_interpreter
-                inter.setup(commands,t.id)
-                inter.instance_variable_set(:@sl_contact_actor_id,1)
-                inter.instance_variable_set(:@sl_attack_target,[1])
-                tok=t.instance_variable_get(:@sl_target_actor_id)
-                t.instance_variable_set(:@sl_target_actor_id,[1]) if !tok || tok[0]==0
-                SL411.mark_target(mid,t.id)
-                return true
-              end
-            end
-          SRC
-
-          def patch_scripts(rows)
-            ck(rows.size==137,'original script count')
-            before=rows.map{|r|Marshal.dump(r)}
-            src=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
-            ck(src.all?(&:valid_encoding?),'source encoding')
-            ck(src[26].include?('def self.sl515_target(e)') && src[97].include?('@sl515_marker'),'approved target/marker missing')
-            ck(src[75].include?("when 'SL49_PC_PREP'") && src[75].include?("when 'SL49_PC_DONE'"),'native PC commands missing')
-            ck(src[73].include?('SLV229::Speed.attack_event_id(@list)==1') && src[73].include?('SL411.pc_motion'),'native attack rendering missing')
-            ck(src[133].include?('ATTACK_EVENT_IDS = [1,') && src[133].include?('def self.form'),'native speed source missing')
-            s=src[27];m=body(s,'check_event_trigger_there');v=m.dup
-            guard="    if $game_system.map_interpreter.running?\n      return result\n    end\n"
-            v=one(v,guard+"    sl515_target=SL411.sl515_target(self) if triggers==[0,1,2]\n",guard)
-            v=one(v,"    for event in (sl515_target ? [sl515_target] : $game_map.events.values)\n","    for event in $game_map.events.values\n")
-            v=one(v,"      if (sl515_target || (event.x == new_x && event.y == new_y)) and\n         triggers.include?(event.trigger)","      if event.x == new_x and event.y == new_y and\n         triggers.include?(event.trigger)")
-            v=one(v,"        if not event.jumping? and (sl515_target || !event.over_trigger?)\n","        if not event.jumping? and not event.over_trigger?\n")
-            v=one(v,"          SL411.mark_target($game_map.map_id,event.id) if event.starting && (sl515_target || Input.press?(13))\n","          SL411.mark_target($game_map.map_id,event.id) if event.starting && Input.press?(13)\n")
-            v=one(v,"    return result if sl515_target\n",'')
-            ck(Digest::SHA256.hexdigest(v)==NATIVE_SHA,'original contact method mismatch')
-            updated=one(s,m,one(v,guard,guard+EXTRA.lines.map{|l|'    '+l}.join))
-            RubyVM::InstructionSequence.compile(updated)
-            raw=Zlib::Inflate.inflate(rows[27][2]);updated=updated.gsub("\n","\r\n") if raw.include?("\r\n")
-            rows[27][2]=Zlib::Deflate.deflate(updated.b)
-            ck(rows.each_index.select{|i|Marshal.dump(rows[i])!=before[i]}==[27],'only Game_Player may change')
-            rows
+            ck(a.size==1,"method #{n}: #{a.size}")
+            a[0]
           end
 
-          if __FILE__==$0
-            f=ARGV.fetch(0);rows=Marshal.load(File.binread(f));patch_scripts(rows)
-            raw=Marshal.dump(rows);ck(Marshal.dump(Marshal.load(raw))==raw,'archive roundtrip')
-            File.binwrite(f,raw)
-            puts 'PASS original contact restored; only Game_Player changed'
+          def one(s,a,b)
+            ck(s.scan(Regexp.new(Regexp.escape(a))).size==1,"source anchor #{a[0,100]}")
+            s.sub(a){b}
           end
-          RUBY
-          cat > /tmp/sl515/audit.rb <<'RUBY'
-          # encoding: UTF-8
-          require 'zlib'
-          require 'set'
-          require_relative 'patch'
+
           module RPG
-            %w[CommonEvent EventCommand MoveRoute MoveCommand AudioFile Map MapInfo Event Animation System Actor Item Weapon Armor Class Tileset].each{|n|const_set(n,::Class.new)}
+            %w[Map Event EventCommand MoveRoute MoveCommand AudioFile CommonEvent Item Weapon Armor].each{|n|const_set(n,::Class.new)}
+
             Event.const_set(:Page,::Class.new)
             Event::Page.const_set(:Condition,::Class.new)
             Event::Page.const_set(:Graphic,::Class.new)
-            Animation.const_set(:Frame,::Class.new)
-            Animation.const_set(:Timing,::Class.new)
-            System.const_set(:Words,::Class.new)
-            System.const_set(:TestBattler,::Class.new)
           end
-          %w[Table Tone Color].each do |name|
-            Object.const_set(name,Class.new do
-              def self._load(raw);o=allocate;o.instance_variable_set(:@raw,raw);o;end
-              def _dump(d);@raw;end
+
+          %w[Table Tone Color Rect].each do |n|
+            Object.const_set(n,Class.new do
+              def self._load(raw)
+                o=allocate
+                o.instance_variable_set(:@raw,raw)
+                o
+              end
+
+              def _dump(d)
+                @raw
+              end
             end)
           end
 
-          def iv(o,k);o.instance_variable_get(k);end
-          def code(c);iv(c,:@code);end
-          def pms(c);iv(c,:@parameters);end
-
-          def direct_npc?(c)
-            p=pms(c)
-            return false unless p
-            return [50,51].include?(p[0]) if code(c)==111
-            return false unless [355,655].include?(code(c))
-            p[0].to_s.match?(/\b(?:SL49_NPC_PREP|SLMonsterAttackContext\.(?:register|start)|SLBreathContext\.(?:register|start)|SL49\.npc_(?:context|hit|damage))\b/)
+          def command(template,code,params)
+            o=Marshal.load(Marshal.dump(template))
+            put(o,:@code,code)
+            put(o,:@parameters,params)
+            put(o,:@indent,0)
+            o
           end
 
-          def audit_pc_motion(ces,src)
-            lists={};ces.each_with_index{|e,i|lists[i]=iv(e,:@list) if e}
-            ck(lists[1] && !lists[1].empty?,'native PC motion CE1 missing')
-            npc=Set.new
-            reward=src.find{|s|s.include?("module SLV541\n  DATA={")}
-            ck(reward,'native monster metadata')
-            data=eval(reward.lines.find{|l|l.start_with?('  DATA={')}.split('=',2)[1])
-            data.each_value do |events|
-              events.each_value do |row|
-                ref=row[13].to_s
-                ids=ref.scan(/\bCE(\d+)/).flatten.map(&:to_i)
-                ids<<ref.to_i if ref.match?(/\A\d+\*?\z/)
-                ids.each{|i|npc<<i if lists.key?(i)}
+          # Read the current SL49 tuple contract instead of using a newly invented weapon table.
+          def weapon_layout(old)
+            pairs=[]
+
+            old.lines.each do |l|
+              next unless l =~ /(?:small|large)/i
+
+              if l =~ /(?:==\s*['\"](small|large)['\"]|\b(small|large))\s*\?\s*w\[(\d+)\]\s*:\s*w\[(\d+)\]/i
+                kind=($1||$2).downcase
+                a=$3.to_i
+                b=$4.to_i
+
+                pairs<<(kind=='small' ? [a,b] : [b,a])
+
+              elsif l =~ /w\[\s*(?:[^\]]*?==\s*['\"](small|large)['\"]|\s*(small|large))\s*\?\s*(\d+)\s*:\s*(\d+)\s*\]/i
+                kind=($1||$2).downcase
+                a=$3.to_i
+                b=$4.to_i
+
+                pairs<<(kind=='small' ? [a,b] : [b,a])
               end
             end
-            lists.each{|i,l|npc<<i if l.any?{|c|direct_npc?(c)}}
-            loop do
-              n=npc.size
-              lists.each{|i,l|npc<<i if l.any?{|c|code(c)==117 && npc.include?(pms(c)[0])}}
-              break if n==npc.size
+
+            pairs.uniq!
+
+            ck(pairs.size==1,"weapon size columns not identified: #{pairs.inspect}\n#{old}")
+
+            sm,lg=pairs[0]
+
+            hit=old.lines.select{|l|l =~ /\b(?:hit|hit_rate|hitrate|chance|rate)\w*\s*(?:\+?=|=)/i}.flat_map{|l|l.scan(/w\[(\d+)\]/).flatten.map(&:to_i)}.uniq-[sm,lg,4,5,6,7,8]
+
+            ck(hit.size==1,"weapon hit column not identified: #{hit.inspect}\n#{old}")
+            ck(old.include?('w[4]') && old.include?('w[6]') && old.include?('w[8]'),'weapon bonus/type/enchant layout differs')
+
+            [sm,lg,hit.first]
+          end
+
+          def patch(root,core,adapter)
+            pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+            data=->(n){File.join(root,pre+n+'.rxdata')}
+
+            sp=File.join(root,'Scripts.rxdata')
+
+            rows=Marshal.load(File.binread(sp))
+            ck(rows.size==137,'script count')
+
+            before=rows.map{|r|Marshal.dump(r)}
+            raws=rows.map{|r|Zlib::Inflate.inflate(r[2])}
+            src=raws.map{|s|utf(s).gsub("\r\n","\n")}
+
+            ck(src[26].include?('@sl516_lock') && src[27].include?('SL411.sl515_target(self)'),'confirmed V5.16 target lock absent')
+            ck(src[71].include?("module SL49\n"),'SL49 module absent')
+            ck(src.none?{|s|s.include?('module SL516Calc')},'new calculations already installed')
+
+            s=src[71]
+
+            pc=body(s,'self.pc_attack')
+            nh=body(s,'self.npc_hit')
+            nd=body(s,'self.npc_damage')
+            nc=body(s,'self.npc_context')
+
+            [
+              [pc,'a,mid,eid,w'],
+              [nh,'ctx'],
+              [nd,'ctx'],
+              [nc,'event_id,target,ce']
+            ].each do |m,args|
+              ck(m.lines.first.strip.gsub(/\s/,'').include?("(#{args})"),"unexpected method signature #{m.lines.first}")
             end
-            switches=npc.map{|i|e=ces[i];iv(e,:@trigger).to_i>0 ? iv(e,:@switch_id).to_i : 0}.reject{|v|v<=0}.to_set
-            pending=[1];seen=Set.new
-            until pending.empty?
-              i=pending.shift;next if seen.include?(i)
-              ck(lists[i] && !npc.include?(i),"PC motion reaches NPC attack CE #{i}")
-              seen<<i
-              lists[i].each do |c|
-                p=pms(c)
-                ck(!direct_npc?(c),"NPC command in PC motion #{i}")
-                if code(c)==117
-                  pending<<p[0]
-                elsif code(c)==121
-                  ck(switches.none?{|sw|sw>=p[0] && sw<=p[1]},"NPC attack switch in PC motion #{i}: #{p.inspect}")
-                elsif code(c)==355
-                  ck(!['SL49_PC_PREP','SL49_PC_DONE'].include?(p[0]),"duplicate PC damage in motion #{i}")
+
+            %w[weapon dex base_bonus apply_damage].each{|n|body(s,"self.#{n}")}
+
+            ck(!body(s,'self.base_bonus').include?('$game_variables[168]'),'legacy attack total still in base_bonus')
+
+            sm,lg,hit=weapon_layout(pc)
+
+            stats=Marshal.load(File.binread(data.call('MonsterStats')))
+
+            ck(stats.is_a?(Hash)&&!stats.empty?&&stats.keys.all?{|k|k.is_a?(Array)&&k.size==2},'MonsterStats layout')
+
+            reward=src.find{|v|v.include?("module SLV541\n  DATA={")}
+            ck(reward,'monster HP metadata')
+
+            line=reward.lines.find{|l|l.start_with?('  DATA={')}
+            table=eval(line.split('=',2)[1])
+
+            ck(table.is_a?(Hash),'monster HP metadata type')
+
+            maps=Dir.glob(File.join(root,pre+'Map[0-9][0-9][0-9].rxdata')).to_h{|p|[p[/Map(\d+)\.rxdata$/,1].to_i,Marshal.load(File.binread(p))]}
+
+            ck(maps.keys.sort==((1..42).to_a+(47..50).to_a),'map inventory')
+
+            ces_path=data.call('CommonEvents')
+            ces=Marshal.load(File.binread(ces_path))
+            old_ces=ces.map{|o|Marshal.dump(o)}
+
+            tags=0
+            bad=[]
+            pages_total=0
+
+            maps.each do |mid,map|
+              iv(map,:@events).each do |eid,e|
+                info=table[mid]&&table[mid][eid]
+                st=stats[[mid,eid]]
+                pages=iv(e,:@pages)
+
+                pages_total+=pages.size
+
+                pages.each do |p|
+                  iv(p,:@list).each do |c|
+                    next unless iv(c,:@code)==355
+
+                    q=iv(c,:@parameters)
+
+                    next unless ['SL49_PC_PREP','SL49_PC_DONE'].include?(q[0])
+
+                    tags+=1
+
+                    bad<<[mid,eid,'tag identity',q] unless q[1,2]==[mid,eid]
+                    bad<<[mid,eid,'stats or HP metadata absent'] unless info&&st
+                    bad<<[mid,eid,'HP variable mismatch',q[3],info[6]] if info&&q[0]=='SL49_PC_DONE'&&q[3]!=info[6]
+                  end
+                end
+
+                if info&&st&&pages.size==4&&info[5]==2
+                  c=iv(pages[2],:@condition)
+
+                  if iv(c,:@variable_valid)&&iv(c,:@variable_id)==info[6]&&iv(c,:@variable_value)!=info[4]
+                    bad<<[mid,eid,'death threshold',iv(c,:@variable_value),info[4]]
+                  end
                 end
               end
             end
-            puts "PASS real original PC motion: #{seen.to_a.sort.inspect}; audited #{npc.size} NPC CE paths and #{switches.size} switches"
+
+            puts "Data audit: #{maps.size} maps, #{pages_total} pages, #{tags} PC tags, #{stats.size} monster stats"
+
+            ck(tags>0,'no PC attack tags')
+            ck(bad.empty?,"actual connection mismatch: #{bad.inspect}")
+
+            # Only named natural regeneration CEs. Do not touch potions, heals, or poison.
+            ids=ces.each_index.select{|i|ces[i]&&utf(iv(ces[i],:@name)).match?(/\uD53C\uD2F1|\uC5E0\uD2F1|(?:HP|MP)\s*\uC790\uC5F0\uD68C\uBCF5/i)}
+
+            ck(ids.include?(51),'CE51 natural HP recovery missing')
+            ck(iv(ces[51],:@trigger)==2,'CE51 not parallel')
+
+            template=iv(ces[51],:@list).last
+
+            ck(iv(template,:@code)==0,'CE51 end command')
+
+            blue=[]
+
+            ids.each do |id|
+              list=iv(ces[id],:@list)
+
+              allowed=[0,106,111,112,113,115,118,119,122,311,312,355,411,412,413,655]
+
+              unexpected=list.map{|c|iv(c,:@code)}.uniq-allowed
+
+              ck(unexpected.empty?,"CE#{id} contains other effects #{unexpected.inspect}")
+
+              list.each_with_index do |c,i|
+                q=iv(c,:@parameters)
+
+                if iv(c,:@code)==111&&q[0]==0&&q[2]==0&&list[i+1]&&iv(list[i+1],:@code)==122&&[11,14].include?(iv(list[i+1],:@parameters)[4])
+                  blue<<q[1]
+                end
+              end
+
+              put(ces[id],:@list,[command(template,0,[])])
+            end
+
+            blue.uniq!
+
+            ck(blue.size<=1,"blue potion switches #{blue.inspect}")
+
+            # Keep the existing parallel event; original command_106 doubles the frame count.
+            put(
+              ces[51],
+              :@list,
+              [
+                command(template,355,['SL49.sl516_regen_tick']),
+                command(template,106,[25]),
+                command(template,0,[])
+              ]
+            )
+
+            # Preserve the NPC context acquisition contract, remove only the old arithmetic bodies.
+            inner=nc.lines[1...-1].join
+
+            context="  def self.npc_context(event_id,target,ce)\n    ctx=lambda do\n"+inner.lines.map{|l|'  '+l}.join+"    end.call\n    return ctx unless ctx\n    sl516_attach_context(ctx,event_id,target)\n    ctx\n  end"
+
+            [
+              [pc,'sl516_attack(a,mid,eid,w)'],
+              [nh,'sl516_npc_hit(ctx)'],
+              [nd,'sl516_npc_damage(ctx)']
+            ].each do |old,call|
+              s=one(s,old,old.lines.first+"    #{call}\n  end")
+            end
+
+            s=one(s,nc,context)
+
+            ck(body(s,'self.apply_damage')==body(src[71],'self.apply_damage'),'existing HP application changed')
+
+            s+="\n"+core+"\nmodule SL49\n  SL516_WEAPON_COLUMNS=#{[sm,lg,hit].inspect}\n  SL516_BLUE_SWITCH=#{blue.first.inspect}\n  SL516_STATS_PATH=#{('Data/'+File.basename(data.call('MonsterStats'))).inspect}\n"+adapter+"\nend\n"
+
+            RubyVM::InstructionSequence.compile(s)
+
+            s=s.gsub("\n","\r\n") if raws[71].include?("\r\n")
+            rows[71][2]=Zlib::Deflate.deflate(s.b)
+
+            ck(rows.each_index.select{|i|Marshal.dump(rows[i])!=before[i]}==[71],'script scope')
+            ck((ces.each_index.select{|i|Marshal.dump(ces[i])!=old_ces[i]}-ids).empty?,'common event scope')
+
+            File.binwrite(sp,Marshal.dump(rows))
+            File.binwrite(ces_path,Marshal.dump(ces))
+
+            puts "New calculations installed; weapon columns #{[sm,lg,hit].inspect}, natural regeneration CE IDs #{ids.inspect}, blue switch #{blue.inspect}"
           end
 
-          if __FILE__==$0
-            data=ARGV.fetch(0);pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-            rows=Marshal.load(File.binread(File.join(data,'Scripts.rxdata')))
-            src=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
-            ces=Marshal.load(File.binread(File.join(data,pre+'CommonEvents.rxdata')))
-            audit_pc_motion(ces,src)
+          patch(ARGV.fetch(0),File.read(ARGV.fetch(1)),File.read(ARGV.fetch(2))) if __FILE__==$0
+          PATCH
+
+          cat > /tmp/sl516/test.rb <<'TEST'
+          # encoding: UTF-8
+          require_relative 'patch'
+
+          root=ARGV.fetch(0)
+          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+
+          rows=Marshal.load(File.binread(File.join(root,'Scripts.rxdata')))
+          s=rows.map{|r|utf(Zlib::Inflate.inflate(r[2])).gsub("\r\n","\n")}
+
+          def load_data(path)
+            Marshal.load(File.binread(File.join($sl516_root,File.basename(path))))
           end
-          RUBY
-          ruby -c /tmp/sl515/patch.rb
-          ruby -c /tmp/sl515/audit.rb
-          ruby /tmp/sl515/audit.rb site/knight/gameasync/Data 2>&1 | tee /tmp/sl515/audit.log
-          ruby /tmp/sl515/patch.rb site/knight/gameasync/Data/Scripts.rxdata 2>&1 | tee /tmp/sl515/patch.log
 
-      - name: Preserve exact combat source and audit results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sl515-combat-source-audit
-          path: |
-            /tmp/sl515/combat-source.zip
-            /tmp/sl515/audit.log
-            /tmp/sl515/patch.log
-          if-no-files-found: ignore
-          retention-days: 30
+          $sl516_root=root
 
-      - name: Refresh only Scripts cache and verify exact scope
+          meta=s.find{|v|v.include?("module SLV541\n  DATA={")}
+
+          module SLV541
+            def self.record_damage(*args)
+              $sl516_records<<args
+            end
+          end
+
+          SLV541.const_set(:DATA,eval(meta.lines.find{|l|l.start_with?('  DATA={')}.split('=',2)[1]))
+
+          %w[stat rewarded?].each do |m|
+            a=meta.scan(/^  def self\.#{Regexp.escape(m)}(?:\([^\n]*\))?[ \t]*\n.*?^  end[ \t]*$/m)
+            SLV541.module_eval(a.first) if a.size==1
+          end
+
+          module Graphics
+            class << self
+              attr_accessor :frame_count,:frame_rate
+            end
+          end
+
+          Graphics.frame_count=0
+          Graphics.frame_rate=50
+
+          Actor=Struct.new(:id,:hp,:weapon_id,:str,:level,:pdef,:sp,:maxhp,:maxsp,:con,:wis) do
+            def hpr
+              0
+            end
+
+            def mpr
+              0
+            end
+
+            def dr
+              0
+            end
+          end
+
+          class Party
+            attr_accessor :actors,:ammo
+
+            def item_number(i)
+              i==1006 ? @ammo : 0
+            end
+
+            def lose_item(i,n)
+              raise 'wrong ammo' unless i==1006
+              @ammo-=n
+            end
+          end
+
+          Event=Struct.new(:id,:x,:y,:character_name) do
+            def moving?
+              false
+            end
+          end
+
+          $game_player=Event.new(0,50,50,'elf')
+
+          $game_variables=Hash.new(0)
+          $game_variables[469]=18
+
+          $game_switches=Hash.new(false)
+          $game_actors={}
+
+          $data_weapons={
+            1000=>Object.new,
+            170=>Object.new,
+            1001=>Object.new,
+            1002=>Object.new
+          }
+
+          $data_armors={}
+          $data_items={1006=>Object.new}
+
+          $game_party=Party.new
+          $game_party.ammo=100
+
+          $sl516_records=[]
+
+          $game_map=Struct.new(:map_id,:events).new(47,{})
+
+          eval(s[71][s[71].index("module SL49\n")..-1])
+
+          def SL49.rand(n)
+            n-1
+          end
+
+          # Validate all actual stored monster rows against the new lookup, including size/AC/DR.
+          stats=Marshal.load(File.binread(File.join(root,pre+'MonsterStats.rxdata')))
+
+          stats.each do |(mid,eid),row|
+            m=SL49.sl516_stat(mid,eid)
+
+            ck(
+              m[:ac]==row[:ac].to_i&&
+              m[:dr]==row[:dr].to_i&&
+              m[:size]==row[:sl49_traits][0].to_s.downcase.to_sym,
+              "stat lookup #{mid}/#{eid}"
+            )
+          end
+
+          # Real deployed data and actual existing equipment/class adapters, synthetic actor state.
+          mid=47
+
+          ids=SLV541::DATA.fetch(mid).keys.select do |eid|
+            stats[[mid,eid]]&&
+            SLV541::DATA[mid][eid][4]==100&&
+            stats[[mid,eid]][:sl49_traits][0].to_s=='large'
+          end
+
+          ck(!ids.empty?,'no large HP100 monster in Talking Island')
+
+          a=Actor.new(1,1,1000,16,1,10,0,100,100,12,18)
+
+          a.instance_variable_set(:@sl43_form,"\uB0A8\uC694\uC815")
+          a.instance_variable_set(:@sl417_base_graphic,'elf')
+          a.instance_variable_set(:@sl43_stats,[16,18,12,12,18,7])
+
+          $game_actors[1]=a
+          $game_party.actors=[a]
+
+          w=SL49.weapon(a)
+
+          ck(w&&w[6]=='bow','installed bow adapter')
+
+          ids.each do |eid|
+            $game_map.events[eid]=Event.new(eid,52,50,'monster')
+
+            ammo=$game_party.ammo
+
+            dmg=SL49.pc_attack(a,mid,eid,w)
+
+            m=SL49.sl516_stat(mid,eid)
+            bonus=SL49.base_bonus(a,true)
+
+            expected=5+SL516Calc.dex_damage(SL49.dex(a))+w[4].to_i+w[8].to_i+bonus[1].to_i-m[:dr]
+
+            ck(dmg==[expected,0].max,"actual ranged damage #{eid}: #{dmg} expected #{expected}")
+            ck($game_party.ammo==ammo-1,'one arrow')
+
+            var=SLV541::DATA[mid][eid][6]
+
+            $game_variables[var]=0
+
+            SL49.apply_damage(mid,eid,var,dmg,a.id)
+
+            ck($game_variables[var]==dmg,"damage applied more than once #{eid}")
+          end
+
+          # The same scheduler used by CE51, with no HPR equipment and no potion.
+          SL49.instance_variable_set(:@sl516_attack_frames,{})
+          SL49.instance_variable_set(:@sl516_regen,nil)
+          SL49.instance_variable_set(:@sl516_regen_last,nil)
+
+          29.times do |i|
+            Graphics.frame_count=i*50
+            SL49.sl516_regen_tick
+          end
+
+          ck(a.hp==1,'HP recovered before 30 idle seconds')
+
+          Graphics.frame_count=29*50
+          SL49.sl516_regen_tick
+
+          ck(a.hp==2,'level-one natural HP tick must add one')
+
+          a.hp=0
+
+          Graphics.frame_count=30*50
+          SL49.sl516_regen_tick
+
+          ck(a.hp==0,'dead actor regenerated')
+
+          puts "PASS runtime adapters: #{stats.size} actual monster rows, #{ids.size} HP100 large targets, HP tick and dead-actor check; synthetic actors, no live game"
+          TEST
+
+          ruby -c /tmp/sl516/core.rb
+          ruby -c /tmp/sl516/adapter.rb
+          ruby -c /tmp/sl516/patch.rb
+          ruby -c /tmp/sl516/test.rb
+
+          ruby /tmp/sl516/patch.rb site/knight/gameasync/Data /tmp/sl516/core.rb /tmp/sl516/adapter.rb
+          ruby /tmp/sl516/test.rb site/knight/gameasync/Data
+
+      - name: Refresh only affected data hashes and verify preserved files
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PYTHON'
           from pathlib import Path
           import hashlib,json,re
+
           root=Path('site')
-          before=json.loads(Path('/tmp/sl515/before.json').read_text('utf8'))
+          before=json.loads(Path('/tmp/sl516/before.json').read_text())
+          old=json.loads(Path('/tmp/sl516/md5.json').read_text())
+
           sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-          script=root/'knight/gameasync/Data/Scripts.rxdata'
+
+          data=root/'knight/gameasync/Data'
           mapper=root/'knight/gameasync/mapping.js'
           page=root/'knight/index.html'
-          old=Path('/tmp/sl515/old-md5').read_text('ascii')
-          new=hashlib.md5(script.read_bytes()).hexdigest()
-          assert old!=new
-          s=mapper.read_bytes();key=('Data/Scripts.rxdata?h='+old).encode('ascii')
-          assert s.count(key)==1
-          mapper.write_bytes(s.replace(key,('Data/Scripts.rxdata?h='+new).encode('ascii'),1))
+
+          s=mapper.read_bytes()
+
+          for n,h in old.items():
+              new=hashlib.md5((data/n).read_bytes()).hexdigest()
+              assert new!=h,n
+
+              a=('Data/'+n+'?h='+h).encode()
+              b=('Data/'+n+'?h='+new).encode()
+
+              assert s.count(a)==1,n
+
+              s=s.replace(a,b,1)
+
+          mapper.write_bytes(s)
+
           prev=before[mapper.relative_to(root).as_posix()][:16]
+
           html=page.read_text('utf8')
-          html,n=re.subn(r'(gameasync/mapping\.js\?v=[vV]5\.15&(?:amp;)?h=)'+prev,lambda m:m[1]+sha(mapper)[:16],html)
-          assert n==1,'native mapping cache link'
+
+          html,n=re.subn(
+              r'(gameasync/mapping\.js\?v=[vV]5\.16&(?:amp;)?h=)'+prev,
+              lambda m:m[1]+sha(mapper)[:16],
+              html
+          )
+
+          assert n==1,'mapping cache link'
+
           page.write_text(html,'utf8')
-          after={p.relative_to(root).as_posix():sha(p) for p in root.rglob('*') if p.is_file()}
-          assert set(after)==set(before)
-          actual={k for k in before if after[k]!=before[k]}
-          expected={p.relative_to(root).as_posix() for p in (script,mapper,page)}
-          assert actual==expected,sorted(actual^expected)
-          print('PASS exactly 3 files changed; all graphics, SPR1120, wolf shadows, maps, stats, engine, save/load and asset pack preserved')
+
+          after={
+              p.relative_to(root).as_posix():sha(p)
+              for p in root.rglob('*')
+              if p.is_file()
+          }
+
+          assert set(before)==set(after),'file inventory changed'
+
+          changed={k for k in before if before[k]!=after[k]}
+
+          expected={
+              p.relative_to(root).as_posix()
+              for p in [mapper,page]+[data/n for n in old]
+          }
+
+          assert changed==expected,sorted(changed^expected)
+
+          print('PASS four changed files; other scripts, maps, sprites, engine, save/load, UI assets unchanged')
           PYTHON
+
           node --check site/knight/gameasync/mapping.js
 
-      - name: Upload V5.15 corrected candidate
+      - name: Upload corrected V5.16 deployment
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
