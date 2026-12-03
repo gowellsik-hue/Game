@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.17 | Companion Separation and Ground Alignment
+name: build-slknight-web.yml | V5.18 | Conditional Runtime Updates
 
 "on":
   workflow_dispatch:
@@ -21,21 +21,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - name: Restore exact V5.17 deployment
+      - name: Restore exact successful V5.17 Pages artifact
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: "46902614330"
+          run-id: "47004645176"
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify deployed files
+      - name: Verify deployed baseline and complete file inventory
         shell: bash
         run: |
           set -euo pipefail
           test -s baseline/artifact.tar
-          mkdir -p site /tmp/sl517
+          mkdir -p site /tmp/sl518
           tar -xf baseline/artifact.tar -C site
           rm -rf baseline
           python3 - <<'PYTHON'
@@ -54,280 +54,638 @@ jobs:
           assert len(list((game/'gameasync/Graphics/Characters').glob('SL517_*_reaction.png')))==13
           old=digest(data/'Scripts.rxdata','md5')
           assert (game/'gameasync/mapping.js').read_bytes().count(('Data/Scripts.rxdata?h='+old).encode())==1
-          Path('/tmp/sl517/before.json').write_text(json.dumps(before))
-          Path('/tmp/sl517/old-md5.txt').write_text(old)
+          Path('/tmp/sl518/before.json').write_text(json.dumps(before))
+          Path('/tmp/sl518/old-md5.txt').write_text(old)
           print('PASS exact V5.17 deployment')
           PYTHON
 
-      - name: Stop movement for the exact existing hit timeline
+      - name: Audit all scripts and event data then patch conditional runtime paths
         shell: bash
         run: |
           set -euo pipefail
-          cat > /tmp/sl517/patch.rb <<'RUBY'
+          cat > /tmp/sl518/patch518.rb <<'RUBY'
           # encoding: UTF-8
           require 'zlib'
           require 'digest'
-
-          def ck(v,m); raise m unless v; end
-          def norm(s); s.dup.force_encoding('UTF-8').gsub("\r\n","\n"); end
+          require 'ripper'
+          module RPG
+            %w[CommonEvent EventCommand MoveRoute MoveCommand AudioFile Map MapInfo Event Animation System Actor Item Weapon Armor Class Tileset].each{|n|const_set(n,::Class.new)}
+            Event.const_set(:Page,::Class.new); Event::Page.const_set(:Condition,::Class.new); Event::Page.const_set(:Graphic,::Class.new)
+            Animation.const_set(:Frame,::Class.new); Animation.const_set(:Timing,::Class.new)
+            System.const_set(:Words,::Class.new); System.const_set(:TestBattler,::Class.new)
+          end
+          %w[Table Tone Color].each{|n|Object.const_set(n,Class.new{def self._load(x);o=allocate;o.instance_variable_set(:@raw,x);o;end;def _dump(d);@raw;end})}
+          def ck(v,m);raise m unless v;end
+          def iv(o,k);o.instance_variable_get(k);end
+          def rx(p);Marshal.load(File.binread(p));end
+          def norm(s);s.dup.force_encoding('UTF-8').gsub("\r\n","\n");end
           def one(s,a,b)
-            ck(s.scan(Regexp.new(Regexp.escape(a))).size==1,"anchor #{a[0,100]}")
-            s.sub(a){b}
+            ck(s.scan(Regexp.new(Regexp.escape(a))).size==1,"anchor #{a[0,100]}");s.sub(a){b}
           end
-          def guard(s,name,line='    return if sl517_hit_active?')
-            a=s.scan(/^  def #{Regexp.escape(name)}(?:\([^\n]*\))?[ \t]*\n/)
-            ck(a.size==1,"method #{name}: #{a.size}")
-            one(s,a[0],a[0]+line+"\n")
+          def body(s,n)
+            a=s.scan(/^  def #{Regexp.escape(n)}(?:\([^\n]*\))?[ \t]*\n.*?^  end[ \t]*$/m)
+            ck(a.size==1,"method #{n}: #{a.size}");a[0]
+          end
+          def edit(s,n);a=body(s,n);one(s,a,yield(a));end
+          def audit(root,src)
+            pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+            stats=rx(File.join(root,pre+'MonsterStats.rxdata'));ck(stats.size==434,'stats')
+            ces=rx(File.join(root,pre+'CommonEvents.rxdata'));ck(ces.compact.size==1128,'common events')
+            paths=Dir.glob(File.join(root,pre+'Map[0-9][0-9][0-9].rxdata')).sort
+            ck(paths.size==46,'map count');counts=[0,0,0,0];passive={}
+            paths.each do |p|
+              mid=p[/Map(\d+)\.rxdata$/,1].to_i;events=iv(rx(p),:@events)
+              events.each do |eid,e|
+                pages=iv(e,:@pages);counts[0]+=1;counts[1]+=pages.size
+                pages.each do |pg|
+                  list=iv(pg,:@list);counts[2]+=list.size
+                  counts[3]+=list.count{|c|[121,122,123,355,655].include?(iv(c,:@code))}
+                end
+                next unless stats[[mid,eid]] && pages.size>=3
+                pg=pages[1];c=iv(pg,:@condition)
+                next unless iv(pg,:@trigger)==2 && iv(c,:@self_switch_valid) && !iv(c,:@switch1_valid) && !iv(c,:@switch2_valid) && !iv(c,:@variable_valid)
+                ck(iv(c,:@self_switch_ch).is_a?(String),'passive switch type')
+                (passive[mid]||={})[eid]=iv(c,:@self_switch_ch)
+              end
+            end
+            ck(counts[0,2]==[1068,2924],'event/page inventory')
+            ck(passive.values.sum(&:size)==24 && passive[47].keys.sort==([16,17,18,19,20,21,22,24,26,27,28]),'passive page inventory')
+            src.each_with_index do |s,i|
+              lex=Ripper.lex(s)
+              puts "AUDIT #{i}: #{lex.count{|t|t[1]==:on_kw && %w[while until for].include?(t[2])}} loops; #{lex.count{|t|t[1]==:on_ident && %w[each each_value find select any? map refresh update sync tick].include?(t[2])}} iteration/update sites"
+            end
+            puts "AUDIT maps=#{paths.size}, events=#{counts[0]}, pages=#{counts[1]}, event commands=#{counts[2]}, common events=#{ces.compact.size}, common commands=#{ces.compact.sum{|ce|iv(ce,:@list).size}}, passive=#{passive.values.sum(&:size)}"
+            passive
           end
 
-          HIT=<<'SRC'
-            # Same clock and same motion data as Sprite_Character; no second stun timer.
-            def sl517_hit_active?
-              if @sl516_hit_fx && self.is_a?(Game_Event) &&
-                @character_name =~ /\ASL513_(\d+)_[LH]_/
-                r=SL411::MONSTER_REACTION[$1.to_i]
-                return true if r && SL411.sl517_frame(r[3],Graphics.frame_count-@sl516_hit_fx[1])
+          RUNTIME=<<'SRC'
+          # V5.18: actual change notifications, not a periodic rescan.
+          module SL518
+            STAT_VARS=[58,168,169,170,171,263,264,265,309,311,390,425,426,469,627,628,629,920,925,937,961,966,1030,1080]
+            STAT_SWITCHES=[21,66,69,70,171,172,368,811,869,870,1089,5998]
+            SPEED_VARS=[58,263,264,265,309,311,390,627,628,629]
+            SPEED_SWITCHES=[171,172,368,811,869,870,5998]
+            def self.dirty(stats=false,items=false,skills=false)
+              @status_dirty=true
+              if stats
+                @stats_dirty=true
+                @actor_huds.each_value{|h|h.instance_variable_set(:@sl518_dirty,true)} if @actor_huds
               end
-              return false unless @sl411_hit_at
-              id=self.is_a?(Game_Player) ? 1 : (self.is_a?(Game_Event) ? sl46_slot : nil)
-              a=id && $game_actors[id]
-              return false unless a && a.hp>0
-              m=SL411.motion(a)
-              w=SL49.weapon(a)
-              h=SL411::ACTOR_HIT[SL411.body(a)]
-              ticks=m && w && h && h[w[6]]
-              !!(ticks && SL411.sl517_frame(ticks,Graphics.frame_count-@sl411_hit_at))
+              @items_dirty=true if items
+              @skills_dirty=true if skills
+            end
+            def self.actor_changed(a,stats=false)
+              return unless a.is_a?(Game_Actor) && [1,4,5,6].include?(a.id)
+              dirty(stats)
+              if @actor_huds && (h=@actor_huds[a.id])
+                h.instance_variable_set(:@sl518_dirty,true)
+              end
+            end
+            def self.register_hud(id,h)
+              (@actor_huds||={})[id]=h
+            end
+            def self.unregister_hud(id,h)
+              @actor_huds.delete(id) if @actor_huds && @actor_huds[id].equal?(h)
+            end
+            def self.flush_status(w)
+              return unless w && @status_dirty
+              @status_dirty=false
+              if @stats_dirty
+                @stats_dirty=false
+                w.instance_variable_set(:@sl518_stats,{})
+              end
+              w.refresh
+            end
+            def self.flush_items
+              return unless @items_dirty
+              @items_dirty=false;SLHotbar.sync
+            end
+            def self.flush_skills
+              return unless @skills_dirty
+              @skills_dirty=false;SLV14Skills.sync
+            end
+            def self.bind_map(m)
+              SL411.sl517_clear
+              @map=m;@events=m.events;@common=m.common_events
+              @switch_events={};@var_events={};@self_events={};@switch_common={}
+              @dirty_events={};@dirty_common={};@hp_events={}
+              @events.each_value do |e|
+                src=e.instance_variable_get(:@event)
+                src.pages.each do |pg|
+                  c=pg.condition
+                  [1,2].each do |i|
+                    if c.send("switch#{i}_valid")
+                      id=c.send("switch#{i}_id")
+                      (@switch_events[id]||={})[e.id]=e
+                    end
+                  end
+                  if c.variable_valid
+                    (@var_events[c.variable_id]||=[])<<[e,c.variable_value]
+                  end
+                  if c.self_switch_valid
+                    @self_events[[e.id,c.self_switch_ch]]=e
+                  end
+                end
+              end
+              @common.each_value do |ce|
+                (@switch_common[ce.switch_id]||=[])<<ce if ce.trigger==2
+              end
+              (SL49::HP_BINDINGS[m.map_id]||{}).each{|var,r|@hp_events[var]=@events[r[0]]}
+              rebuild_common
+              @speed_dirty=true
+              dirty(true,true,true)
+            end
+            def self.bound?(m)
+              @map.equal?(m) && @events.equal?(m.events) && @common.equal?(m.common_events)
+            end
+            def self.rebuild_common
+              @active_common=@common.values.select{|ce|ce.instance_variable_get(:@interpreter)}
+            end
+            def self.full_refresh_begin
+              @dirty_events.clear if @dirty_events
+              @dirty_common.clear if @dirty_common
+            end
+            def self.active_common(m)
+              @active_common
+            end
+            def self.common_for(id)
+              @switch_common && @switch_common[id] || []
+            end
+            def self.events_for(id)
+              h=@switch_events && @switch_events[id]
+              h ? h.values : []
+            end
+            def self.switch_changed(id)
+              if $game_map && bound?($game_map)
+                h=@switch_events[id]
+                @dirty_events.update(h) if h
+                common_for(id).each{|ce|@dirty_common[ce]=true}
+              end
+              @speed_dirty=true if SPEED_SWITCHES.include?(id)
+              dirty(true,false,true) if STAT_SWITCHES.include?(id)
+              dirty(false,false,true) if [185,384,385,812].include?(id)
+              if [375,985,976].include?(id)
+                dirty
+                @actor_huds.each_value{|h|h.instance_variable_set(:@sl518_dirty,true)} if @actor_huds
+              end
+            end
+            def self.variable_changed(id,before,after)
+              if $game_map && bound?($game_map)
+                list=@var_events[id]
+                list.each{|e,n|@dirty_events[e.id]=e if (before<n)!=(after<n)} if list
+                e=@hp_events[id]
+                monster_touch(e) if e && e.instance_variable_get(:@sl516_combat_at)
+              end
+              dirty(true) if STAT_VARS.include?(id)
+              @speed_dirty=true if SPEED_VARS.include?(id)
+            end
+            def self.self_changed(key)
+              return unless $game_map && bound?($game_map) && key[0]==$game_map.map_id
+              e=@self_events[[key[1],key[2]]]
+              @dirty_events[e.id]=e if e
+            end
+            def self.pending?
+              (@dirty_events && !@dirty_events.empty?) || (@dirty_common && !@dirty_common.empty?)
+            end
+            def self.flush_map
+              ev=@dirty_events;ce=@dirty_common
+              @dirty_events={};@dirty_common={}
+              # Native map order is retained. Only changed conditions are processed.
+              ev.keys.sort.each{|id|ev[id].refresh}
+              unless ce.empty?
+                ce.keys.sort_by{|c|c.instance_variable_get(:@common_event_id)}.each{|c|c.refresh}
+                rebuild_common
+              end
+            end
+            def self.speed_dirty?;@speed_dirty;end
+            def self.speed_clean;@speed_dirty=false;end
+            def self.speed_dirty;@speed_dirty=true;end
+            def self.monster_touch(e)
+              return unless e && $scene.is_a?(Scene_Map)
+              $scene.sl518_show_monster(e)
+            end
+            def self.clear_target(e)
+              SL411.sl517_clear if SL411.sl518_locked_target.equal?(e)
+            end
+            def self.monster_end(e)
+              return unless e
+              e.instance_variable_set(:@sl516_combat_at,nil)
+              $scene.sl518_hide_monster(e) if $scene.is_a?(Scene_Map)
+            end
+            # Install at load time, after the original multi-slot definitions.
+            def self.watch(klass,name,&notify)
+              saved=("sl518_before_"+name.to_s).to_sym
+              klass.class_eval do
+                alias_method saved,name
+                define_method(name) do |*args,&block|
+                  before=notify.call(self,args,nil,:before)
+                  result=send(saved,*args,&block)
+                  notify.call(self,args,before,:after)
+                  result
+                end
+              end
+            end
+          end
+          SL518.watch(Game_Switches,:[]=) do |o,args,b,phase|
+            if phase==:before;o[args[0]]
+            elsif o.equal?($game_switches) && b!=o[args[0]];SL518.switch_changed(args[0]);end
+          end
+          SL518.watch(Game_Variables,:[]=) do |o,args,b,phase|
+            if phase==:before;o[args[0]]
+            elsif o.equal?($game_variables) && b!=o[args[0]];SL518.variable_changed(args[0],b,o[args[0]]);end
+          end
+          SL518.watch(Game_SelfSwitches,:[]=) do |o,args,b,phase|
+            if phase==:before;o[args[0]]
+            elsif o.equal?($game_self_switches) && b!=o[args[0]];SL518.self_changed(args[0]);end
+          end
+          [:hp=,:sp=,:maxhp=,:maxsp=,:str=,:dex=,:agi=,:int=,:recover_all,:add_state,:remove_state].each do |name|
+            SL518.watch(Game_Battler,name) do |o,args,b,phase|
+              if o.is_a?(Game_Actor) && [1,4,5,6].include?(o.id)
+                stat= ![:hp=,:sp=].include?(name)
+                snapshot=stat ? [:@hp,:@sp,:@maxhp_plus,:@maxsp_plus,:@str_plus,:@dex_plus,:@agi_plus,:@int_plus,:@states].map{|k|v=o.instance_variable_get(k);v.is_a?(Array) ? v.dup : v} : o.instance_variable_get(name==:hp= ? :@hp : :@sp)
+                if phase==:before;snapshot
+                elsif b!=snapshot;SL518.actor_changed(o,stat);end
+              end
+            end
+          end
+          [:exp=,:name=,:class_id=,:equip,:equip_weapon,:equip_armor,:equip_extra,:weapon_ids=,:armor_ids=,:weapon_slots=,:armor_slots=,:set_graphic].each do |name|
+            SL518.watch(Game_Actor,name) do |o,args,b,phase|
+              snapshot=case name
+              when :exp=; [o.exp,o.level]
+              when :name=; o.name
+              when :class_id=; o.class_id
+              when :set_graphic; [o.character_name,o.character_hue,o.battler_name,o.battler_hue]
+              else; [o.weapon_ids.dup,o.armor_ids.dup,o.weapon_slots.dup,o.armor_slots.dup]
+              end
+              if phase==:before
+                snapshot
+              elsif b!=snapshot
+                SL518.actor_changed(o,name!=:exp= || b[1]!=snapshot[1])
+                SL411.sl517_clear if o.id==1 && [:equip,:weapon_ids=,:armor_ids=,:set_graphic].include?(name)
+              end
+            end
+          end
+          [:learn_skill,:forget_skill].each do |name|
+            SL518.watch(Game_Actor,name) do |o,args,b,phase|
+              if phase==:before;o.skill_learn?(args[0])
+              elsif b!=o.skill_learn?(args[0]);SL518.dirty(false,false,true);end
+            end
+          end
+          [:add_actor,:remove_actor,:refresh].each do |name|
+            SL518.watch(Game_Party,name) do |o,args,b,phase|
+              if phase==:before;o.actors.dup
+              elsif b!=o.actors;SL518.dirty(true,true,true);end
+            end
+          end
+          SL518.watch(Game_Party,:gain_item) do |o,args,b,phase|
+            if phase==:before;o.item_number(args[0])
+            elsif b!=o.item_number(args[0]);SL518.dirty(false,true,args[0]==177);end
+          end
+          SRC
+
+          HUD_SCENE=<<'SRC'
+            def sl516_sync_monster_huds
+              return unless @sl516_monster_shuds && @s_viewport
+              @sl516_monster_shuds.each_value{|h|h.dispose}
+              @sl516_monster_shuds.clear
+              @sl516_monster_events=$game_map.events
+              (SL49::HP_BINDINGS[$game_map.map_id]||{}).each do |var,r|
+                e=$game_map.events[r[0]]
+                sl518_show_monster(e) if e && e.instance_variable_get(:@sl516_combat_at)
+              end
             end
 
-          SRC
-          STEPS=%w[move_down move_left move_right move_up move_lower_left move_lower_right move_upper_left move_upper_right move_random move_toward_player move_away_from_player move_forward move_backward jump].freeze
-          UPDATES=%w[update_move update_jump move_type_random move_type_toward_player].freeze
+            def sl518_show_monster(e)
+              return unless @sl516_monster_shuds && @s_viewport && @sl516_monster_events.equal?($game_map.events)
+              return unless e.is_a?(Game_Event) && $game_map.events[e.id].equal?(e)
+              tok=e.instance_variable_get(:@sl_target_actor_id)
+              return unless tok && tok[0]>0 && SL411.member_event(tok[0])
+              info=SLV541.stat($game_map.map_id,e.id)
+              var=info && info[6]
+              rows=SL49::HP_BINDINGS[$game_map.map_id]||{}
+              r=var && rows[var]
+              unless r
+                pair=rows.find{|v,row|row[0]==e.id};var,r=pair if pair
+              end
+              return unless r && $game_variables[var]<r[1]
+              h=@sl516_monster_shuds[e.id]
+              unless h
+                h=S_Monster_Hud.new(@s_viewport,nil,e,[var,r[1]])
+                @sl516_monster_shuds[e.id]=h
+              end
+              h.instance_variable_set(:@sl518_dirty,true)
+              h.instance_variable_set(:@sl518_read_dirty,true)
+            end
 
-          def patch_sources(src)
-            old=src.map(&:dup)
-            ck(src[26].include?('def self.sl517_frame(ticks,age)') && src[26].include?('  ACTOR_HIT=') && src[26].include?('  MONSTER_REACTION='),'existing reaction data')
-            ck(src[28].match?(/SL411\.sl517_frame\(\s*r\[3\]\s*,\s*Graphics\.frame_count\s*-\s*fx\[1\]\s*\)/) && src[28].match?(/SL411\.sl517_frame\(\s*ticks\s*,\s*Graphics\.frame_count\s*-\s*hit_at\s*\)/) && src[28].include?('@sl517_reaction=true'),'existing reaction renderer')
-            ck(!src.any?{|s|s.include?('def sl517_hit_active?')},'already patched')
-            s=src[24]
-            s=one(s,"  def update\n",HIT+"  def update\n")
-            UPDATES.each{|n|s=guard(s,n)}
-            # Keep the route index unchanged even when the original route is skippable.
-            s=one(s,"      if command.code <= 14\n","      if command.code <= 14\n        return if sl517_hit_active?\n")
-            src[24]=s
-            s=src[25]
-            STEPS.each{|n|s=guard(s,n)}
-            src[25]=s
-            # A pending companion teleport must not move/hide a character during hit frames.
-            # Its original destination and timing remain intact.
-            s=src[28]
-            s=one(s,"    effect = @character.instance_variable_get(:@sl_healer_teleport)\n    if effect\n",<<'SRC')
-              effect = @character.instance_variable_get(:@sl_healer_teleport)
-              if effect && @sl517_reaction
-                @sl_healer_fx.dispose if @sl_healer_fx && !@sl_healer_fx.disposed?
-                @sl_healer_fx = nil
-              elsif effect
+            def sl518_hide_monster(e)
+              return unless @sl516_monster_shuds && @sl516_monster_events.equal?($game_map.events)
+              h=@sl516_monster_shuds.delete(e.id);h.dispose if h
+            end
           SRC
-            src[28]=s
+
+          # Source edits use exact anchors from the deployed lineage.
+          def patch_sources(src,passive)
+            old=src.map(&:dup)
+            # The original map lifecycle and update order remain intact.
+            s=src[21]
+            s=one(s,"    @fog_ox = 0\n","    SL518.bind_map(self)\n    SL411.sl517_clear\n    $scene.sl516_sync_monster_huds if $scene.is_a?(Scene_Map)\n    @fog_ox = 0\n")
+            s=edit(s,'refresh'){|m|m.sub("  def refresh\n","  def refresh\n    SL518.bind_map(self) if @map_id>0 && !SL518.bound?(self)\n    SL518.full_refresh_begin\n").sub("    @need_refresh = false\n","    SL518.rebuild_common if @map_id>0\n    @need_refresh = false\n")}
+            s=edit(s,'update') do |m|
+              m=one(m,"    if $game_map.need_refresh\n      refresh\n    end\n","    SL518.bind_map(self) unless SL518.bound?(self)\n    if $game_map.need_refresh\n      refresh\n    elsif SL518.pending?\n      SL518.flush_map\n    end\n")
+              one(m,"    for common_event in @common_events.values\n      common_event.update\n    end\n","    SL518.active_common(self).each{|ce|ce.update}\n")
+            end
+            src[21]=s
+            s=src[72]
+            %w[command_121 command_122 command_123].each do |n|
+              s=edit(s,n){|m|one(m,"    $game_map.need_refresh = true\n",'')}
+            end
+            s=edit(s,'command_121') do |m|
+              m=one(m,'$game_map.common_events.each_value do |common_event|','SL518.common_for(i).each do |common_event|')
+              one(m,'$game_map.events.each_value do |event|','SL518.events_for(i).each do |event|')
+            end
+            src[72]=s
+            # Existing native passive activation: only a landed nonlethal hit.
+            s=src[71]
+            s=one(s,"module SL49\n","module SL49\n  SL518_PASSIVE=#{passive.inspect}\n")
+            s=edit(s,'self.pc_attack'){|m|one(m,"    combat_touch(e)\n",'')}
+            s=edit(s,'self.apply_damage') do |m|
+              a="    SLV541.record_damage(mid,var,before,after,actor_id)\n    combat_touch(e)\n"
+              one(m,a,<<'REPLACE')
+              SLV541.record_damage(mid,var,before,after,actor_id)
+              if after<row[1]
+                tok=e.instance_variable_get(:@sl_target_actor_id)
+                if !tok || tok[0]==0 || !SL411.member_event(tok[0])
+                  e.instance_variable_set(:@sl_target_actor_id,[actor_id])
+                end
+                ch=SL518_PASSIVE[mid] && SL518_PASSIVE[mid][eid]
+                if ch
+                  key=[mid,eid,ch]
+                  $game_self_switches[key]=true unless $game_self_switches[key]
+                end
+                combat_touch(e)
+              else
+                SL518.clear_target(e)
+                SL518.monster_end(e)
+              end
+          REPLACE
+            end
+            s=edit(s,'self.combat_touch'){|m|one(m,"    e.instance_variable_set(:@sl516_combat_at,Graphics.frame_count) if e\n","    return unless e\n    e.instance_variable_set(:@sl516_combat_at,Graphics.frame_count)\n    SL518.monster_touch(e)\n")}
+            # No cache-key construction at every actual attack. Preserve the formula.
+            s=edit(s,'self.attack_terms') do |m|
+              a=m.index("    key=[\n");b=m.index("    st,dx=combat_stats(a)\n",a||0)
+              ck(a&&b&&m[a...b].include?('@sl516_terms'),'attack cache boundaries')
+              m=m[0...a]+m[b..-1]
+              one(m,"    @sl516_terms[a.id]=[key,terms]\n",'')
+            end
+            src[71]=s
+            # Actual page replacement sets the combat-command flags once.
+            s=src[26]
+            s=one(s,"    @list = @page.list\n","    @list = @page.list\n    @sl518_contact=@list.any?{|c|c.code==111 && c.parameters==[11,13]}\n    @sl518_prep=@list.any?{|c|c.code==355 && c.parameters[0,3]==['SL49_PC_PREP',@map_id,@id]}\n    SL518.clear_target(self) unless @sl518_prep\n")
+            s=one(s,"      @list = nil\n","      @list = nil\n      @sl518_contact=@sl518_prep=false\n      SL518.clear_target(self)\n      SL518.monster_end(self) if @sl516_combat_at\n")
+            s=one(s,"  def sl_combat_target\n",<<'REPLACE')
+            def sl518_contact?
+              return @sl518_contact if defined?(@sl518_contact)
+              @sl518_contact=!!(@list && @list.any?{|c|c.code==111 && c.parameters==[11,13]})
+            end
+            def sl518_prep?
+              return @sl518_prep if defined?(@sl518_prep)
+              @sl518_prep=!!(@list && @list.any?{|c|c.code==355 && c.parameters[0,3]==['SL49_PC_PREP',@map_id,@id]})
+            end
+            def sl_combat_target
+          REPLACE
+            s=one(s,'    @sl_target_actor_id[0]=0 unless t',"    unless t\n      @sl_target_actor_id[0]=0\n      SL518.monster_end(self) if @sl516_combat_at\n    end")
+            s=one(s,'e.list.any?{|c|c.code==111 && c.parameters==[11,13]}','e.sl518_contact?')
+            n=s.scan("t.list.any?{|c|c.code==355 && c.parameters[0,3]==['SL49_PC_PREP',$game_map.map_id,t.id]}").size
+            ck(n==2,'companion PC eligibility paths');s=s.gsub("t.list.any?{|c|c.code==355 && c.parameters[0,3]==['SL49_PC_PREP',$game_map.map_id,t.id]}",'t.sl518_prep?')
+            # Range is evaluated at attack start, on a changed position, and at impact.
+            s=one(s,"      if a.weapon_id!=p[4] || elapsed<0 || elapsed>=duration || !t || !SL411.in_range?(self,t,w[6]=='bow')\n",<<'REPLACE')
+                invalid=a.weapon_id!=p[4] || elapsed<0 || elapsed>=duration || !t
+                if !invalid && (p[5]!=@x || p[6]!=@y || p[7]!=t.x || p[8]!=t.y)
+                  p[5]=@x;p[6]=@y;p[7]=t.x;p[8]=t.y
+                  invalid=!SL411.in_range?(self,t,w[6]=='bow')
+                end
+                if invalid
+          REPLACE
+            s=one(s,"      a.weapon_id\n    ]\n","      a.weapon_id,@x,@y,t.x,t.y\n    ]\n")
+            # Do not write inactive companion fields every frame.
+            s=one(s,"      @sl411_visual=nil\n      @sl411_attack=nil\n      @sl411_enemy=nil\n      @sl411_ready=nil\n      @sl411_dead_at=nil\n      @sl411_hit_at=nil\n",<<'REPLACE')
+                if @sl411_visual || @sl411_attack || @sl411_enemy || @sl411_ready || @sl411_dead_at || @sl411_hit_at
+                  @sl411_visual=@sl411_attack=@sl411_enemy=@sl411_ready=@sl411_dead_at=@sl411_hit_at=nil
+                end
+          REPLACE
+            s=one(s,"  def self.sl517_clear\n","  def self.sl518_locked_target\n    @sl517_lock && @sl517_lock[2]\n  end\n\n  def self.sl517_clear\n")
+            src[26]=s
+            s=src[27]
+            s=one(s,<<'OLD',<<'NEW')
+              if Input.dir4!=0 || Input.trigger?(Input::B)
+                SL411.sl517_clear
+              elsif t=SL411.sl515_target(self)
+                SL411.sl517_face(self,t)
+              end
+          OLD
+              if SL411.sl518_locked_target && (Input.dir4!=0 || Input.trigger?(Input::B))
+                SL411.sl517_clear
+              end
+          NEW
+            src[27]=s
+            # Companion-only separation must not enumerate every map event.
+            s=src[23]
+            s=edit(s,'sl46_yield_at'){|m|one(m,'events=$game_map.events.values','events=SL411.members.values')}
+            s=edit(s,'sl46_before_step'){|m|one(m,'$game_map.events.values.any?','SL411.members.values.any?')}
+            src[23]=s
+            # Party status: actual changes dirty the relevant display; DPS uses that event.
+            s=src[78]
+            s=one(s,'    @sl58_status_window.refresh if @sl58_status_window','    SL518.flush_status(@sl58_status_window)')
+            s=one(s,"    @sl58_status_window=Window_SLPartyStatus.new\n","    SL518.dirty(true,true,true)\n    @sl58_status_window=Window_SLPartyStatus.new\n")
+            s=one(s,"    SLV14Skills.sync\n    return\n","    SL518.flush_skills\n    return\n")
+            s=edit(s,'calculated_dps') do |m|
+              a=m.index("    @sl516_dps||={}\n");b=m.index("    value=['small','large'].map do |size|\n",a||0)
+              ck(a&&b,'DPS cache boundaries');m=m[0...a]+m[b..-1]
+              one(m,"    @sl516_dps[a.id]=[key,value]\n",'')
+            end
+            s=one(s,"      dps=calculated_dps(a)\n","      @sl518_stats||={}\n      stat=@sl518_stats[a.id]||=[a.maxhp,a.maxsp,10-a.pdef,a.mdef,calculated_dps(a)]\n      dps=stat[4]\n")
+            s=one(s,"        a.maxhp,\n        a.sp,\n        a.maxsp,\n","        stat[0],\n        a.sp,\n        stat[1],\n")
+            s=one(s,"        10-a.pdef,\n        a.mdef,\n","        stat[2],\n        stat[3],\n")
+            src[78]=s
+            s=src[130];ck(s.scan(/^    SLHotbar\.sync\s*$/).size==3,'hotbar update calls')
+            s=s.gsub(/^    SLHotbar\.sync[ \t]*$/,'    SL518.flush_items')
+            a="      value = (value[0, 9] || []) + Array.new([9 - value.size, 0].max, 0)\n"
+            ck(s.scan(a).size==2,'slot normalization paths');s=s.gsub(a,"      value = (value[0, 9] || []) + Array.new([9 - value.size, 0].max, 0) if value.size!=9\n")
+            src[130]=s
+            # Speed computation on its actual causes; original buff clock is kept.
+            s=src[133]
+            s=one(s,"      # Re-evaluate on every map update; never change polymorph or timers.\n      apply_movement\n",<<'REPLACE')
+                if SL518.speed_dirty? && !$game_player.move_route_forcing
+                  apply_movement
+                  SL518.speed_clean
+                end
+          REPLACE
+            src[133]=s
+            s=src[23];s=one(s,"  def force_move_route(move_route)\n","  def force_move_route(move_route)\n    SL518.speed_dirty if self.equal?($game_player)\n");src[23]=s
+            # Native HUD assets and coordinates remain; allocate monster HUDs on demand.
+            s=src[125];a=s.index(/^class S_Monster_Hud < Sprite[ \t]*$/);b=s.index(/^class Scene_Map[ \t]*$/);ck(a&&b&&a<b,'HUD classes')
+            actor=s[0...a];monster=s[a...b];scene=s[b..-1]
+            actor=edit(actor,'initialize'){|m|one(m,"    visible_update\n","    SL518.register_hud(@sl_actor_id,self)\n    @sl518_dirty=false\n    visible_update\n")}
+            actor=edit(actor,'dispose'){|m|one(m,"  def dispose\n","  def dispose\n    SL518.unregister_hud(@sl_actor_id,self)\n")}
+            actor=edit(actor,'update') do |m|
+              m=one(m,"     hp_flow_update\n     sp_flow_update\n",<<'REPLACE')
+              if @sl518_dirty || @hp_width_old!=@hp_width || @sp_width_old!=@sp_width
+                @sl518_dirty=false
+                hp_flow_update
+                sp_flow_update
+              end
+          REPLACE
+              m
+            end
+            monster=edit(monster,'visible_update') do |m|
+              m=one(m,'id=tok ? tok[0] : 1','id=tok && tok[0]')
+              m=one(m,"live=sl516_read &&","live=sl518_read_once &&")
+              m
+            end
+            monster=one(monster,"  def visible_update\n",<<'REPLACE')
+            def sl518_read_once
+              return @sl518_read_ok unless @sl518_read_dirty || !defined?(@sl518_read_ok)
+              @sl518_read_dirty=false
+              @sl518_read_ok=sl516_read
+            end
+
+            def visible_update
+          REPLACE
+            monster=edit(monster,'update') do |m|
+              one(m,"    hp_flow_update\n    sp_flow_update\n    hud_pos_update\n",<<'REPLACE')
+              if @sl518_dirty || @hp_width_old!=@hp_width || @sp_width_old!=@sp_width
+                @sl518_dirty=false
+                hp_flow_update
+                sp_flow_update
+              end
+              hud_pos_update
+          REPLACE
+            end
+            scene=edit(scene,'sl516_sync_monster_huds'){|m|HUD_SCENE.chomp}
+            scene=one(scene,"    sl516_sync_monster_huds\n    @sl516_monster_shuds.each_value{|h|h.update}\n",<<'REPLACE')
+              @sl516_monster_shuds.delete_if do |id,h|
+                h.update
+                e=@sl516_monster_events[id]
+                remove=!e || !e.instance_variable_get(:@sl516_combat_at)
+                h.dispose if remove
+                remove
+              end
+          REPLACE
+            src[125]=actor+monster+scene
+            # Locked target display reads the existing selection, not attack eligibility.
+            s=src[97]
+            s=one(s,'    sl515_target=SL411.sl515_target($game_player)','    sl515_target=SL411.sl518_locked_target')
+            # Ground rendering: no repeated chunk-set reconstruction at a stationary camera.
+            s=edit(s,'slti_update_terrain') do |m|
+              m=one(m,"    return if vw<=0 || vh<=0\n",<<'REPLACE')
+              return if vw<=0 || vh<=0
+              return if !@sl518_ground_pending && @sl518_gx==sx && @sl518_gy==sy && @sl518_gw==vw && @sl518_gh==vh
+              @sl518_gx=sx;@sl518_gy=sy;@sl518_gw=vw;@sl518_gh=vh
+          REPLACE
+              a="    if @slti_r111_last_camera==camera_key &&\n       required.keys.all?{|key|@slti_chunks.has_key?(key)}\n      return\n    end\n"
+              m=one(m,a,'')
+              one(m,"    target=required.keys.find{|key|!@slti_chunks.has_key?(key)}\n","    target=required.keys.find{|key|!@slti_chunks.has_key?(key)}\n    @sl518_ground_pending=!!target\n")
+            end
+            src[97]=s
+            s=src[135]
+            s=edit(s,'sl_v241_refresh') do |m|
+              m=one(m,"    return if vw<=0 || vh<=0 || !$game_player\n",<<'REPLACE')
+              return if vw<=0 || vh<=0 || !$game_player
+              px=$game_player.x;py=$game_player.y
+              return if !@sl518_upper_pending && @sl518_ux==camx && @sl518_uy==camy && @sl518_uw==vw && @sl518_uh==vh && @sl518_px==px && @sl518_py==py
+              @sl518_ux=camx;@sl518_uy=camy;@sl518_uw=vw;@sl518_uh=vh;@sl518_px=px;@sl518_py=py
+          REPLACE
+              one(m,"    target=active.keys.find{|key|@sl_v241_fg_lookup[key] && !@sl_v241_upper[key]}\n","    target=active.keys.find{|key|@sl_v241_fg_lookup[key] && !@sl_v241_upper[key]}\n    @sl518_upper_pending=!!target\n")
+            end
+            src[135]=s+"\n"+RUNTIME
             changed=src.each_index.select{|i|src[i]!=old[i]}
-            ck(changed==[24,25,28],"script scope #{changed.inspect}")
+            ck(changed==[21,23,26,27,71,72,78,97,125,130,133,135],"script scope #{changed.inspect}")
             changed.each{|i|RubyVM::InstructionSequence.compile(src[i])}
+            %w[self.pc_attack self.physical_damage self.npc_hit self.npc_damage self.regen_tick].each do |n|
+              a=body(old[71],n);b=body(src[71],n)
+              ck(n=='self.pc_attack' ? b==a.sub("    combat_touch(e)\n",'') : a==b,"combat formula #{n}")
+            end
             changed
           end
 
-          def patch(path)
-            rows=Marshal.load(File.binread(path));ck(rows.size==137,'script count')
-            before=rows.map{|r|Marshal.dump(r)}
-            raw=rows.map{|r|Zlib::Inflate.inflate(r[2])}
-            # These two scripts were untouched by all intervening V5.16/V5.17 patches.
-            ck(Digest::SHA256.hexdigest(raw[24])=='22ac1d0492174f4ad2c1f827eb7054ef8c99d1d4d7b0b5e1e20fec0a99eabc25','native movement source 24')
-            ck(Digest::SHA256.hexdigest(raw[25])=='903aa848f80f6981c81f559023837949196f21c92ebf36b18d389fc1f680cbb5','native movement source 25')
-            src=raw.map{|s|norm(s)}
-            changed=patch_sources(src)
+          def patch(root)
+            p=File.join(root,'Scripts.rxdata');rows=rx(p);ck(rows.size==137,'scripts')
+            raw=rows.map{|r|Zlib::Inflate.inflate(r[2])};src=raw.map{|s|norm(s)}
+            ck(src.none?{|s|s.include?('module SL518')},'already V5.18')
+            ck(src[24].include?('def sl517_hit_active?') && src[26].include?('MONSTER_REACTION='),'V5.17 hit-stop source')
+            passive=audit(root,src);before=rows.map{|r|Marshal.dump(r)}
+            changed=patch_sources(src,passive)
             changed.each do |i|
-              s=raw[i].include?("\r\n") ? src[i].gsub("\n","\r\n") : src[i]
-              rows[i][2]=Zlib::Deflate.deflate(s.b)
+              t=raw[i].include?("\r\n") ? src[i].gsub("\n","\r\n") : src[i]
+              rows[i][2]=Zlib::Deflate.deflate(t.b)
             end
             ck(rows.each_index.select{|i|Marshal.dump(rows[i])!=before[i]}==changed,'archive scope')
-            out=Marshal.dump(rows)
-            ck(Marshal.dump(Marshal.load(out))==out,'archive roundtrip')
-            File.binwrite(path,out)
-            puts 'PASS scripts [24,25,28] only; existing hit data, damage, attack, HUD and death code preserved'
+            out=Marshal.dump(rows);ck(Marshal.dump(Marshal.load(out))==out,'roundtrip')
+            File.binwrite(p,out);puts "PASS changed scripts #{changed.inspect}"
           end
           patch(ARGV.fetch(0)) if __FILE__==$0
           RUBY
-          cat > /tmp/sl517/verify.rb <<'VERIFY'
-          require_relative 'patch'
-          rows=Marshal.load(File.binread(ARGV.fetch(0)))
-          src=rows.map{|r|norm(Zlib::Inflate.inflate(r[2]))}
-          module Graphics
-            class << self; attr_accessor :frame_count; end
-            def self.frame_rate;50;end
+          cat > /tmp/sl518/verify518.rb <<'RUBY'
+          require_relative 'patch518'
+          # Execute the actual notification/queue implementation independently of RGSS.
+          module SL411
+            def self.sl517_clear; end
           end
-          module SLV229;module Speed;def self.fps;50;end;end;end
-          module SL49;def self.weapon(a);a.test_weapon;end;end
-          module SL411;def self.sl515_target(e);nil;end;end
-          forms=src[26].scan(/^  FORMS=\{.*?^  \}[ \t]*$/m)
-          ck(forms.size==1,'forms source');SL411.module_eval(forms[0])
-          %w[MOTIONS ACTOR_HIT MONSTER_REACTION].each do |k|
-            l=src[26].lines.select{|x|x.start_with?('  '+k+'=')}
-            ck(l.size==1,"constant #{k}");SL411.module_eval(l[0])
+          module SL49
+            HP_BINDINGS={}
           end
-          %w[body motion sl517_frame].each do |n|
-            a=src[26].scan(/^  def self\.#{n}\([^\n]*\)\n.*?^  end[ \t]*$/m)
-            ck(a.size==1,"method #{n}");SL411.module_eval(a[0])
+          class Scene_Map;end
+          module SLHotbar
+            def self.sync; @calls=(@calls||0)+1; end
+            def self.calls; @calls||0; end
           end
-          [23,24,25].each{|i|eval(src[i])}
-          class Game_Player < Game_Character;end
-          class Game_Event < Game_Character
-            attr_accessor :test_slot
-            def sl46_slot;@test_slot;end
+          module SLV14Skills
+            def self.sync; @calls=(@calls||0)+1; end
+            def self.calls; @calls||0; end
           end
-          # Collision-free test map; movement, route and interpolation methods are original.
-          class Game_Character
-            def passable?(*a);true;end
-            def sl46_before_step(*a);true;end
+          eval(RUNTIME.split("SL518.watch(Game_Switches",2)[0])
+          Condition=Struct.new(:switch1_valid,:switch1_id,:switch2_valid,:switch2_id,:variable_valid,:variable_id,:variable_value,:self_switch_valid,:self_switch_ch)
+          Page=Struct.new(:condition)
+          Source=Struct.new(:pages)
+          class Ev
+            attr_reader :id,:calls
+            def initialize(id,c);@id=id;@event=Source.new([Page.new(c)]);@calls=0;end
+            def refresh;@calls+=1;end
           end
-          Actor=Struct.new(:id,:hp,:test_weapon)
-          Route=Struct.new(:list,:skippable,:repeat)
-          Cmd=Struct.new(:code,:parameters)
-          $game_actors={}
-          # Execute the actual renderer's reaction-selection block, not a separate timing table.
-          a=src[28].index(/^    @sl517_reaction=false\n/)
-          b=src[28].index("graphic=v ? v[0] : @character.character_name\n",a)
-          ck(a&&b,'reaction renderer boundary')
-          class RenderProbe
-            def initialize(c);@character=c;end
+          class CE
+            attr_reader :trigger,:switch_id,:calls
+            def initialize(id,s,active);@common_event_id=id;@trigger=2;@switch_id=s;@interpreter=active ? Object.new : nil;@calls=0;end
+            def refresh;@calls+=1;@interpreter=$game_switches[@switch_id] ? Object.new : nil;end
           end
-          RenderProbe.class_eval("def hit?\nv=nil\n"+src[28][a...b]+"\n@sl517_reaction\nend")
-          def coords(c)
-            [c.x,c.y,c.real_x,c.real_y,c.direction,c.instance_variable_get(:@jump_count),c.instance_variable_get(:@move_route_index)]
-          end
+          Map=Struct.new(:map_id,:events,:common_events)
+          a=Ev.new(1,Condition.new(true,10,false,0,false,0,0,false,'A'))
+          b=Ev.new(2,Condition.new(false,0,false,0,true,20,5,true,'A'))
+          c=CE.new(1,10,false);d=CE.new(2,11,true)
+          $game_switches=Hash.new(false);$game_switches[11]=true
+          $game_map=Map.new(1,{1=>a,2=>b},{1=>c,2=>d})
+          SL518.bind_map($game_map)
+          1000.times{ck(!SL518.pending?,'idle queue');ck(SL518.active_common($game_map)==[d],'active common')}
+          ck([a.calls,b.calls,c.calls,d.calls]==[0,0,0,0],'idle refresh')
+          SL518.variable_changed(20,1,4);ck(!SL518.pending?,'threshold not crossed')
+          SL518.variable_changed(20,4,5);SL518.flush_map
+          ck([a.calls,b.calls]==[0,1],'threshold change only')
+          $game_switches[10]=true;SL518.switch_changed(10);SL518.flush_map
+          ck([a.calls,b.calls,c.calls,d.calls]==[1,1,1,0],'switch indexed refresh')
+          ck(SL518.active_common($game_map)==[c,d],'CE activation')
+          $game_switches[10]=false;SL518.switch_changed(10);SL518.flush_map
+          ck(SL518.active_common($game_map)==[d],'CE deactivation')
+          SL518.self_changed([1,2,'A']);SL518.flush_map;ck(b.calls==2,'self-switch')
+          SL518.flush_items;SL518.flush_skills
+          1000.times{SL518.flush_items;SL518.flush_skills}
+          ck(SLHotbar.calls==1 && SLV14Skills.calls==1,'idle UI')
+          puts 'PASS 1000 idle cycles, switch/variable/self-switch dispatch, active CE list and UI notifications'
+          RUBY
+          ruby -c /tmp/sl518/patch518.rb
+          ruby -c /tmp/sl518/verify518.rb
+          ruby /tmp/sl518/verify518.rb
+          ruby /tmp/sl518/patch518.rb site/knight/gameasync/Data
 
-          def exercise(c,ticks)
-            r=RenderProbe.new(c)
-            n=ticks.sum*2
-            c.instance_variable_set(:@x,2);c.instance_variable_set(:@y,3)
-            c.instance_variable_set(:@real_x,2*128-48);c.instance_variable_set(:@real_y,3*128)
-            before=coords(c)
-            n.times do |age|
-              Graphics.frame_count=100+age
-              ck(c.sl517_hit_active? && r.hit?,'render and movement clocks differ')
-              c.update
-              c.update_move
-              c.update_jump
-              STEPS.each{|k|k=='jump' ? c.jump(1,1) : c.send(k)}
-              ck(coords(c)==before,'movement during reaction')
-            end
-            Graphics.frame_count=100+n
-            ck(!c.sl517_hit_active? && !r.hit?,'reaction expiry')
-            c.update_move
-            ck(c.real_x>before[2] && c.real_x<2*128,'resume same step without snapping')
-            n
-          end
-          count=0;cases=0
-          SL411::ACTOR_HIT.each do |body,byweapon|
-            byweapon.each do |kind,ticks|
-              [1,4,5,6].each do |id|
-                c=id==1 ? Game_Player.new : Game_Event.new
-                c.test_slot=id if id!=1
-                w=Array.new(9);w[6]=kind
-                a=Actor.new(id,30,w)
-                a.instance_variable_set(:@sl43_form,SL411::FORMS.key(body))
-                a.instance_variable_set(:@sl417_base_graphic,'test') if id==1
-                $game_actors[id]=a
-                c.instance_variable_set(:@sl411_hit_at,100)
-                count+=exercise(c,ticks);cases+=1
-              end
-            end
-          end
-          SL411::MONSTER_REACTION.each do |spr,m|
-            c=Game_Event.new
-            c.instance_variable_set(:@character_name,"SL513_#{spr}_L_4_4_17")
-            c.instance_variable_set(:@sl516_hit_fx,[nil,100])
-            count+=exercise(c,m[3]);cases+=1
-          end
-          ck(cases==189,'44 weapon forms x 4 actor slots + 13 monsters')
-          puts "PASS #{cases} actor/monster combinations, #{count} exact render-active frames; all movement entry points and resume tested"
-          # Forced route at rest, including skippable movement, must not advance its index.
-          c=Game_Player.new
-          $game_actors[1]=Actor.new(1,30,[0,0,0,0,0,0,'sword'])
-          c.instance_variable_set(:@sl411_hit_at,100)
-          Graphics.frame_count=100
-          c.instance_variable_set(:@move_route,Route.new([Cmd.new(1,[]),Cmd.new(0,[])],true,false))
-          c.instance_variable_set(:@move_route_forcing,true)
-          before=coords(c)
-          c.move_type_custom
-          ck(coords(c)==before,'skippable route consumed movement')
-          c.instance_variable_set(:@wait_count,2)
-          c.update
-          ck(c.instance_variable_get(:@wait_count)==1,'ordinary wait timer stopped')
-          Graphics.frame_count=100+SL411::ACTOR_HIT[3213]['sword'].sum*2
-          c.move_type_custom
-          ck(c.y==1 && c.instance_variable_get(:@move_route_index)==1,'route resume')
-          # No-hit and death do not create a new hit lock.
-          c=Game_Player.new
-          ck(!c.sl517_hit_active?,'no hit locked')
-          c.move_right
-          ck(c.x==1,'normal movement')
-          c.instance_variable_set(:@sl411_hit_at,Graphics.frame_count)
-          $game_actors[1].hp=0
-          ck(!c.sl517_hit_active?,'dead actor hit lock')
-          # A real in-progress jump pauses at its exact position and resumes.
-          $game_actors[1].hp=30
-          c=Game_Player.new
-          c.jump(1,1)
-          c.update_jump
-          before=coords(c)
-          c.instance_variable_set(:@sl411_hit_at,200)
-          Graphics.frame_count=200
-          c.update
-          ck(coords(c)==before,'in-progress jump moved')
-          # A second successful hit extends only the existing reaction clock.
-          Graphics.frame_count=220
-          c.instance_variable_set(:@sl411_hit_at,220)
-          Graphics.frame_count=228
-          c.update
-          ck(coords(c)==before && c.sl517_hit_active?,'second hit freeze')
-          Graphics.frame_count=248
-          c.update
-          ck(!c.sl517_hit_active? && c.instance_variable_get(:@jump_count)==before[5]-1,'jump resume')
-          puts 'PASS in-progress jump and consecutive hit clock'
-          # Pending companion teleport: exercise the exact existing effect block.
-          class FxProbe
-            attr_reader :disposed
-            def disposed?;!!@disposed;end
-            def dispose;@disposed=true;end
-          end
-          TeleportCharacter=Struct.new(:effect,:teleported,:transparent) do
-            def instance_variable_get(k);k==:@sl_healer_teleport ? effect : super;end
-            def instance_variable_set(k,v);k==:@sl_healer_teleport ? self.effect=v : super;end
-            def moveto(x,y);self.teleported=[x,y];end
-            def screen_x;100;end
-            def screen_y;100;end
-            def screen_z(h);100;end
-          end
-          class TeleportProbe
-            attr_accessor :x,:y,:z,:visible
-            def initialize(c,fx);@character=c;@sl_healer_fx=fx;@ch=32;@visible=true;end
-          end
-          a=src[28].index("    effect = @character.instance_variable_get(:@sl_healer_teleport)\n")
-          b=src[28].index("\n  end\n  def dispose\n",a)
-          ck(a&&b,'actual teleport block')
-          TeleportProbe.class_eval("def tick(hit)\n@sl517_reaction=hit\n"+src[28][a...b]+"\nend")
-          e=TeleportCharacter.new([2,3,100],nil,false);fx=FxProbe.new;p=TeleportProbe.new(e,fx)
-          Graphics.frame_count=150
-          p.tick(true)
-          ck(e.teleported.nil? && e.effect==[2,3,100] && fx.disposed? && p.visible,'teleport during hit')
-          p.tick(false)
-          ck(e.teleported==[2,3] && e.effect.nil?,'teleport resumes')
-          puts 'PASS forced route index, wait, ordinary movement, death exclusion, pending teleport resume'
-          VERIFY
-          ruby -c /tmp/sl517/patch.rb
-          ruby -c /tmp/sl517/verify.rb
-          ruby /tmp/sl517/patch.rb site/knight/gameasync/Data/Scripts.rxdata
-          ruby /tmp/sl517/verify.rb site/knight/gameasync/Data/Scripts.rxdata
-
-      - name: Refresh script hash and verify exact scope
+      - name: Register V5.18 and verify exact file changes
         shell: bash
         run: |
           set -euo pipefail
@@ -335,9 +693,12 @@ jobs:
           from pathlib import Path
           import hashlib,json,re
           root=Path('site');game=root/'knight';data=game/'gameasync/Data'
-          before=json.loads(Path('/tmp/sl517/before.json').read_text())
-          old=Path('/tmp/sl517/old-md5.txt').read_text()
+          before=json.loads(Path('/tmp/sl518/before.json').read_text())
+          old=Path('/tmp/sl518/old-md5.txt').read_text()
           mapper=game/'gameasync/mapping.js';page=game/'index.html'
+          loader=game/'js/sl-assets-v229r115.js';bitmap=game/'gameasync/bitmap-map.js'
+          packs=list(game.rglob('shared-v229r115.pack'));assert len(packs)==1
+          pack=packs[0]
           def rel(p):return p.relative_to(root).as_posix()
           def digest(p,kind='sha256'):
               with p.open('rb') as f:return hashlib.file_digest(f,kind).hexdigest()
@@ -345,23 +706,33 @@ jobs:
           m=mapper.read_bytes();a=('Data/Scripts.rxdata?h='+old).encode();b=('Data/Scripts.rxdata?h='+new).encode()
           assert m.count(a)==1
           mapper.write_bytes(m.replace(a,b,1))
+          s=loader.read_text('utf8');assert s.count("var version='V5.17';")==1
+          s=s.replace("var version='V5.17';","var version='V5.18';",1)
+          pat=r'(shared-v229r115\.pack\?v=)([vV])5\.17(&h=)'+before[rel(pack)][:16]
+          s,n=re.subn(pat,lambda m:m[1]+m[2]+'5.18'+m[3]+before[rel(pack)][:16],s)
+          assert n==1,'shared pack URL'
+          loader.write_text(s,'utf8')
           html=page.read_text('utf8')
-          pat=r'(gameasync/mapping\.js\?v=[vV]5\.17&(?:amp;)?h=)'+before[rel(mapper)][:16]
-          html,n=re.subn(pat,lambda m:m[1]+digest(mapper)[:16],html)
-          assert n==1,'mapping URL'
+          for p,url,count in [(mapper,'gameasync/mapping.js',1),(bitmap,'gameasync/bitmap-map.js',2),(loader,'js/sl-assets-v229r115.js',1)]:
+              pat='('+re.escape(url)+r'\?v=)([vV])5\.17(&(?:amp;)?h=)'+before[rel(p)][:16]
+              html,n=re.subn(pat,lambda m:m[1]+m[2]+'5.18'+m[3]+digest(p)[:16],html)
+              assert n==count,(url,n,count)
           page.write_text(html,'utf8')
           after={rel(p):digest(p) for p in root.rglob('*') if p.is_file()}
           assert set(after)==set(before)
           actual={k for k in before if before[k]!=after[k]}
-          expected={rel(data/'Scripts.rxdata'),rel(mapper),rel(page)}
+          expected={rel(data/'Scripts.rxdata'),rel(mapper),rel(loader),rel(page)}
           assert actual==expected,actual^expected
           assert len(after)==6265
-          print('PASS only 3 files changed; all other 6262 files preserved')
+          assert after[rel(pack)]==before[rel(pack)]
+          print('PASS only 4 files changed; all other 6261 files preserved')
           for n in sorted(actual):print('CHANGED',n)
           PYTHON
           node --check site/knight/gameasync/mapping.js
+          node --check site/knight/gameasync/bitmap-map.js
+          node --check site/knight/js/sl-assets-v229r115.js
 
-      - name: Upload corrected V5.17 deployment
+      - name: Upload V5.18 deployment
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -374,6 +745,6 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy V5.17
+      - name: Deploy V5.18
         id: deployment
         uses: actions/deploy-pages@v5
