@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.23 | Conditional Combat and Bitmap Reuse
+name: build-slknight-web.yml | V5.24 | Item Functions and Equipment Enchantment
 
 "on":
   workflow_dispatch:
@@ -22,38 +22,33 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Restore exact V5.22 deployment
+      - name: Restore exact V5.23 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: "47255815669"
+          run-id: "47263822527"
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify V5.22 deployment
+      - name: Verify V5.23 baseline
         shell: bash
         run: |
           set -euo pipefail
 
           test -s baseline/artifact.tar
-
-          mkdir -p site /tmp/sl523
-
+          mkdir -p site /tmp/sl524
           tar -xf baseline/artifact.tar -C site
-
           rm -rf baseline
 
           python3 - <<'PYTHON'
           from pathlib import Path
-          import hashlib,json,re
+          import hashlib,json
 
           root=Path('site')
           game=root/'knight'
           ga=game/'gameasync'
           data=ga/'Data'
-          tmp=Path('/tmp/sl523')
-
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
           def digest(p,kind='sha256'):
@@ -66,904 +61,1991 @@ jobs:
               if p.is_file()
           }
 
-          assert len(before)==6302,len(before)
-
-          loader=game/'js/sl-assets-v229r115.js'
-          js=loader.read_text('utf8')
-
-          assert js.count("var version='V5.22';")==1
-
+          assert len(before)==6302
           assert before['knight/js/drive.js']==(
               'f067948f17c115bc78aaea04a3bd83f14'
               'ad8b5b325c528e56f273a2c13bce502'
           )
 
-          direct=re.findall(
-              r'var directBitmapKeys=(\{[^\n]*\});',
-              js
-          )
+          loader=game/'js/sl-assets-v229r115.js'
 
-          assert len(direct)==1
-          assert len(json.loads(direct[0]))==169
-
-          maps=sorted(
-              int(re.search(
-                  r'Map(\d{3})\.rxdata$',
-                  p.name
-              )[1])
-              for p in data.glob(
-                  pre+'Map[0-9][0-9][0-9].rxdata'
-              )
-          )
-
-          assert maps==list(range(1,43))+[47,48,49,50]
-
-          scripts=data/'Scripts.rxdata'
-          md5=digest(scripts,'md5')
-
-          mapping=(ga/'mapping.js').read_text('utf8')
-
-          assert mapping.count(
-              'Data/Scripts.rxdata?h='+md5
+          assert loader.read_text('utf8').count(
+              "var version='V5.23';"
           )==1
 
-          (tmp/'before.json').write_text(
+          assert len(list(
+              data.glob(pre+'Map[0-9][0-9][0-9].rxdata')
+          ))==46
+
+          mapping=(ga/'mapping.js').read_text('utf8')
+          md5={}
+
+          for n in [
+              'Items','Weapons','Armors','Skills',
+              'Classes','CommonEvents','Scripts'
+          ]:
+              p=data/(
+                  ('' if n=='Scripts' else pre)+n+'.rxdata'
+              )
+              md5[p.name]=digest(p,'md5')
+              assert mapping.count(
+                  'Data/'+p.name+'?h='+md5[p.name]
+              )==1
+
+          Path('/tmp/sl524/before.json').write_text(
               json.dumps(before)
           )
 
-          (tmp/'maps.json').write_text(
-              json.dumps(maps)
+          Path('/tmp/sl524/md5.json').write_text(
+              json.dumps(md5)
           )
 
-          (tmp/'scripts-md5.txt').write_text(md5)
-
-          (tmp/'original-loader.js').write_bytes(
-              loader.read_bytes()
-          )
-
-          (tmp/'original-index.html').write_bytes(
-              (game/'index.html').read_bytes()
-          )
-
-          print('PASS exact V5.22 deployment')
-          print('PASS 6302 original files')
-          print('PASS 46 original maps')
-          print('PASS 169 optimized bitmap identities')
-          print('PASS original native drive.js')
+          print('PASS exact V5.23 baseline')
           PYTHON
 
-      - name: Defer gameplay resources until map entry
+      - name: Prepare item runtime
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl523/patch.py <<'PYTHON'
-          from pathlib import Path
-          import json,re,sys
+          cat > /tmp/sl524/runtime.rb <<'RUBY'
+          # encoding: UTF-8
 
-          def one(s,a,b):
-              assert s.count(a)==1,(a[:160],s.count(a))
-              return s.replace(a,b,1)
+          module SL524
 
-          def unique(pattern,s):
-              ms=list(re.finditer(pattern,s))
-              assert len(ms)==1,(pattern,len(ms))
-              return ms[0]
+            def self.actor
+              $game_actors[1]
+            end
 
-          def patch(html,js):
-              oldh,oldj=html,js
+            def self.live?
+              actor && actor.hp>0
+            end
 
-              assert js.count("var version='V5.22';")==1
-              assert 'var directBitmapKeys=' in js
+            def self.frame
+              Graphics.frame_count
+            end
 
-              boot='window.slR115BootIcons();'
+            def self.fps
+              SLV229::Speed.fps
+            end
 
-              assert html.count(boot)==1
+            def self.state
+              s=$game_system.instance_variable_get(:@sl524_state)
+              unless s.is_a?(Hash)
+                s={}
+                $game_system.instance_variable_set(:@sl524_state,s)
+              end
+              s
+            end
 
-              assert (
-                  'createDummies();'+boot+
-                  'window.restoreLocalFilesBeforeRun();'
-              ) in html
+            def self.msg(s)
+              $메세지.set_text2(s)
+              true
+            end
 
-              html=one(html,boot,'')
+            def self.buff?(k)
+              state[k].to_i>frame
+            end
 
-              assets=[]
+            def self.setbuff(k,t)
+              state[k]=frame+t*fps
+            end
 
-              for var,kind,tag,count in [
-                  ('slAttackSheets','Animations','SLANIMERR',25),
-                  ('slAttackCoords','Characters','SLCOORDERR',22),
-                  ('slTransformSheets','Characters','SLTRANSFORMERR',12),
-              ]:
+            def self.cancel(k)
+              return unless state.delete(k)
+              $game_variables[961]-=2 if k==:dex
+              $game_variables[169]-=3 if k==:shadow
+            end
 
-                  p=(
-                      r'(?ms)^  var '+var+
-                      r'=(\[[^\n]*\]);\n'
-                      r'  '+var+
-                      r'\.forEach\(function\(name\)\{\n'
-                      r'(.*?)^  \}\);\n'
+            def self.tick
+              return unless $game_system && $game_actors && $game_map
+
+              [:wisdom,:blind,:dex,:shadow,:venom,:hide].each do |k|
+                cancel(k) if state[k] && (!buff?(k) || !live?)
+              end
+
+              if state[:candle]
+                if !live? || $game_party.item_number(ITEMS[40005])<1
+                  state.delete(:candle)
+                  state.delete(:fuel)
+                elsif frame>=state[:candle]
+                  $game_party.lose_item(ITEMS[40005],1)
+                  state.delete(:candle)
+                  state.delete(:fuel)
+                  msg('양초가 모두 탔습니다.')
+                end
+              end
+
+              unless @menu_system.equal?($game_system)
+                @menu=nil
+                @menu_system=$game_system
+              end
+
+              if @menu && !$game_temp.message_text &&
+                 !$game_temp.message_window_showing
+
+                m=@menu
+                @menu=nil
+                show_menu(*m)
+
+              end
+            end
+
+            def self.learn(lid)
+              id=ITEMS.fetch(lid)
+              row=SPELLS.fetch(lid)
+              sid=row[0]
+
+              return true unless live? &&
+                $game_party.item_number(id)>0
+
+              a=actor
+              k=SL49.kind(a)
+
+              ok=if lid>=40265
+                k==:dark && a.level>=row[1]
+              else
+                (k==:mage && a.level>=4*row[1]) ||
+                (k==:elf && row[1]<=6 && a.level>=8*row[1])
+              end
+
+              return msg('습득 조건이 부족합니다.') unless ok
+
+              return msg('이미 배운 마법입니다.') if a.skill_learn?(sid)
+
+              a.learn_skill(sid)
+              $game_party.lose_item(id,1)
+
+              msg($data_skills[sid].name+' 습득')
+            end
+
+            def self.enemy_status(e,k)
+              e &&
+                e.instance_variable_get(:@sl524_status).is_a?(Hash) &&
+                e.instance_variable_get(:@sl524_status)[k].to_i>frame
+            end
+
+            def self.status(e,k,t)
+              s=e.instance_variable_get(:@sl524_status)||{}
+              s[k]=frame+t*fps
+              e.instance_variable_set(:@sl524_status,s)
+            end
+
+            def self.stopped?(e)
+              enemy_status(e,:sleep) ||
+                enemy_status(e,:paralysis)
+            end
+
+            def self.los?(e,t,r)
+              x=e.x
+              y=e.y
+              d=(x-t.x).abs+(y-t.y).abs
+
+              return false unless d>0 && d<=r
+
+              while x!=t.x || y!=t.y
+                dx=t.x-x
+                dy=t.y-y
+
+                dir=dx.abs>=dy.abs && dx!=0 ?
+                  (dx>0 ? 6 : 4) :
+                  (dy>0 ? 2 : 8)
+
+                nx=x+(dir==6 ? 1 : dir==4 ? -1 : 0)
+                ny=y+(dir==2 ? 1 : dir==8 ? -1 : 0)
+
+                return false unless
+                  $game_map.passable?(x,y,dir,e) &&
+                  $game_map.passable?(nx,ny,10-dir,e)
+
+                x=nx
+                y=ny
+              end
+
+              true
+            end
+
+            def self.target(r)
+              p=$game_player
+              t=SL411.target_for(p)
+
+              return t if t && los?(p,t,r)
+
+              list=$game_map.events.values.select do |e|
+                next false unless SL411.enemy(e.id).equal?(e)
+
+                dx=e.x-p.x
+                dy=e.y-p.y
+
+                f,s=case p.direction
+                when 2; [dy,dx.abs]
+                when 4; [-dx,dy.abs]
+                when 6; [dx,dy.abs]
+                else; [-dy,dx.abs]
+                end
+
+                f>0 && s<=f && los?(p,e,r)
+              end
+
+              list.min_by{|e|[SL411.distance(p,e),e.id]}
+            end
+
+            def self.stats(e)
+              SL49.stats($game_map.map_id,e.id)
+            end
+
+            def self.dice(n,d)
+              n.times.inject(0){|v,_|v+rand(d)+1}
+            end
+
+            def self.intel
+              [$game_variables[962].to_i,1].max
+            end
+
+            def self.origin_int
+              a=actor.instance_variable_get(:@sl43_stats)
+              a && a[3] ? a[3].to_i : intel
+            end
+
+            def self.magic_bonus
+              i=intel
+              return -2 if i<=5
+              return -1 if i<=8
+              return 0 if i<=11
+              return 1 if i<=14
+              return 2 if i<=17
+              i-15
+            end
+
+            def self.magic_level
+              a=actor
+
+              case SL49.kind(a)
+              when :mage
+                [a.level/4,10].min
+              when :elf
+                [a.level/8,6].min
+              else
+                [a.level/12,2].min
+              end
+            end
+
+            def self.magic_hit
+              i=origin_int
+
+              case SL49.kind(actor)
+              when :mage
+                i>=14 ? 1 : 0
+              when :elf
+                i>=15 ? 2 : i>=13 ? 1 : 0
+              else
+                0
+              end
+            end
+
+            def self.magic_damage(e,lv,base,d,n)
+              s=stats(e)
+              return 0 unless s
+
+              i=[
+                intel+(buff?(:wisdom) ? 2 : 0)-12,1
+              ].max
+
+              hit=magic_hit
+              mr=s[:mr].to_i
+
+              crit=case SL49.kind(actor)
+              when :mage
+                [[origin_int-14,0].max*2,8].min
+              when :elf
+                origin_int>=16 ? 4 : origin_int>=14 ? 2 : 0
+              else
+                0
+              end
+
+              dmg=(base+dice(n,d))*(1+i*3.0/32)
+
+              dmg*=1.5 if lv<=6 && rand(100)+1<=10+crit
+
+              dmg+=1 if SL49.kind(actor)==:mage &&
+                origin_int>=13
+
+              co=if mr<=100
+                1-0.01*((mr-hit)/2.0).floor
+              else
+                0.6-0.01*((mr-hit)/10.0).floor
+              end
+
+              [0,(dmg*co).to_i].max
+            end
+
+            def self.damage(e,n)
+              mid=$game_map.map_id
+              row=SLV541.stat(mid,e.id)
+
+              return 0 unless row && n>0 &&
+                SL411.enemy(e.id).equal?(e)
+
+              dealt=[
+                n,
+                [row[4]-$game_variables[row[6]].to_i,0].max
+              ].min
+
+              SL411.mark_target(mid,e.id)
+
+              SL49.apply_damage(
+                mid,e.id,row[6],n,1
+              )
+
+              dealt
+            end
+
+            def self.prob(e,d)
+              count=[
+                1,
+                magic_bonus+magic_level+
+                  (SL49.kind(actor)==:mage ? 1 : -1)
+              ].max
+
+              rand(100)+1<=
+                dice(count,d)-stats(e)[:mr].to_i+2*magic_hit
+            end
+
+            def self.cast(lid)
+              sid,lv,mp,hp,gem,ms,t,base,d,n,pd,range,area=
+                SPELLS.fetch(lid)
+
+              return true unless live? &&
+                actor.skill_learn?(sid)
+
+              if actor.sp<mp || actor.hp<=hp ||
+                 $game_party.item_number(15)<gem ||
+                 actor.restriction==1
+
+                return msg('마법 사용 조건이 부족합니다.')
+
+              end
+
+              key=[:reuse,lid]
+
+              return msg('마법 재사용 대기 중입니다.') if
+                state[key].to_i>frame
+
+              target=nil
+              targets=[]
+
+              unless [
+                40180,40274,40273,40265,40267,40207
+              ].include?(lid)
+
+                target=target(range<0 ? 10 : range)
+
+                return msg('대상이 없습니다.') unless target
+
+              end
+
+              if area>0
+                center=target || $game_player
+
+                targets=$game_map.events.values.select do |e|
+                  SL411.enemy(e.id).equal?(e) &&
+                    SL411.distance(center,e)<=area &&
+                    los?(
+                      $game_player,e,
+                      range>0 ? range+area : area
+                    )
+                end
+
+              elsif target
+
+                targets=[target]
+
+              end
+
+              actor.sp-=mp
+              actor.hp-=hp
+
+              $game_party.lose_item(15,gem) if gem>0
+
+              state[key]=frame+(ms*fps/1000.0).ceil
+
+              cancel(:hide) unless lid==40265
+
+              case lid
+
+              when 40210,40173,40207,40179
+
+                total=targets.inject(0) do |sum,e|
+                  sum+damage(
+                    e,magic_damage(e,lv,base,d,n)
+                  )
+                end
+
+                if lid==40173
+                  actor.hp=[
+                    actor.maxhp,actor.hp+total
+                  ].min
+                end
+
+              when 40174,40178,40211
+
+                k={
+                  40174=>:slow,
+                  40178=>:paralysis,
+                  40211=>:sleep
+                }[lid]
+
+                targets.each do |e|
+                  status(e,k,t) if prob(e,pd)
+                end
+
+              when 40180
+
+                actor.hp=[
+                  actor.maxhp,
+                  actor.hp+dice(
+                    [1,base+[magic_bonus,10].min].max,d
+                  )
+                ].min
+
+              when 40274
+
+                unless buff?(:dex)
+                  if $game_switches[69]
+                    $game_variables[961]-=5
+                    $game_switches[69]=false
+                    $game_variables[60]=0
+                  end
+                  $game_variables[961]+=2
+                end
+
+                setbuff(:dex,t)
+
+              when 40273
+
+                setbuff(:venom,t)
+
+              when 40265
+
+                setbuff(:hide,t)
+
+              when 40267
+
+                unless buff?(:shadow)
+                  if $game_switches[26]
+                    $game_switches[26]=false
+                    $game_variables[104]=0
+                    $game_variables[169]=0
+                  end
+                  $game_variables[169]+=3
+                end
+
+                setbuff(:shadow,t)
+
+              end
+
+              msg($data_skills[sid].name+' 시전')
+            end
+
+            def self.eat(id)
+              return true unless live? &&
+                $game_party.item_number(id)>0
+
+              $game_party.lose_item(id,1)
+
+              msg($data_items[id].name.strip+' 섭취')
+            end
+
+            def self.potion(lid)
+              id=ITEMS.fetch(lid)
+
+              return true unless live? &&
+                $game_party.item_number(id)>0
+
+              $game_party.lose_item(id,1)
+
+              setbuff(
+                lid==40016 ? :wisdom : :blind,
+                lid==40016 ? 300 : 16
+              )
+
+              msg($data_items[id].name.strip+' 사용')
+            end
+
+            def self.wand(id)
+              return true unless live? &&
+                $game_party.item_number(id)>0
+
+              e=target(10)
+
+              return msg('대상이 없습니다.') unless e
+
+              cancel(:hide)
+
+              damage(
+                e,[1,actor.str+rand(11)-5].max
+              )
+
+              $game_party.lose_item(id,1)
+
+              nxt=WANDS[id]
+
+              $game_party.gain_item(nxt,1) if nxt
+
+              if nxt && $game_party.item_number(id)==0
+                slots=SLHotbar.slots
+
+                slots.each_index do |i|
+                  slots[i]=nxt if slots[i]==id
+                end
+
+                SLHotbar.sync(true)
+              end
+
+              msg('흑단 막대 사용')
+            end
+
+            def self.candle
+              id=ITEMS[40005]
+
+              return true unless live? &&
+                $game_party.item_number(id)>0
+
+              if state[:candle]
+
+                state[:fuel]=[
+                  state.delete(:candle)-frame,0
+                ].max
+
+                msg('양초를 껐습니다.')
+
+              else
+
+                state[:candle]=frame+(
+                  state[:fuel]||600*fps
+                )
+
+                msg('양초를 켰습니다.')
+
+              end
+            end
+
+            def self.show_menu(title,choices,offset=0)
+              return true if choices.empty?
+
+              @menu_system=$game_system
+
+              page=choices[offset,3]||[]
+              labels=page.map{|v|v[0]}
+
+              more=offset+3<choices.size
+
+              labels<<'다음' if more
+              labels<<'취소' unless more
+
+              $game_temp.message_text=
+                ([title]+labels).join("\n")+"\n"
+
+              $game_temp.choice_start=1
+              $game_temp.choice_max=labels.size
+              $game_temp.choice_cancel_type=labels.size+1
+
+              $game_temp.choice_proc=Proc.new do |i|
+
+                if i<page.size
+
+                  page[i][1].call
+
+                elsif i==page.size && more
+
+                  @menu=[title,choices,offset+3]
+
+                end
+
+              end
+
+              true
+            end
+
+            def self.owned(kind,id)
+              $game_party.send(
+                kind.to_s+'_number',id
+              )>0
+            end
+
+            def self.enchant_menu(scroll,old_ce,kind)
+
+              choices=[
+                [
+                  '기존 장비',
+                  Proc.new{
+                    $game_temp.common_event_id=old_ce
+                  }
+                ]
+              ]
+
+              GEAR.each do |lid,row|
+
+                next unless row[0]==kind
+
+                row[2].each_with_index do |id,lv|
+
+                  next if lv>=10 || !owned(kind,id)
+
+                  name=(
+                    kind==:weapon ?
+                      $data_weapons : $data_armors
+                  )[id].name.strip
+
+                  choices<<[
+                    name,
+                    Proc.new{enchant(scroll,lid,lv)}
+                  ]
+
+                end
+
+              end
+
+              if choices.size==1
+                $game_temp.common_event_id=old_ce
+                return true
+              end
+
+              show_menu('강화할 장비 선택',choices)
+            end
+
+            def self.enchant(scroll,lid,lv)
+
+              kind,safe,ids=GEAR.fetch(lid)
+              id=ids.fetch(lv)
+
+              return true unless live? &&
+                owned(kind,id) &&
+                $game_party.item_number(scroll)>0
+
+              $game_party.lose_item(scroll,1)
+
+              if lv>=safe
+
+                chance=if kind==:weapon
+                  lv>=9 ? 100/6 : 100/3
+                else
+                  100/(lv>=9 ? lv*2 : lv)
+                end
+
+                roll=rand(100)+1
+
+                if roll>=chance
+
+                  if lv>=9 && roll<chance*2
+                    return msg('강화 변화 없음')
+                  end
+
+                  $game_party.send(
+                    'lose_'+kind.to_s,id,1
                   )
 
-                  m=unique(p,html)
+                  return msg('장비가 소멸했습니다.')
 
-                  names=json.loads(m[1])
+                end
 
-                  assert len(names)==count
-                  assert len(set(names))==count
+              end
 
-                  folder='/game/Graphics/'+kind
-                  prefix='gameasync/Graphics/'+kind+'/'
+              inc=1
 
-                  u=unique(
-                      r"encodeURI\('"+
-                      re.escape(prefix)+
-                      r"'\+file\+'([^']+)'\)",
-                      m[2]
+              if [34,35].include?(scroll)
+
+                j=rand(100)+1
+
+                inc=(
+                  j>=77 ? 3 : j>=33 ? 2 : 1
+                ) if lv<=2
+
+                inc=2 if lv>=3 && lv<=5 && j<50
+
+              end
+
+              new_id=ids[[lv+inc,10].min]
+
+              $game_party.send(
+                'lose_'+kind.to_s,id,1
+              )
+
+              $game_party.send(
+                'gain_'+kind.to_s,new_id,1
+              )
+
+              msg(
+                '강화 성공: '+
+                (
+                  kind==:weapon ?
+                    $data_weapons : $data_armors
+                )[new_id].name.strip
+              )
+
+            end
+
+            def self.identify
+              scroll=ITEMS[40126]
+
+              return true unless live? &&
+                owned(:item,scroll)
+
+              list=[]
+
+              [
+                [:item,$data_items],
+                [:weapon,$data_weapons],
+                [:armor,$data_armors]
+              ].each do |kind,db|
+
+                db.compact.each do |o|
+
+                  next if kind==:item && o.id==scroll
+                  next unless owned(kind,o.id)
+
+                  list<<[
+                    o.name.strip,
+                    Proc.new{identify_item(kind,o.id)}
+                  ]
+
+                end
+
+              end
+
+              show_menu('확인할 아이템',list)
+            end
+
+            def self.identify_item(kind,id)
+
+              scroll=ITEMS[40126]
+
+              return true unless owned(:item,scroll) &&
+                owned(kind,id)
+
+              o={
+                :item=>$data_items,
+                :weapon=>$data_weapons,
+                :armor=>$data_armors
+              }[kind][id]
+
+              (state[:identified]||={})[[kind,id]]=true
+
+              $game_party.lose_item(scroll,1)
+
+              msg(o.name.strip+' : '+o.description.to_s)
+            end
+
+            def self.uncurse
+              id=ITEMS[40119]
+
+              return true unless live? &&
+                owned(:item,id)
+
+              a=actor
+
+              [
+                [:weapon,a.weapon_ids],
+                [:armor,a.armor_ids]
+              ].each do |kind,ids|
+
+                ids.each_with_index do |old,i|
+
+                  nxt=CURES[[kind,old]]
+
+                  next unless nxt
+
+                  ids[i]=nxt
+
+                  if kind==:weapon && i==0
+
+                    a.instance_variable_set(
+                      :@weapon_id,nxt
+                    )
+
+                  elsif kind==:armor && i<4
+
+                    a.instance_variable_set(
+                      "@armor#{i+1}_id",nxt
+                    )
+
+                  end
+
+                end
+
+              end
+
+              $game_party.lose_item(id,1)
+
+              msg('저주 해제 주문서 사용')
+            end
+
+          end
+
+          class Scene_Map
+
+            alias sl524_original_update update
+
+            def update
+              SL524.tick
+              sl524_original_update
+            end
+
+          end
+
+          class Game_Actor
+
+            alias sl524_original_equippable equippable?
+
+            def equippable?(o)
+
+              if o &&
+                 (m=o.instance_variable_get(:@sl_l1j)) &&
+                 m[:enchant].to_i>0 &&
+                 SL524::GEAR[m[:item_id]]
+
+                row=SL524::GEAR[m[:item_id]]
+
+                db=row[0]==:weapon ?
+                  $data_weapons : $data_armors
+
+                return false unless
+                  sl524_original_equippable(db[row[2][0]])
+
+              end
+
+              sl524_original_equippable(o)
+
+            end
+
+          end
+
+          class << SL49
+
+            alias sl524_original_npc_hit npc_hit
+
+            def npc_hit(ctx)
+
+              e=$game_map.events[ctx[1]]
+
+              return false if SL524.stopped?(e) ||
+                (ctx[2]==1 && SL524.buff?(:hide))
+
+              sl524_original_npc_hit(ctx)
+
+            end
+
+            alias sl524_original_pc_attack pc_attack
+
+            def pc_attack(a,mid,eid,w)
+
+              SL524.cancel(:hide) if a.id==1
+
+              sl524_original_pc_attack(a,mid,eid,w)
+
+            end
+
+            alias sl524_original_apply_damage apply_damage
+
+            def apply_damage(mid,eid,var,n,actor_id=1)
+
+              if n && n>0 && $game_map.map_id==mid
+
+                e=$game_map.events[eid]
+
+                s=e && e.instance_variable_get(
+                  :@sl524_status
+                )
+
+                s.delete(:sleep) if s
+
+              end
+
+              sl524_original_apply_damage(
+                mid,eid,var,n,actor_id
+              )
+
+            end
+
+          end
+
+          class Game_Event
+
+            alias sl524_original_combat_target sl_combat_target
+
+            def sl_combat_target
+
+              t=sl524_original_combat_target
+
+              if t.equal?($game_player) &&
+                 @sl_combat_event &&
+                 SL524.buff?(:hide)
+
+                nil
+
+              else
+
+                t
+
+              end
+
+            end
+
+          end
+
+          class Game_Character
+
+            alias sl524_original_update update
+
+            def update
+
+              return if is_a?(Game_Event) &&
+                SL524.stopped?(self) &&
+                SL411.enemy(id).equal?(self)
+
+              sl524_original_update
+
+            end
+
+            alias sl524_original_move update_move
+
+            def update_move
+
+              old=@sl_move_rate
+
+              if is_a?(Game_Event) &&
+                 SL524.enemy_status(self,:slow) &&
+                 SL411.enemy(id).equal?(self)
+
+                @sl_move_rate=0.5*(
+                  old ||
+                  V113_NATIVE_RATES[@move_speed.to_i] ||
+                  1.0
+                )
+
+              end
+
+              sl524_original_move
+
+            ensure
+
+              @sl_move_rate=old if is_a?(Game_Event) &&
+                SL524.enemy_status(self,:slow)
+
+            end
+
+          end
+
+          class << SLZQEffects
+
+            alias sl524_original_poison poison
+
+            def poison
+
+              return if @sl_damage_target_id==1 &&
+                SL524.buff?(:venom)
+
+              sl524_original_poison
+
+            end
+
+          end
+
+          class Spriteset_Map
+
+            alias sl524_original_update update
+            alias sl524_original_dispose dispose
+
+            def update
+
+              sl524_original_update
+
+              if SL524.buff?(:blind)
+
+                unless @sl524_mask
+
+                  @sl524_pixel=Bitmap.new(1,1)
+
+                  @sl524_pixel.fill_rect(
+                    0,0,1,1,Color.new(0,0,0,255)
                   )
 
-                  urltail=u[1]
+                  @sl524_mask=Array.new(4) do
 
-                  body=(
-                      "var file=name+'.png';var p='"+
-                      folder+"/'+file;"
-                      "try{if(FS.analyzePath(p).exists)"
-                      "FS.unlink(p);}catch(e){}"
-                      "FS.createPreloadedFile('"+
-                      folder+"',file,encodeURI('"+
-                      prefix+"'+file+'"+urltail+
-                      "'),true,true,function(){},"
-                      "function(){console.error('"+
-                      tag+"|'+file);});"
-                  )
+                    s=Sprite.new(@viewport2)
+                    s.bitmap=@sl524_pixel
+                    s.z=4999
+                    s
 
-                  assert re.sub(
-                      r'\s+','',m[2]
-                  )==re.sub(
-                      r'\s+','',body
-                  ),var
+                  end
 
-                  assets.extend([
-                      [
-                          folder,
-                          n+'.png',
-                          prefix+n+'.png'+urltail,
-                          tag
-                      ]
-                      for n in names
-                  ])
+                end
 
-                  html=one(html,m[0],'')
+                w=@viewport2.rect.width
+                h=@viewport2.rect.height
 
-              assert len(assets)==59
+                x=$game_player.screen_x
+                y=$game_player.screen_y-16
 
-              assert len({
-                  (x[0],x[1]) for x in assets
-              })==59
+                l=[[x-64,0].max,w].min
+                r=[[x+64,0].max,w].min
+                t=[[y-64,0].max,h].min
+                b=[[y+64,0].max,h].min
 
-              m=unique(
-                  r'(?m)^( +)console\.log\(text\);[ \t]*$',
-                  html
-              )
+                [
+                  [0,0,w,t],
+                  [0,b,w,h-b],
+                  [0,t,l,b-t],
+                  [r,t,w-r,b-t]
+                ].each_with_index do |v,i|
 
-              assert 'print:' in html[:m.start()]
+                  s=@sl524_mask[i]
 
-              html=one(
-                  html,
-                  m[0],
-                  m[1]+
-                  "if(typeof window.sl523FrameReady==='function')"
-                  "window.sl523FrameReady(text);\n"+
-                  m[0]
-              )
+                  s.x=v[0]
+                  s.y=v[1]
+                  s.zoom_x=v[2]
+                  s.zoom_y=v[3]
 
-              icon=unique(
-                  r'(?ms)^  window\.slR115BootIcons='
-                  r'function\(\)\{\n.*?^  \};\n',
-                  js
-              )
+                  s.visible=v[2]>0 && v[3]>0
 
-              call=unique(
-                  r"prepare\('icons','icons',null,'[^']+',"
-                  r"function\(a,b\)\{"
-                  r"progress\('Inventory icons',a,b\);\}\)",
-                  icon[0]
-              )
+                end
 
-              count=unique(
-                  r"if\(n!==(\\d+)\)throw new Error"
-                  r"\('Expected (\\d+) icons, received '\+n\);"
-                  r"hide\(\);finish\(\);",
-                  icon[0]
-              ) if False else unique(
-                  r"if\(n!==(\d+)\)throw new Error"
-                  r"\('Expected (\d+) icons, received '\+n\);"
-                  r"hide\(\);finish\(\);",
-                  icon[0]
-              )
+              elsif @sl524_mask
 
-              assert count[1]==count[2]
+                @sl524_mask.each{|s|s.visible=false}
 
-              assert 'addRunDependency(dep);' in icon[0]
-              assert 'removeRunDependency(dep);' in icon[0]
+              end
 
-              replacement=(
-                  "  window.slR115BootIcons=function(){\n"
-                  "    return "+call[0]+".then(function(n){\n"
-                  "      if(n!=="+count[1]+
-                  ")throw new Error('Expected "+
-                  count[1]+" icons, received '+n);\n"
-                  "      return n;\n"
-                  "    });\n"
-                  "  };\n"
-              )
+              if SL524.state[:candle] &&
+                 !SL524.buff?(:blind)
 
-              js=one(js,icon[0],replacement)
+                unless @sl524_light
 
-              anchor='  function prepareMap(mid){\n'
+                  @sl524_light=Sprite.new(@viewport2)
+                  @sl524_light.z=4998
+                  @sl524_light.blend_type=1
 
-              legacy="""  var legacyFiles=ASSETS;
-            var legacyJobs=Object.create(null),legacyReady=null;
-            function prepareLegacy(){
-              if(legacyReady)return legacyReady;
-              legacyReady=Promise.all(legacyFiles.map(function(row){
-                var path=row[0]+'/'+row[1];
-                if(!legacyJobs[path]){
-                  legacyJobs[path]=Promise.resolve().then(function(){
-                    return new Promise(function(resolve,reject){
-                      try{
-                        try{if(FS.analyzePath(path).exists)FS.unlink(path);}catch(e){}
-                        FS.createPreloadedFile(row[0],row[1],encodeURI(row[2]),true,true,
-                          resolve,function(err){
-                            console.error(row[3]+'|'+row[1]);
-                            reject(new Error(row[3]+'|'+row[1]+': '+err));
-                          });
-                      }catch(err){reject(err);}
-                    });
-                  }).catch(function(err){delete legacyJobs[path];throw err;});
-                }
-                return legacyJobs[path];
-              })).catch(function(err){legacyReady=null;throw err;});
-              return legacyReady;
-            }
-          """.replace(
-                  'ASSETS',
-                  json.dumps(
-                      assets,
-                      ensure_ascii=False,
-                      separators=(',',':')
-                  )
-              )
+                  bmp=Bitmap.new(512,512)
 
-              js=one(js,anchor,legacy+anchor)
+                  32.times do |i|
 
-              mapline=unique(
-                  r"(?m)^      prepare\('map'\+mid,.*\)\n"
-                  r"    \]\)\.then\(function\(result\)\{",
-                  js
-              )
+                    r=256-i*8
+                    a=(i+1)*2
 
-              a=mapline[0].split('\n')[0]
+                    bmp.fill_rect(
+                      256-r,256-r,r*2,r*2,
+                      Color.new(255,210,130,a)
+                    )
 
-              js=one(
-                  js,
-                  mapline[0],
-                  a+',\n'
-                  '      window.slR115BootIcons(),\n'
-                  '      prepareLegacy()\n'
-                  '    ]).then(function(result){'
-              )
+                  end
 
-              hook="""  var awaitingFrame=null;
-            window.sl523FrameReady=function(text){
-              var m=/^SL523\\|MAP_READY\\|(\\d+)$/.exec(String(text).trim());
-              var ticket=awaitingFrame;
-              if(!m||!ticket||Number(m[1])!==ticket.mid||!ticket.loaded||ticket.queued)return;
-              ticket.queued=true;
-              requestAnimationFrame(function(){
-                requestAnimationFrame(function(){
-                  if(awaitingFrame!==ticket)return;
-                  awaitingFrame=null;
-                  clearTimeout(ticket.guard);
-                  hide();
-                  label('Map '+ticket.mid+' ready');
-                });
-              });
-            };
-          """
+                  @sl524_light.bitmap=bmp
+                  @sl524_light.ox=256
+                  @sl524_light.oy=256
 
-              a='  window.loadFileAsync=function(fullPath,bitmap,callback){\n'
+                end
 
-              js=one(js,a,hook+a)
+                @sl524_light.x=$game_player.screen_x
+                @sl524_light.y=$game_player.screen_y-16
+                @sl524_light.visible=true
 
-              old=(
-                  "        var finished=false;\n"
-                  "        var guard=setTimeout(function(){\n"
-                  "          if(!finished)display('Map '+mid+"
-                  "' engine loading exceeded 35 seconds',"
-                  "function(){location.reload();});\n"
-                  "        },35000);\n"
-              )
+              elsif @sl524_light
 
-              new=(
-                  "        var finished=false;\n"
-                  "        var ticket={mid:mid,loaded:false,"
-                  "queued:false,guard:null};\n"
-                  "        if(awaitingFrame)"
-                  "clearTimeout(awaitingFrame.guard);\n"
-                  "        awaitingFrame=ticket;\n"
-                  "        var guard=setTimeout(function(){\n"
-                  "          if(awaitingFrame===ticket)"
-                  "display('Map '+mid+"
-                  "' engine loading exceeded 35 seconds',"
-                  "function(){location.reload();});\n"
-                  "        },35000);\n"
-                  "        ticket.guard=guard;\n"
-              )
+                @sl524_light.visible=false
 
-              js=one(js,old,new)
+              end
 
-              js=one(
-                  js,
-                  "finished=true;clearTimeout(guard);"
-                  "hide();label('Map '+mid+' ready');",
-                  "finished=true;ticket.loaded=true;"
-              )
+            end
 
-              js=one(
-                  js,
-                  "clearTimeout(guard);"
-                  "console.error('SLRUNTIMEERR|R115_MAP_NATIVE '+err);",
-                  "clearTimeout(guard);"
-                  "if(awaitingFrame===ticket)awaitingFrame=null;"
-                  "console.error('SLRUNTIMEERR|R115_MAP_NATIVE '+err);"
-              )
+            def dispose
 
-              js=one(
-                  js,
-                  "var version='V5.22';",
-                  "var version='V5.23';"
-              )
+              @sl524_mask.each{|s|s.dispose} if @sl524_mask
 
-              pat=(
-                  r'(?ms)^  var directBitmapKeys=.*?'
-                  r'^    var mid=Number\(found\[1\]\),'
-                  r'args=arguments,self=this;'
-              )
+              @sl524_pixel.dispose if @sl524_pixel
 
-              assert unique(
-                  pat,js.replace(hook,'')
-              )[0]==unique(pat,oldj)[0]
+              if @sl524_light
 
-              assert html.count(
-                  'window.restoreLocalFilesBeforeRun();'
-              )==oldh.count(
-                  'window.restoreLocalFilesBeforeRun();'
-              )==1
+                @sl524_light.bitmap.dispose
+                @sl524_light.dispose
 
-              return html,js,assets
+              end
 
-          if __name__=='__main__':
+              sl524_original_dispose
 
-              game=Path('site/knight')
-              tmp=Path('/tmp/sl523')
+            end
 
-              page=game/'index.html'
-              loader=game/'js/sl-assets-v229r115.js'
+          end
 
-              html,js,assets=patch(
-                  page.read_text('utf8'),
-                  loader.read_text('utf8')
-              )
+          RUBY
 
-              for folder,file,url,tag in assets:
+          ruby -c /tmp/sl524/runtime.rb
 
-                  p=game/url.split('?',1)[0]
-
-                  assert p.is_file(),p
-
-                  with p.open('rb') as f:
-                      assert f.read(8)==b'\x89PNG\r\n\x1a\n',p
-
-              page.write_text(html,'utf8')
-              loader.write_text(js,'utf8')
-
-              (tmp/'assets.json').write_text(
-                  json.dumps(assets,ensure_ascii=False),
-                  'utf8'
-              )
-
-              print('PASS 25 original attack sheets deferred')
-              print('PASS 22 original coordinate sheets deferred')
-              print('PASS 12 original transformation sheets deferred')
-              print('PASS original icon dependency deferred')
-              print('PASS local save restoration preserved')
-              print('PASS V5.22 direct bitmap branch preserved')
-          PYTHON
-
-          python3 /tmp/sl523/patch.py
-
-          node --check \
-            site/knight/js/sl-assets-v229r115.js
-
-      - name: Signal actual map frame without additional transitions
+      - name: Connect items skills and enhancement records
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl523/frame.rb <<'RUBY'
+          cat > /tmp/sl524/patch.rb <<'RUBY'
           # encoding: UTF-8
 
           require 'zlib'
+
+          module RPG
+
+            %w[
+              Item Weapon Armor Class Skill Actor
+              CommonEvent EventCommand AudioFile
+              MoveRoute MoveCommand Map MapInfo
+              Event System Animation Tileset
+              State Enemy Troop
+            ].each do |n|
+
+              const_set(n,::Class.new)
+
+            end
+
+            Class.const_set(:Learning,::Class.new)
+
+            Event.const_set(:Page,::Class.new)
+            Event::Page.const_set(:Condition,::Class.new)
+            Event::Page.const_set(:Graphic,::Class.new)
+
+            System.const_set(:Words,::Class.new)
+            System.const_set(:TestBattler,::Class.new)
+
+            Animation.const_set(:Frame,::Class.new)
+            Animation.const_set(:Timing,::Class.new)
+
+          end
+
+          %w[Table Tone Color].each do |n|
+
+            Object.const_set(n,Class.new do
+
+              def self._load(x)
+                o=allocate
+                o.instance_variable_set(:@raw,x)
+                o
+              end
+
+              def _dump(d)
+                @raw
+              end
+
+            end)
+
+          end
 
           def ck(v,m)
             raise m unless v
           end
 
-          path=ARGV.fetch(0)
+          def iv(o,k)
+            o.instance_variable_get('@'+k.to_s)
+          end
 
-          rows=Marshal.load(
-            File.binread(path)
-          )
+          def set(o,k,v)
+            o.instance_variable_set('@'+k.to_s,v)
+          end
+
+          def copy(o)
+            Marshal.load(Marshal.dump(o))
+          end
+
+          def u(s)
+            s.to_s.dup.force_encoding('UTF-8')
+          end
+
+          pfx='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+
+          root=ARGV.fetch(0)
+
+          path=->(n){
+
+            File.join(
+              root,
+              (n=='Scripts' ? '' : pfx)+n+'.rxdata'
+            )
+
+          }
+
+          names=%w[
+            Items Weapons Armors Skills
+            Classes CommonEvents Scripts
+          ]
+
+          db=names.map do |n|
+
+            Marshal.load(
+              File.binread(path.call(n))
+            )
+
+          end
+
+          it,we,ar,sk,cl,ce,sc=db
+
+          old=db.map do |rows|
+
+            rows.map{|o|Marshal.dump(o)}
+
+          end
+
+          find=->(rows,lid){
+
+            r=rows.compact.select do |o|
+
+              m=iv(o,:sl_l1j)
+
+              m.is_a?(Hash) &&
+                m[:item_id]==lid &&
+                m[:enchant].to_i==0
+
+            end
+
+            ck(r.size==1,"L1J #{lid}")
+
+            r[0]
+
+          }
+
+          item_lids=[
+            40899,49046,40025,40405,
+            40210,40173,40174,40207,
+            40180,40171,40178,40179,
+            40186,40211,40304,40494,
+            40007,40307,40739,40005,
+            40744,40006,40119,40016,
+            40305,40743,40126,40274,
+            40273,40265,40267,40057
+          ]
+
+          items={}
+
+          item_lids.each do |lid|
+
+            items[lid]=iv(
+              find.call(it,lid),:id
+            )
+
+          end
+
+          ck(sc.size==137,'script slots')
 
           ck(
-            rows.size==137,
-            'original script archive size'
+            u(sc[82][1])=='Scene_Skill',
+            'skill scene'
           )
 
-          before=rows.map{|r|Marshal.dump(r)}
+          proto=ce.fetch(12)
+
+          cmd=iv(proto,:list).find do |c|
+            iv(c,:code)==355
+          end
+
+          last=iv(proto,:list).last
 
           ck(
-            rows[78][1]=='Scene_Map',
-            'original Scene_Map script'
+            cmd && iv(last,:code)==0,
+            'native event template'
           )
 
-          raw=Zlib::Inflate.inflate(rows[78][2])
+          make_cmd=->(s){
 
-          src=raw.dup.force_encoding(
-            'UTF-8'
-          ).gsub("\r\n","\n")
+            o=copy(cmd)
 
-          ck(
-            src.valid_encoding?,
-            'Scene_Map source encoding'
+            set(o,:parameters,[s+'; true'])
+            set(o,:indent,0)
+
+            o
+
+          }
+
+          add_ce=->(s,n){
+
+            o=copy(proto)
+            id=ce.size
+
+            set(o,:id,id)
+            set(o,:name,n)
+            set(o,:trigger,0)
+            set(o,:switch_id,1)
+
+            set(
+              o,:list,
+              [make_cmd.call(s),copy(last)]
+            )
+
+            ce<<o
+
+            id
+
+          }
+
+          activate=->(o,s){
+
+            set(o,:scope,0)
+            set(o,:occasion,0)
+            set(o,:consumable,false)
+
+            set(
+              o,:common_event_id,
+              add_ce.call(
+                s,'SL524 '+iv(o,:id).to_s
+              )
+            )
+
+          }
+
+          # L1J 3.80c spell data:
+          # name, tier or DE learning level,
+          # MP, HP, gem count,
+          # reuse delay(ms), duration(sec),
+          # base damage, dice, rolls,
+          # probability dice, range, area.
+
+          spec={
+            40210=>[
+              '라이트닝 스톰',
+              9,48,0,0,500,0,25,10,5,0,10,3
+            ],
+            40173=>[
+              '뱀파이어릭 터치',
+              4,12,0,0,100,0,15,10,3,0,4,0
+            ],
+            40174=>[
+              '슬로우',
+              4,20,0,1,1000,64,0,0,0,12,-1,0
+            ],
+            40207=>[
+              '어스 퀘이크',
+              8,40,0,0,500,0,40,10,6,0,0,3
+            ],
+            40180=>[
+              '그레이터 힐',
+              5,20,0,0,200,0,10,8,0,0,-1,0
+            ],
+            40178=>[
+              '커스 패럴라이즈',
+              5,80,0,2,5000,20,0,0,0,8,1,0
+            ],
+            40179=>[
+              '콜 라이트닝',
+              5,18,0,0,1000,0,40,8,5,0,6,0
+            ],
+            40211=>[
+              '포그 오브 슬리핑',
+              9,40,0,1,1500,32,0,0,0,8,10,3
+            ],
+            40274=>[
+              '드레스 덱스터리티',
+              30,10,0,0,0,960,0,0,0,0,0,0
+            ],
+            40273=>[
+              '베놈 레지스트',
+              30,20,0,0,0,320,0,0,0,0,0,0
+            ],
+            40265=>[
+              '블라인드 하이딩',
+              15,10,0,0,10000,32,0,0,0,0,0,0
+            ],
+            40267=>[
+              '쉐도우 아머',
+              15,10,5,0,0,960,0,0,0,0,0,0
+            ]
+          }
+
+          spells={}
+
+          spec.each do |lid,r|
+
+            item=it[items[lid]]
+
+            ck(
+              iv(item,:common_event_id).to_i==0,
+              "inactive book #{lid}"
+            )
+
+            id=sk.size
+
+            ck(id<1000,'hotbar skill range')
+
+            o=copy(sk.fetch(4))
+
+            set(o,:id,id)
+            set(o,:name,r[0])
+
+            set(
+              o,:description,
+              "MP #{r[2]} / HP #{r[3]} / gem #{r[4]}"
+            )
+
+            set(o,:icon_name,iv(item,:icon_name))
+            set(o,:sp_cost,r[2])
+            set(o,:scope,0)
+            set(o,:occasion,0)
+
+            set(
+              o,:common_event_id,
+              add_ce.call(
+                "SL524.cast(#{lid})",
+                'SL524 Cast '+r[0]
+              )
+            )
+
+            sk<<o
+
+            spells[lid]=[id]+r[1..-1]
+
+            activate.call(
+              item,"SL524.learn(#{lid})"
+            )
+
+          end
+
+          [40016,40025].each do |lid|
+
+            activate.call(
+              it[items[lid]],
+              "SL524.potion(#{lid})"
+            )
+
+          end
+
+          activate.call(
+            it[items[40005]],
+            'SL524.candle'
           )
 
-          anchor=
-            "      sl_native_skill_icons\n"+
-            "      Graphics.update\n"
-
-          ck(
-            src.scan(
-              Regexp.new(Regexp.escape(anchor))
-            ).size==1,
-            'existing rendered frame path'
+          activate.call(
+            it[items[40119]],
+            'SL524.uncurse'
           )
 
-          addition=<<'SRC'
-                if $scene.equal?(self) && @sl523_presented_map!=$game_map.map_id
-                  @sl523_presented_map=$game_map.map_id
-                  puts("SL523|MAP_READY|"+@sl523_presented_map.to_s)
+          activate.call(
+            it[items[40126]],
+            'SL524.identify'
+          )
+
+          # All inactive food records:
+          # consumption only, no fullness changes.
+
+          it.compact.each do |o|
+
+            m=iv(o,:sl_l1j)
+
+            next unless m.is_a?(Hash) &&
+              m[:item_type]=='food' &&
+              iv(o,:common_event_id).to_i==0
+
+            activate.call(
+              o,"SL524.eat(#{iv(o,:id)})"
+            )
+
+          end
+
+          # Ebony wand: each remaining charge count
+          # has a distinct inventory record.
+
+          wands={}
+          base=it[items[40007]]
+          ids=[]
+
+          (1..14).each do |n|
+
+            o=copy(base)
+            id=it.size
+
+            set(o,:id,id)
+
+            set(
+              o,:name,
+              u(iv(base,:name))+" (#{n}/15)"
+            )
+
+            set(o,:sl524_charge,n)
+
+            it<<o
+            ids<<id
+
+          end
+
+          ids<<iv(base,:id)
+
+          ids.each_with_index do |id,i|
+
+            wands[id]=i>0 ? ids[i-1] : nil
+
+            activate.call(
+              it[id],"SL524.wand(#{id})"
+            )
+
+          end
+
+          # New gear families, preserve the existing
+          # base records and native slot conventions.
+
+          gear={}
+          extra_weapons={}
+
+          [
+            [:weapon,we,[26,21,1,171],6],
+            [
+              :armor,ar,
+              [20223,20052,20007,20239,20147,20213,20032],
+              4
+            ]
+          ].each do |kind,rows,lids,safe|
+
+            lids.each do |lid|
+
+              base=find.call(rows,lid)
+              id0=iv(base,:id)
+              m=iv(base,:sl_l1j)
+
+              ids=[id0]
+
+              ck(
+                m[:safenchant]==safe,
+                "safe enchant #{lid}"
+              )
+
+              (1..10).each do |n|
+
+                o=copy(base)
+                id=rows.size
+                name=u(iv(base,:name))
+
+                ck(
+                  name.include?('+0 '),
+                  'gear name'
+                )
+
+                set(o,:id,id)
+
+                set(
+                  o,:name,
+                  name.sub('+0 ',"+#{n} ")
+                )
+
+                mm=copy(m)
+                mm[:enchant]=n
+
+                set(o,:sl_l1j,mm)
+
+                k=kind==:weapon ? :atk : :pdef
+
+                set(
+                  o,k,iv(base,k).to_i+n
+                )
+
+                rows<<o
+                ids<<id
+
+                if kind==:weapon
+                  extra_weapons[id]=[id0,n]
                 end
+
+              end
+
+              gear[lid]=[kind,safe,ids]
+
+              cl.compact.each do |c|
+
+                k=kind==:weapon ?
+                  :weapon_set : :armor_set
+
+                v=iv(c,k)
+
+                v.concat(ids[1..-1]) if
+                  v.include?(id0)
+
+              end
+
+            end
+
+          end
+
+          # Original cursed equipment convention.
+
+          curses={}
+          curse_weapon={}
+
+          curse_src=u(
+            Zlib::Inflate.inflate(sc[116][2])
+          )
+
+          ck(
+            curse_src.include?('CURSED_WEAPONS = []') &&
+            curse_src.include?('CURSED_ARMORS = []'),
+            'curse source convention'
+          )
+
+          [
+            [:weapon,we],
+            [:armor,ar]
+          ].each do |kind,rows|
+
+            rows.compact.dup.each do |o|
+
+              name=u(iv(o,:name))
+
+              next unless name.include?('(cursed)')
+
+              oldid=iv(o,:id)
+              normal=copy(o)
+              id=rows.size
+
+              set(normal,:id,id)
+
+              set(
+                normal,:name,
+                name.sub('(cursed)','')
+              )
+
+              set(normal,:cursed,false)
+
+              rows<<normal
+
+              curses[[kind,oldid]]=id
+
+              if kind==:weapon
+                curse_weapon[id]=oldid
+              end
+
+              cl.compact.each do |c|
+
+                v=iv(
+                  c,
+                  kind==:weapon ?
+                    :weapon_set : :armor_set
+                )
+
+                v<<id if v.include?(oldid)
+
+              end
+
+            end
+
+          end
+
+          # Retain complete original enchantment
+          # common events, expose new gear choices.
+
+          changed_ce=[]
+
+          [
+            [32,221,:weapon],
+            [33,222,:armor],
+            [34,276,:weapon],
+            [35,277,:armor]
+          ].each do |scroll,id,kind|
+
+            ck(
+              iv(it.fetch(scroll),:common_event_id)==id &&
+              !iv(it[scroll],:consumable),
+              'enchant scroll'
+            )
+
+            o=copy(ce[id])
+            nid=ce.size
+
+            set(o,:id,nid)
+
+            ce<<o
+
+            set(
+              ce[id],:list,
+              [
+                make_cmd.call(
+                  "SL524.enchant_menu(#{scroll},#{nid},:#{kind})"
+                ),
+                copy(last)
+              ]
+            )
+
+            changed_ce<<id
+
+          end
+
+          # Mutual exclusion with the existing
+          # Shield and Enchant Dexterity effects.
+
+          [
+            [80,[1,1,0,8],:shadow],
+            [96,[1,1,0,25],:dex]
+          ].each do |id,params,key|
+
+            list=iv(ce[id],:list)
+
+            hits=list.each_index.select do |i|
+
+              iv(list[i],:code)==312 &&
+                iv(list[i],:parameters)==params
+
+            end
+
+            ck(
+              hits.size==1,
+              "native buff #{id}"
+            )
+
+            i=hits.first
+
+            o=make_cmd.call(
+              "SL524.cancel(:#{key})"
+            )
+
+            set(
+              o,:indent,
+              iv(list[i],:indent)
+            )
+
+            list.insert(i+1,o)
+
+            changed_ce<<id
+
+          end
+
+          # Poison entry guards, player only.
+
+          [213,786].each do |id|
+
+            list=iv(ce[id],:list)
+
+            guard=copy(cmd)
+
+            set(guard,:code,111)
+
+            set(
+              guard,:parameters,
+              [
+                12,
+                'SL524.buff?(:venom) && (!@sl_attack_target || @sl_attack_target[0]==1)'
+              ]
+            )
+
+            set(guard,:indent,0)
+
+            exitcmd=copy(cmd)
+
+            set(exitcmd,:code,115)
+            set(exitcmd,:parameters,[])
+            set(exitcmd,:indent,1)
+
+            finish=copy(cmd)
+
+            set(finish,:code,412)
+            set(finish,:parameters,[])
+            set(finish,:indent,0)
+
+            list.unshift(
+              guard,exitcmd,finish
+            )
+
+            changed_ce<<id
+
+          end
+
+          # Avoid duplicate MP consumption
+          # when casting through the original skill menu.
+
+          s=u(
+            Zlib::Inflate.inflate(sc[82][2])
+          )
+
+          a='    return if SLV14Skills.assign_from_window(@skill_window, @actor)'
+
+          ck(
+            s.scan(a).size==1,
+            'skill menu anchor'
+          )
+
+          insert=<<'SRC'
+              if @actor && @actor.id==1 && Input.trigger?(Input::C)
+
+                chosen=@skill_window.skill
+
+                if chosen && SL524::SPELLS.values.any?{|r|r[0]==chosen.id}
+
+                  if @actor.skill_can_use?(chosen.id)
+
+                    $game_temp.common_event_id=chosen.common_event_id
+                    $scene=Scene_Map.new
+
+                  else
+
+                    $game_system.se_play($data_system.buzzer_se)
+
+                  end
+
+                  return
+
+                end
+
+              end
           SRC
 
-          replacement=anchor+addition
+          s=s.sub(a,a+"\n"+insert)
 
-          updated=src.sub(anchor){replacement}
+          RubyVM::InstructionSequence.compile(s)
 
-          ck(
-            updated.sub(replacement){anchor}==src,
-            'only the rendered frame signal added'
+          sc[82][2]=Zlib::Deflate.deflate(s)
+
+          # Append the item module after existing
+          # classes, before the original Main script.
+
+          s=u(
+            Zlib::Inflate.inflate(sc[135][2])
           )
 
           ck(
-            updated.scan(/Graphics\.update/).size==
-              src.scan(/Graphics\.update/).size,
-            'no extra Graphics.update'
+            s.include?('class Spriteset_Map'),
+            'runtime tail'
           )
+
+          constants=
+            "\nmodule SL524\n"+
+            "ITEMS=#{items.inspect}\n"+
+            "SPELLS=#{spells.inspect}\n"+
+            "GEAR=#{gear.inspect}\n"+
+            "WANDS=#{wands.inspect}\n"+
+            "CURES=#{curses.inspect}\n"+
+            "end\n"
+
+          extra_weapons.each do |id,(b,n)|
+
+            constants<<
+              "SL49::WEAPON_IDS[#{id}]=SL49::WEAPON_IDS.fetch(#{b})[0,8]+[#{n}]\n"
+
+          end
+
+          curse_weapon.each do |id,b|
+
+            constants<<
+              "SL49::WEAPON_IDS[#{id}]=SL49::WEAPON_IDS[#{b}].dup if SL49::WEAPON_IDS[#{b}]\n"
+
+          end
+
+          s+=constants+File.read(
+            ARGV.fetch(1),
+            encoding:'UTF-8'
+          )
+
+          RubyVM::InstructionSequence.compile(s)
+
+          sc[135][2]=Zlib::Deflate.deflate(s)
+
+          # Full record-scope validation.
+
+          item_changes=items.values.select do |id|
+
+            Marshal.dump(it[id])!=old[0][id]
+
+          end
+
+          allowed_items=(
+            [
+              40016,40025,40005,
+              40119,40126,40007
+            ]+
+            spec.keys+
+            [40057]
+          ).map{|lid|items[lid]}
 
           ck(
-            updated.scan(/Graphics\.transition/).size==
-              src.scan(/Graphics\.transition/).size,
-            'no extra Graphics.transition'
+            (item_changes-allowed_items).empty?,
+            'item change scope'
           )
 
-          RubyVM::InstructionSequence.compile(updated)
+          [we,ar,sk].each_with_index do |rows,i|
 
-          updated=updated.gsub(
-            "\n","\r\n"
-          ) if raw.include?("\r\n")
+            ck(
+              rows.take(old[i+1].size).map{
+                |o|Marshal.dump(o)
+              }==old[i+1],
+              'original gear and skills'
+            )
 
-          rows[78][2]=Zlib::Deflate.deflate(
-            updated.b
-          )
-
-          changed=rows.each_index.select do |i|
-            Marshal.dump(rows[i])!=before[i]
           end
 
           ck(
-            changed==[78],
-            "changed script scope #{changed.inspect}"
+            ce.each_index.select{
+              |i|
+              i<old[5].size &&
+              Marshal.dump(ce[i])!=old[5][i]
+            }.sort==changed_ce.sort,
+            'common event change scope'
           )
-
-          bytes=Marshal.dump(rows)
 
           ck(
-            Marshal.dump(
-              Marshal.load(bytes)
-            )==bytes,
-            'script archive roundtrip'
+            sc.each_index.select{
+              |i|Marshal.dump(sc[i])!=old[6][i]
+            }==[82,135],
+            'script change scope'
           )
 
-          File.binwrite(path,bytes)
+          ck(
+            gear.size==11 &&
+            spells.size==12 &&
+            wands.size==15,
+            'item and equipment counts'
+          )
 
-          puts 'PASS only Scene_Map script changed'
-          puts 'PASS all other 136 script slots preserved'
-          puts 'PASS native map frame signal'
-          puts 'PASS no additional frame update'
-          puts 'PASS no additional transition'
+          ck(
+            it[items[40057]] &&
+            iv(it[items[40057]],:common_event_id)>0,
+            'floating-eye food'
+          )
+
+          [
+            40186,40006,40739,
+            40899,40405,40304,
+            40305,40307,40494,
+            49046,40171,40743,40744
+          ].each do |lid|
+
+            id=items[lid]
+
+            ck(
+              Marshal.dump(it[id])==old[0][id],
+              "preserve #{lid}"
+            )
+
+          end
+
+          names.each_with_index do |n,i|
+
+            raw=Marshal.dump(db[i])
+
+            ck(
+              Marshal.dump(
+                Marshal.load(raw)
+              )==raw,
+              "roundtrip #{n}"
+            )
+
+            File.binwrite(
+              path.call(n),raw
+            )
+
+          end
+
+          puts 'PASS 12 new spell links'
+          puts 'PASS 11 gear families'
+          puts 'PASS 110 enhancement records'
+          puts 'PASS 15 ebony wand charge states'
+          puts 'PASS food consumption'
+          puts 'PASS original record preservation'
+
           RUBY
 
-          ruby -c /tmp/sl523/frame.rb
+          ruby -c /tmp/sl524/patch.rb
 
-          ruby /tmp/sl523/frame.rb \
-            site/knight/gameasync/Data/Scripts.rxdata
+          ruby /tmp/sl524/patch.rb \
+            site/knight/gameasync/Data \
+            /tmp/sl524/runtime.rb
 
-      - name: Verify loading sequence across all 46 maps
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cat > /tmp/sl523/verify.cjs <<'JS'
-          const fs=require('fs');
-          const vm=require('vm');
-          const assert=require('assert/strict');
-
-          const source=fs.readFileSync(
-            process.argv[2],'utf8'
-          );
-
-          const legacy=JSON.parse(
-            fs.readFileSync(process.argv[3],'utf8')
-          );
-
-          const mapIds=JSON.parse(
-            fs.readFileSync(process.argv[4],'utf8')
-          );
-
-          assert.equal(legacy.length,59);
-          assert.equal(mapIds.length,46);
-
-          const anchor=
-            '  window.loadFileAsync='+
-            'function(fullPath,bitmap,callback){';
-
-          assert.equal(
-            source.split(anchor).length,2
-          );
-
-          const count=source.match(
-            /if\(n!==(\d+)\)throw new Error\('Expected/
-          );
-
-          assert(count);
-
-          let calls=[];
-          let installs=[];
-          let pending=[];
-          let raf=[];
-          let overlay=null;
-          let guards=new Set();
-          let mapDone=null;
-
-          let c={
-
-            console,
-
-            document:{
-
-              body:{
-                appendChild(e){
-                  overlay=e;
-                }
-              },
-
-              getElementById(){
-                return null;
-              },
-
-              createElement(){
-
-                return {
-
-                  style:{},
-
-                  appendChild(){},
-
-                  remove(){
-                    overlay=null;
-                  }
-
-                };
-
-              }
-
-            },
-
-            FS:{
-
-              analyzePath(){
-                return {exists:true};
-              },
-
-              unlink(){},
-
-              createPreloadedFile(
-                folder,file,url,r,w,ok,fail
-              ){
-
-                installs.push([
-                  folder,file,url
-                ]);
-
-                pending.push(ok);
-
-              }
-
-            },
-
-            loadFileAsync(path,bitmap,cb){
-
-              calls.push([
-                'native',path
-              ]);
-
-              mapDone=cb;
-
-            },
-
-            getLazyAsset(){},
-
-            requestAnimationFrame(f){
-              raf.push(f);
-            },
-
-            setTimeout(f,ms){
-
-              const id={f,ms};
-
-              guards.add(id);
-
-              return id;
-
-            },
-
-            clearTimeout(id){
-              guards.delete(id);
-            },
-
-            location:{
-
-              reload(){
-                throw new Error('unexpected reload');
-              }
-
-            },
-
-            mapping:{},
-            bitmapSizeMapping:{},
-            fileAsyncCache:{},
-
-            encodeURI
-
-          };
-
-          c.window=c;
-          c.prepareLog=[];
-          c.prepareWait=[];
-          c.installLog=[];
-
-          vm.createContext(c);
-
-          // Controlled download and terrain preparation
-          // promises for the actual loader orchestration.
-          // These substitutions are used only in this test.
-
-          vm.runInContext(
-            source.replace(
-              anchor,
-              `  prepare=function(id,kind,mid,filename){
-                window.prepareLog.push([id,kind,mid,filename]);
-                if(ready[id])return Promise.resolve(ready[id]);
-                return new Promise(function(resolve){
-                  window.prepareWait.push(function(){
-                    ready[id]=kind==='icons'?${count[1]}:1;
-                    resolve(ready[id]);
-                  });
-                });
-              };
-              installMap47Files=function(mid){
-                window.installLog.push(mid);
-                return Promise.resolve();
-              };
-          `+anchor
-            ),
-            c
-          );
-
-          const tick=()=>new Promise(
-            resolve=>setImmediate(resolve)
-          );
-
-          (async()=>{
-
-            assert.equal(c.prepareLog.length,0);
-            assert.equal(installs.length,0);
-            assert.equal(overlay,null);
-
-            let checks=0;
-
-            for(const mid of mapIds){
-
-              const path=
-                'Data/Map'+
-                String(mid).padStart(3,'0')+
-                '.rxdata';
-
-              const first=checks===0;
-
-              mapDone=null;
-
-              let resumed=0;
-
-              c.loadFileAsync(
-                path,0,()=>resumed++
-              );
-
-              await tick();
-
-              assert(overlay);
-              assert.equal(mapDone,null);
-
-              assert.equal(
-                c.prepareLog.slice(-3)
-                  .map(x=>x[1]).join(','),
-                'shared,map,icons'
-              );
-
-              assert.equal(
-                installs.length,
-                legacy.length
-              );
-
-              c.sl523FrameReady(
-                'SL523|MAP_READY|'+mid
-              );
-
-              assert.equal(raf.length,0);
-
-              c.prepareWait.splice(0)
-                .forEach(f=>f());
-
-              await tick();
-
-              if(first){
-
-                assert.equal(
-                  pending.length,
-                  legacy.length
-                );
-
-                assert.equal(mapDone,null);
-
-                pending.splice(0)
-                  .forEach(f=>f());
-
-                await tick();
-
-              }
-
-              assert.equal(
-                typeof mapDone,
-                'function'
-              );
-
-              assert(overlay);
-
-              mapDone();
-              mapDone();
-
-              assert.equal(resumed,1);
-
-              assert(overlay);
-
-              c.sl523FrameReady(
-                'SL523|MAP_READY|'+(mid+100)
-              );
-
-              assert.equal(raf.length,0);
-
-              c.sl523FrameReady(
-                'SL523|MAP_READY|'+mid
-              );
-
-              c.sl523FrameReady(
-                'SL523|MAP_READY|'+mid
-              );
-
-              assert.equal(raf.length,1);
-
-              raf.shift()();
-
-              assert(overlay);
-              assert.equal(raf.length,1);
-
-              raf.shift()();
-
-              assert.equal(overlay,null);
-
-              assert.equal(
-                guards.size,0
-              );
-
-              checks++;
-
-            }
-
-            assert.deepEqual(
-              installs,
-              legacy.map(
-                x=>[
-                  x[0],x[1],encodeURI(x[2])
-                ]
-              )
-            );
-
-            assert.deepEqual(
-              c.installLog,
-              mapIds.filter(x=>x>=47)
-            );
-
-            assert.equal(checks,46);
-
-            console.log(
-              'PASS 46 map-entry flow cases'
-            );
-
-            console.log(
-              'PASS no icon or legacy asset requests at boot'
-            );
-
-            console.log(
-              'PASS all 59 legacy files installed once'
-            );
-
-            console.log(
-              'PASS native map callback does not hide loading'
-            );
-
-            console.log(
-              'PASS matching rendered frame and two browser frames'
-            );
-
-            console.log(
-              'PASS original map terrain installation calls'
-            );
-
-          })().catch(e=>{
-
-            console.error(e);
-
-            process.exitCode=1;
-
-          });
-          JS
-
-          node /tmp/sl523/verify.cjs \
-            site/knight/js/sl-assets-v229r115.js \
-            /tmp/sl523/assets.json \
-            /tmp/sl523/maps.json
-
-      - name: Register V5.23 and preserve unchanged asset cache
+      - name: Update changed data hashes
         shell: bash
         run: |
           set -euo pipefail
@@ -976,17 +2058,18 @@ jobs:
           game=root/'knight'
           ga=game/'gameasync'
           data=ga/'Data'
-          tmp=Path('/tmp/sl523')
 
           before=json.loads(
-              (tmp/'before.json').read_text()
+              Path('/tmp/sl524/before.json').read_text()
           )
 
+          oldmd5=json.loads(
+              Path('/tmp/sl524/md5.json').read_text()
+          )
+
+          mapper=ga/'mapping.js'
           loader=game/'js/sl-assets-v229r115.js'
           page=game/'index.html'
-          mapper=ga/'mapping.js'
-          bitmap=ga/'bitmap-map.js'
-          scripts=data/'Scripts.rxdata'
 
           def rel(p):
               return p.relative_to(root).as_posix()
@@ -995,157 +2078,114 @@ jobs:
               with p.open('rb') as f:
                   return hashlib.file_digest(f,kind).hexdigest()
 
-          oldmd5=(
-              tmp/'scripts-md5.txt'
-          ).read_text().strip()
+          s=mapper.read_text('utf8')
 
-          newmd5=digest(scripts,'md5')
+          for n,h in oldmd5.items():
 
-          assert newmd5!=oldmd5
+              new=digest(data/n,'md5')
 
-          mapping=mapper.read_text('utf8')
+              assert new!=h,n
 
-          a='Data/Scripts.rxdata?h='+oldmd5
-          b='Data/Scripts.rxdata?h='+newmd5
+              old='Data/'+n+'?h='+h
 
-          assert mapping.count(a)==1
+              assert s.count(old)==1,n
 
-          mapper.write_text(
-              mapping.replace(a,b,1),
+              s=s.replace(
+                  old,
+                  'Data/'+n+'?h='+new,
+                  1
+              )
+
+          mapper.write_text(s,'utf8')
+
+          s=loader.read_text('utf8')
+
+          assert s.count(
+              "var version='V5.23';"
+          )==1
+
+          loader.write_text(
+              s.replace(
+                  "var version='V5.23';",
+                  "var version='V5.24';",
+                  1
+              ),
               'utf8'
           )
 
           html=page.read_text('utf8')
 
-          old_html=(
-              tmp/'original-index.html'
-          ).read_text('utf8')
-
-          # Keep the original bitmap-map.js URL.
-          # Its content is unchanged, so invalidating
-          # its existing cache is unnecessary.
-
-          bitmap_pattern=(
-              r'gameasync/bitmap-map\.js'
-              r'\?v=[vV]5\.22'
-              r'&(?:amp;)?h='+
-              before[rel(bitmap)][:16]
-          )
-
-          bitmap_urls=re.findall(
-              bitmap_pattern,
-              old_html
-          )
-
-          assert len(bitmap_urls)==2
-
-          assert re.findall(
-              bitmap_pattern,
-              html
-          )==bitmap_urls
-
-          for p,url,count in [
-              (mapper,'gameasync/mapping.js',1),
-              (loader,'js/sl-assets-v229r115.js',1)
+          for p,url in [
+              (mapper,'gameasync/mapping.js'),
+              (loader,'js/sl-assets-v229r115.js')
           ]:
 
               pattern=(
-                  '('+
-                  re.escape(url)+
-                  r'\?v=)([vV])5\.22(&(?:amp;)?h=)'+
-                  before[rel(p)][:16]
+                  '('+re.escape(url)+r'\?v=)'
+                  r'([vV])5\.23'
+                  r'(&(?:amp;)?h=)'
+                  +before[rel(p)][:16]
               )
 
               html,n=re.subn(
                   pattern,
                   lambda m:
-                      m[1]+
-                      m[2]+
-                      '5.23'+
-                      m[3]+
-                      digest(p)[:16],
+                      m[1]+m[2]+'5.24'+m[3]+digest(p)[:16],
                   html
               )
 
-              assert n==count,(url,n,count)
+              assert n==1,(url,n)
 
-          assert re.findall(
-              bitmap_pattern,html
-          )==bitmap_urls
-
-          page.write_text(
-              html,'utf8'
-          )
+          page.write_text(html,'utf8')
 
           after={
-              rel(p):digest(p)
+              p.relative_to(root).as_posix():digest(p)
               for p in root.rglob('*')
               if p.is_file()
           }
 
           assert set(after)==set(before)
+          assert len(after)==6302
 
-          changed={
+          expected={
+              rel(data/n) for n in oldmd5
+          }|{
+
+              rel(mapper),
+              rel(loader),
+              rel(page)
+
+          }
+
+          actual={
               k for k in before
               if before[k]!=after[k]
           }
 
-          expected={
-              rel(scripts),
-              rel(mapper),
-              rel(loader),
-              rel(page)
-          }
+          assert actual==expected,actual^expected
 
-          assert changed==expected,changed^expected
+          assert len(actual)==10
 
-          assert len(changed)==4
-          assert len(after)==6302
-
-          assert after[
+          assert before[
               'knight/js/drive.js'
-          ]==before[
+          ]==after[
               'knight/js/drive.js'
           ]
 
-          assert after[
-              rel(bitmap)
-          ]==before[
-              rel(bitmap)
+          assert before[
+              'knight/gameasync/bitmap-map.js'
+          ]==after[
+              'knight/gameasync/bitmap-map.js'
           ]
 
-          for k in before:
-
-              if k.endswith('.pack'):
-
-                  assert after[k]==before[k],k
-
-              if k.startswith(
-                  'knight/gameasync/Graphics/'
-              ):
-
-                  assert after[k]==before[k],k
-
-              if (
-                  k.startswith(
-                      'knight/gameasync/Data/'
-                  ) and k!=rel(scripts)
-              ):
-
-                  assert after[k]==before[k],k
-
-          print('PASS exactly four files changed')
-          print('PASS all other 6298 files preserved')
-          print('PASS original bitmap-map cache URL preserved')
-          print('PASS all original resource packs preserved')
-          print('PASS all original graphics preserved')
-          print('PASS original native engine preserved')
-          print('PASS all original maps preserved')
-          print('PASS original save data structure preserved')
-          print('PASS V5.22 bitmap optimization preserved')
-
-          for n in sorted(changed):
+          for n in sorted(actual):
               print('CHANGED',n)
+
+          print('PASS exactly ten files changed')
+          print('PASS all other 6292 files preserved')
+          print('PASS existing map files preserved')
+          print('PASS original engine preserved')
+          print('PASS V5.23 loader logic preserved')
 
           PYTHON
 
@@ -1155,10 +2195,7 @@ jobs:
           node --check \
             site/knight/gameasync/mapping.js
 
-          node --check \
-            site/knight/gameasync/bitmap-map.js
-
-      - name: Upload V5.23 deployment
+      - name: Upload V5.24 candidate
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -1173,6 +2210,6 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Deploy V5.23
+      - name: Deploy V5.24 candidate
         id: deployment
         uses: actions/deploy-pages@v5
