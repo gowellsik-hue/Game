@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.21 | Conditional Combat and Bitmap Reuse
+name: build-slknight-web.yml | V5.22 | Conditional Combat and Bitmap Reuse
 
 "on":
   workflow_dispatch:
@@ -22,23 +22,26 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Restore exact V5.20 deployment
+      - name: Restore exact V5.21 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: "47134762463"
+          run-id: "47246153495"
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify V5.20 deployment
+      - name: Verify V5.21 deployment
         shell: bash
         run: |
           set -euo pipefail
 
           test -s baseline/artifact.tar
-          mkdir -p site /tmp/sl521
+
+          mkdir -p site /tmp/sl522
+
           tar -xf baseline/artifact.tar -C site
+
           rm -rf baseline
 
           python3 - <<'PYTHON'
@@ -49,6 +52,7 @@ jobs:
           game=root/'knight'
           ga=game/'gameasync'
           data=ga/'Data'
+
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
           def digest(p,kind='sha256'):
@@ -63,10 +67,10 @@ jobs:
 
           assert len(before)==6302,len(before)
 
-          assert (
-              game/'js/sl-assets-v229r115.js'
-          ).read_text('utf8').count(
-              "var version='V5.20';"
+          loader=game/'js/sl-assets-v229r115.js'
+
+          assert loader.read_text('utf8').count(
+              "var version='V5.21';"
           )==1
 
           assert before['knight/js/drive.js']==(
@@ -78,901 +82,833 @@ jobs:
               data.glob(pre+'Map[0-9][0-9][0-9].rxdata')
           ))==46
 
-          names=['Scripts.rxdata']+[
-              pre+n+'.rxdata'
-              for n in (
-                  'Classes',
-                  'Items',
-                  'CommonEvents'
-              )
-          ]
-
-          old={
-              n:digest(data/n,'md5')
-              for n in names
-          }
-
-          mapping=(ga/'mapping.js').read_bytes()
-
-          for n,h in old.items():
-              assert mapping.count(
-                  ('Data/'+n+'?h='+h).encode()
-              )==1,n
-
-          tmp=Path('/tmp/sl521')
+          tmp=Path('/tmp/sl522')
 
           (tmp/'before.json').write_text(
               json.dumps(before)
           )
 
-          (tmp/'md5.json').write_text(
-              json.dumps(old)
+          (tmp/'original-loader.js').write_bytes(
+              loader.read_bytes()
           )
 
-          print('PASS exact V5.20 deployment')
+          print('PASS exact V5.21 deployment')
+          print('PASS original native drive.js')
+          print('PASS 6302 original files')
+          print('PASS 46 original maps')
           PYTHON
 
-      - name: Connect verified L1J item functions
+      - name: Audit all Talking Island monster bitmap registrations
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl521/patch.rb <<'RUBY'
-          # encoding: UTF-8
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import base64,hashlib,json,re,struct
 
-          require 'zlib'
+          game=Path('site/knight')
+          ga=game/'gameasync'
 
-          module RPG
-            %w[
-              Map MapInfo Event EventCommand
-              MoveRoute MoveCommand AudioFile
-              CommonEvent System Animation
-              Actor Item Weapon Armor Class
-              Skill Tileset
-            ].each do |n|
-              const_set(n,::Class.new)
-            end
+          tmp=Path('/tmp/sl522')
 
-            Event.const_set(:Page,::Class.new)
-            Event::Page.const_set(:Condition,::Class.new)
-            Event::Page.const_set(:Graphic,::Class.new)
-            Class.const_set(:Learning,::Class.new)
-          end
+          mapping_source=(
+              ga/'mapping.js'
+          ).read_text('utf8')
 
-          %w[Table Tone Color].each do |n|
-            Object.const_set(n,Class.new do
-              def self._load(raw)
-                o=allocate
-                o.instance_variable_set(:@raw,raw)
-                o
-              end
+          bitmap_source=(
+              ga/'bitmap-map.js'
+          ).read_text('utf8')
 
-              def _dump(d)
-                @raw
-              end
-            end)
-          end
-
-          def ck(v,m)
-            raise m unless v
-          end
-
-          def iv(o,k)
-            o.instance_variable_get("@#{k}")
-          end
-
-          def set(o,k,v)
-            o.instance_variable_set("@#{k}",v)
-          end
-
-          def copy(o)
-            Marshal.load(Marshal.dump(o))
-          end
-
-          def one(s,a,b)
-            re=a.is_a?(Regexp) ?
-              a : Regexp.new(Regexp.escape(a))
-
-            ck(
-              s.scan(re).size==1,
-              "source anchor #{a.inspect}"
-            )
-
-            s.sub(re){b}
-          end
-
-          root=ARGV.fetch(0)
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-
-          path=->(n){
-            File.join(
-              root,
-              (n=='Scripts' ? '' : pre)+n+'.rxdata'
-            )
-          }
-
-          read=->(n){
-            Marshal.load(File.binread(path.call(n)))
-          }
-
-          ws,as,is,cs,ce,sk,rows=%w[
-            Weapons Armors Items Classes
-            CommonEvents Skills Scripts
-          ].map{|n|read.call(n)}
-
-          db_before={
-            'Weapons'=>Marshal.dump(ws),
-            'Armors'=>Marshal.dump(as),
-            'Skills'=>Marshal.dump(sk)
-          }
-
-          original_items=is.map{|o|Marshal.dump(o)}
-          original_ce=ce.map{|o|Marshal.dump(o)}
-          original_scripts=rows.map{|o|Marshal.dump(o)}
-          original_classes=copy(cs)
-
-          raw=rows.map{|r|Zlib::Inflate.inflate(r[2])}
-
-          src=raw.map do |s|
-            s.dup.force_encoding(
-              'UTF-8'
-            ).gsub("\r\n","\n")
-          end
-
-          old_src=src.map(&:dup)
-
-          def l1j_item(db,lid)
-            found=db.compact.select do |o|
-              m=iv(o,:sl_l1j)
-              m.is_a?(Hash) && m[:item_id]==lid
-            end
-
-            ck(
-              found.size==1,
-              "L1J item #{lid}: #{found.size}"
-            )
-
-            found.first
-          end
-
-          weapon_lids=[26,21,1,171]
-
-          armor_lids=[
-            20223,20052,20007,20239,
-            20147,20213,20032
-          ]
-
-          item_lids=[
-            40899,49046,40025,40405,
-            40210,40173,40174,40207,
-            40180,40171,40178,40179,
-            40186,40211,40304,40494,
-            40007,40307,40739,40005,
-            40744,40006,40119,40016,
-            40305,40743,40126,40274,
-            40273,40265,40267,40057
-          ]
-
-          ck(
-            (
-              weapon_lids+
-              armor_lids+
-              item_lids
-            ).uniq.size==43,
-            '43 L1J records'
+          match=re.search(
+              r'var mappingArray = \[(.*?)\];\s*var mapping =',
+              mapping_source,
+              re.S
           )
 
-          weapons=weapon_lids.to_h do |lid|
-            [lid,l1j_item(ws,lid)]
-          end
+          assert match,'original mapping array'
 
-          armors=armor_lids.to_h do |lid|
-            [lid,l1j_item(as,lid)]
-          end
-
-          items=item_lids.to_h do |lid|
-            [lid,l1j_item(is,lid)]
-          end
-
-          wids=weapons.values.map{|o|iv(o,:id)}
-          aids=armors.values.map{|o|iv(o,:id)}
-
-          ck(
-            iv(weapons[171],:sl_l1j)[:type]=='bow',
-            'L1J Orc bow'
+          mapping_rows=json.loads(
+              '['+
+              re.sub(r',\s*$','',match[1])+
+              ']'
           )
 
-          ck(
-            iv(armors[20032],:sl_l1j)[:add_mpr]==3,
-            'dark headband MPR'
+          mapping=dict(mapping_rows)
+
+          target_pattern=re.compile(
+              r'^graphics/(?:characters|animations)/'
+              r'(?:sl513_|sl517_)'
           )
 
-          ck(
-            src[71].include?('mpr+=m[:add_mpr].to_i'),
-            'existing equipment MPR calculation'
+          bitmaps={}
+
+          lines=bitmap_source.splitlines()
+
+          assert lines[0].strip()==(
+              'var bitmapSizeMapping = {'
           )
 
-          normal=iv(items.fetch(40743),:id)
-          silver=iv(items.fetch(40744),:id)
-          book=iv(items.fetch(40171),:id)
-          food=iv(items.fetch(49046),:id)
+          assert lines[-1].strip()=='};'
 
-          [40743,40744].each do |lid|
-            m=iv(items.fetch(lid),:sl_l1j)
-            expected=lid==40743 ? [6,5] : [7,6]
+          for line in lines[1:-1]:
 
-            ck(
-              m[:item_type]=='arrow' &&
-              [m[:dmg_small],m[:dmg_large]]==expected,
-              "arrow data #{lid}"
-            )
-          end
+              if not line.strip():
+                  continue
 
-          template=ce.fetch(12)
-
-          # Preserve the original CommonEvent command list.
-          # Never reuse this variable for class equipment IDs.
-          ce_commands=iv(template,:list)
-
-          ck(
-            ce_commands.all?{
-              |c|c.is_a?(RPG::EventCommand)
-            },
-            'original CommonEvent command types'
-          )
-
-          ck(
-            ce_commands.map{|c|iv(c,:code)}==[122,355,117,0],
-            'original food event structure'
-          )
-
-          ck(
-            iv(ce_commands[0],:parameters)==[1990,1990,1,0,40],
-            'original fullness variable'
-          )
-
-          ck(
-            iv(ce_commands[2],:parameters)==[2],
-            'original food refresh event'
-          )
-
-          dex_skill=sk.fetch(4)
-
-          ck(
-            iv(dex_skill,:name).to_s.dup.force_encoding(
-              'UTF-8'
-            ).include?('덱스터리티') &&
-            iv(dex_skill,:common_event_id)==96,
-            'existing Enchant Dexterity'
-          )
-
-          ammo_pattern=/(?:item_number|lose_item)\(1006/
-
-          ammo_paths=src.each_index.select do |i|
-            src[i].match?(ammo_pattern)
-          end
-
-          ck(
-            (ammo_paths-[26,27,71,78]).empty?,
-            "unexpected original ammo paths #{ammo_paths.inspect}"
-          )
-
-          ck(
-            ammo_paths.include?(27) &&
-            ammo_paths.include?(71),
-            'original player and combat ammo paths'
-          )
-
-          player_guard=
-            'return false if $game_party.item_number(1006)<1'
-
-          ck(
-            src[27].scan(
-              Regexp.new(Regexp.escape(player_guard))
-            ).size==1,
-            'original player ranged attack guard'
-          )
-
-          # Separate equipment IDs from CommonEvent commands.
-          cs.compact.each do |c|
-            [:weapon_set,:armor_set].each do |k|
-
-              equipment_ids=iv(c,k)
-
-              ck(
-                equipment_ids.is_a?(Array) &&
-                equipment_ids.all?{|id|id.is_a?(Integer)},
-                "class #{iv(c,:id)} #{k}"
+              m=re.fullmatch(
+                  r'\s*("(?:[^"\\]|\\.)*")'
+                  r'\s*:\s*(\[.*\]),\s*',
+                  line
               )
 
-              extra=k==:weapon_set ? wids : aids
+              assert m,line[:100]
 
-              extra.each do |id|
-                equipment_ids<<id unless equipment_ids.include?(id)
-              end
-            end
-          end
+              key=json.loads(m[1])
 
-          ck(
-            ce_commands.equal?(iv(template,:list)) &&
-            ce_commands.all?{|c|c.is_a?(RPG::EventCommand)},
-            'CommonEvent template preserved after class changes'
-          )
+              if not target_pattern.match(key):
+                  continue
 
-          restricted_weapon=iv(
-            weapons.fetch(171),:id
-          )
+              assert key not in bitmaps,key
 
-          restricted_shield=iv(
-            armors.fetch(20223),:id
-          )
+              bitmaps[key]=json.loads(m[2])
 
-          restricted_headband=iv(
-            armors.fetch(20032),:id
-          )
-
-          anchor="  def equippable?(item)\n"
-
-          guard=<<~SRC
-            if item.is_a?(RPG::Weapon) && item.id==#{restricted_weapon}
-              return false unless [:knight,:elf,:mage].include?(SL49.kind(self))
-            end
-            if item.is_a?(RPG::Armor)
-              if item.id==#{restricted_shield}
-                return false unless [:knight,:elf,:dark].include?(SL49.kind(self))
-              elsif item.id==#{restricted_headband}
-                return false unless SL49.kind(self)==:dark
-              end
-            end
-          SRC
-
-          src[17]=one(
-            src[17],
-            anchor,
-            anchor+guard.lines.map{|l|'    '+l}.join
-          )
-
-          anchor=
-            'if @equip_type_force != nil then equip_type = @equip_type_force end'
-
-          guard=<<~SRC
-            if self.equip_mode != 'RESTORE' && id>0
-              if equip_type==0 || equip_type>[self.armor_slots.size,4].max
-                return unless equippable?($data_weapons[id]) if #{wids.inspect}.include?(id)
-              else
-                return unless equippable?($data_armors[id]) if #{aids.inspect}.include?(id)
-              end
-            end
-          SRC
-
-          src[117]=one(
-            src[117],
-            anchor,
-            anchor+"\n"+
-            guard.lines.map{|l|'    '+l}.join
-          )
-
-          a='if $game_party.armor_number(i) > 0 and armor_set.include?(i)'
-
-          b=a+
-            " && (!#{aids.inspect}.include?(i) || "+
-            '@actor.equippable?($data_armors[i]))'
-
-          src[49]=one(src[49],a,b)
-
-          ammo_ids=[1006,normal,silver]
-
-          ck(
-            ammo_ids.uniq.size==3,
-            'unique arrow IDs'
-          )
-
-          arrow_method=<<~SRC
-            def self.arrow_id
-              ids=#{ammo_ids.inspect}
-              chosen=$game_party.instance_variable_get(:@sl521_arrow_id)
-              return chosen if ids.include?(chosen) && $game_party.item_number(chosen)>0
-              ids.find{|id|$game_party.item_number(id)>0}
-            end
-          SRC
-
-          src[71]=one(
-            src[71],
-            "module SL49\n",
-            "module SL49\n"+
-            arrow_method.lines.map{|l|'  '+l}.join
-          )
-
-          a=/^([ \t]*)return nil if bow && \$game_party\.item_number\(1006\)<1[ \t]*\n(?:[ \t]*\n)*[ \t]*\$game_party\.lose_item\(1006,1\) if bow[ \t]*$/
-
-          matches=src[71].to_enum(:scan,a).map{
-            Regexp.last_match.dup
-          }
-
-          ck(
-            matches.size==1,
-            'existing arrow consumption'
-          )
-
-          m=matches.first
-          pad=m[1]
-
-          replacement=[
-            'ammo=bow ? arrow_id : nil',
-            'return nil if bow && ammo.nil?',
-            '$game_party.lose_item(ammo,1) if bow'
-          ].map{|l|pad+l}.join("\n")
-
-          src[71]=one(
-            src[71],
-            m[0],
-            replacement
-          )
-
-          src[71]=one(
-            src[71],
-            'physical_damage(a,w,t,s[:dr],false,terms)',
-            'physical_damage(a,w,t,s[:dr],false,terms,ammo)'
-          )
-
-          src[71]=one(
-            src[71],
-            'a,w,t,dr,average=false,terms=nil',
-            'a,w,t,dr,average=false,terms=nil,ammo=nil'
-          )
-
-          re=/^([ \t]*)if bow[ \t]*\n(?:[ \t]*\n)*[ \t]*am=t\[0\]=='large' \? 5 : 6[^\n]*\n.*?^\1end[ \t]*$/m
-
-          matches=src[71].to_enum(:scan,re).map{
-            Regexp.last_match.dup
-          }
-
-          ck(
-            matches.size==1,
-            'existing bow damage branch'
-          )
-
-          m=matches.first
-          pad=m[1]
-
-          damage=<<~SRC
-            if bow
-              arrow=ammo || arrow_id || 1006
-              silver=arrow==#{silver}
-              am=t[0]=='large' ? (silver ? 6 : 5) : (silver ? 7 : 6)
-              am/=2 if t[2]==1
-              bonus=silver && [1,3,5].include?(t[1])
-              if average
-                if bonus
-                  return (1..20).inject(0.0){|sum,n|sum+dice_mean(am,fixed+extra+n)}/20.0
-                end
-                return dice_mean(am,fixed+extra)
-              end
-              return [roll(am)+fixed+extra+(bonus ? roll(20) : 0),0].max
-            end
-          SRC
-
-          src[71]=one(
-            src[71],
-            m[0],
-            damage.chomp.lines.map{|l|pad+l}.join
-          )
-
-          if src[26].include?(
-            '$game_party.item_number(1006)<1'
-          )
-            src[26]=one(
-              src[26],
-              '$game_party.item_number(1006)<1',
-              'SL49.arrow_id.nil?'
-            )
-          end
-
-          src[27]=one(
-            src[27],
-            player_guard,
-            'return false if SL49.arrow_id.nil?'
-          )
-
-          ck(
-            one(
-              src[27],
-              'return false if SL49.arrow_id.nil?',
-              player_guard
-            )==old_src[27],
-            'player ranged guard only'
-          )
-
-          if src[78].include?(
-            "weapon && weapon[6]=='bow' && $data_items[1006]"
-          )
-            src[78]=one(
-              src[78],
-              "weapon && weapon[6]=='bow' && $data_items[1006]",
-              "weapon && weapon[6]=='bow' && (aid=SL49.arrow_id || 1006) && $data_items[aid]"
-            )
-
-            src[78]=one(
-              src[78],
-              '$data_items[1006].icon_name.to_s',
-              '$data_items[aid].icon_name.to_s'
-            )
-
-            src[78]=one(
-              src[78],
-              '$game_party.item_number(1006)',
-              '$game_party.item_number(aid)'
-            )
-          end
-
-          remaining=src.each_index.select do |i|
-            src[i].match?(ammo_pattern)
-          end
-
-          ck(
-            remaining.empty?,
-            "unconnected arrow paths #{remaining.inspect}"
-          )
-
-          # Use only the preserved CommonEvent list.
-          script_template=ce_commands.fetch(1)
-          end_template=ce_commands.fetch(3)
-          refresh_template=ce_commands.fetch(2)
-
-          ck(
-            [
-              script_template,
-              end_template,
-              refresh_template
-            ].all?{|c|c.is_a?(RPG::EventCommand)},
-            'CommonEvent template object types'
-          )
-
-          ck(
-            [
-              iv(script_template,:code),
-              iv(end_template,:code),
-              iv(refresh_template,:code)
-            ]==[355,0,117],
-            'CommonEvent template command codes'
-          )
-
-          add_ce=->(name,body,tail=[]){
-            o=copy(template)
-            id=ce.size
-
-            set(o,:id,id)
-            set(o,:name,name)
-            set(o,:trigger,0)
-            set(o,:switch_id,0)
-
-            cmd=copy(script_template)
-
-            ck(
-              cmd.is_a?(RPG::EventCommand),
-              'cloned script command type'
-            )
-
-            set(cmd,:parameters,[body])
-            set(cmd,:indent,0)
-
-            commands=
-              [cmd]+tail.map{|c|copy(c)}+
-              [copy(end_template)]
-
-            ck(
-              commands.all?{|c|c.is_a?(RPG::EventCommand)},
-              'new CommonEvent command types'
-            )
-
-            set(o,:list,commands)
-
-            RubyVM::InstructionSequence.compile(body)
-
-            ce<<o
-            id
-          }
-
-          activate=->(item,ceid){
-
-            ck(
-              item.is_a?(RPG::Item),
-              'item activation object type'
-            )
-
-            ck(
-              ce[ceid].is_a?(RPG::CommonEvent),
-              'item CommonEvent reference'
-            )
-
-            set(item,:scope,0)
-            set(item,:occasion,0)
-            set(item,:common_event_id,ceid)
-            set(item,:consumable,false)
-          }
-
-          [
-            [40743,normal],
-            [40744,silver]
-          ].each do |lid,id|
-            body=<<~SRC
-              if $game_party.item_number(#{id})>0
-                $game_party.instance_variable_set(:@sl521_arrow_id,#{id})
-                $메세지.set_text2($data_items[#{id}].name.to_s.strip+" 선택")
-              end
-            SRC
-
-            cid=add_ce.call(
-              "SL521 L1J Arrow #{lid}",
-              body
-            )
-
-            activate.call(items.fetch(lid),cid)
-          end
-
-          body=<<~SRC
-            a=$game_party.actors[0]
-            k=a && SL49.kind(a)
-            ok=a && a.hp>0 && ((k==:mage && a.level>=16) || (k==:elf && a.level>=32))
-            if ok && !a.skill_learn?(4) && $game_party.item_number(#{book})>0
-              a.learn_skill(4)
-              $game_party.lose_item(#{book},1)
-              $메세지.set_text2("인챈트 덱스터리티를 습득했습니다.")
-            elsif ok && a.skill_learn?(4)
-              $메세지.set_text2("이미 습득한 마법입니다.")
-            else
-              $메세지.set_text2("마법 습득 조건을 충족하지 못했습니다.")
-            end
-          SRC
-
-          cid=add_ce.call(
-            'SL521 Learn Enchant Dexterity',
-            body
-          )
-
-          activate.call(items.fetch(40171),cid)
-
-          ck(
-            iv(items.fetch(49046),:sl_l1j)[:food_volume]==100,
-            'L1J spider meat volume'
-          )
-
-          body=<<~SRC
-            if $game_party.item_number(#{food})>0
-              $game_party.lose_item(#{food},1)
-              $game_variables[1990]=[$game_variables[1990].to_f+1000.0/225.0,100.0].min
-              $메세지.set_text2("거미 다리 고기를 먹었습니다.")
-            end
-          SRC
-
-          cid=add_ce.call(
-            'SL521 Spider Meat',
-            body,
-            [refresh_template]
-          )
-
-          activate.call(items.fetch(49046),cid)
-
-          materials=[
-            40899,40405,40304,
-            40305,40307,40494
+          sprites=[
+              29,31,32,49,54,56,57,
+              94,95,96,110,111,1110
           ]
 
-          materials.each do |lid|
-            o=items.fetch(lid)
+          expected=set()
 
-            ck(
-              iv(o,:occasion)==3 &&
-              iv(o,:common_event_id)==0 &&
-              iv(o,:consumable)==false,
-              "material #{lid}"
-            )
-          end
+          for spr in sprites:
 
-          changed_items=is.each_index.select do |i|
-            Marshal.dump(is[i])!=original_items[i]
-          end
+              for state in ['l','h','d','b']:
 
-          ck(
-            changed_items.sort==
-              [normal,silver,book,food].sort,
-            'four activated inventory items'
-          )
+                  pattern=re.compile(
+                      rf'graphics/characters/'
+                      rf'sl513_{spr}_{state}_'
+                      r'\d+_\d+_\d+'
+                  )
 
-          ck(
-            ce.take(original_ce.size).map{
-              |o|Marshal.dump(o)
-            }==original_ce,
-            'existing common events preserved'
-          )
+                  found=[
+                      k for k in bitmaps
+                      if pattern.fullmatch(k)
+                  ]
 
-          ck(
-            ce.size==original_ce.size+4,
-            'four item common events'
-          )
+                  assert len(found)==1,(
+                      spr,state,found
+                  )
 
-          expected_item_ids=[
-            normal,silver,book,food
-          ]
+                  expected.add(found[0])
 
-          expected_item_ids.each_with_index do |iid,i|
+              for kind in ['attack','death']:
 
-            cid=original_ce.size+i
+                  for direction in [2,4,6,8]:
 
-            ck(
-              iv(is.fetch(iid),:common_event_id)==cid,
-              "new item event link #{iid}"
-            )
+                      key=(
+                          f'graphics/animations/'
+                          f'sl513_{spr}_{kind}_{direction}'
+                      )
 
-            expected_codes=
-              i==3 ? [355,117,0] : [355,0]
+                      assert key in bitmaps,key
 
-            ck(
-              iv(ce.fetch(cid),:list).map{
-                |c|iv(c,:code)
-              }==expected_codes,
-              "new CommonEvent structure #{cid}"
-            )
+                      expected.add(key)
 
-          end
-
-          changed=src.each_index.select do |i|
-            src[i]!=old_src[i]
-          end
-
-          ck(
-            (changed-[17,26,27,49,71,78,117]).empty?,
-            "script scope #{changed.inspect}"
-          )
-
-          ck(
-            ([17,27,49,71,117]-changed).empty?,
-            'required equipment and arrow scripts'
-          )
-
-          changed.each do |i|
-            RubyVM::InstructionSequence.compile(src[i])
-
-            s=raw[i].include?("\r\n") ?
-              src[i].gsub("\n","\r\n") :
-              src[i]
-
-            rows[i][2]=Zlib::Deflate.deflate(s.b)
-          end
-
-          ck(
-            rows.each_index.select{
-              |i|Marshal.dump(rows[i])!=original_scripts[i]
-            }==changed,
-            'script archive scope'
-          )
-
-          cs.each_with_index do |c,i|
-            next unless c
-
-            o=copy(c)
-
-            [:weapon_set,:armor_set].each do |k|
-              original=iv(original_classes[i],k)
-              current=iv(c,k)
-              extra=k==:weapon_set ? wids : aids
-              expected=original.dup
-
-              extra.each do |id|
-                expected<<id unless expected.include?(id)
-              end
-
-              ck(
-                current==expected,
-                "class equipment scope #{i}"
+              key=(
+                  f'graphics/characters/'
+                  f'sl517_{spr}_reaction'
               )
 
-              set(o,k,original)
-            end
+              assert key in bitmaps,key
 
-            ck(
-              Marshal.dump(o)==Marshal.dump(
-                original_classes[i]
+              expected.add(key)
+
+          assert set(bitmaps)==expected,(
+              set(bitmaps)^expected
+          )
+
+          assert len(expected)==169
+
+          for key in expected:
+
+              assert sum(
+                  row[0]==key
+                  for row in mapping_rows
+              )==1,key
+
+          pack=game/'assets/shared-v229r115.pack'
+
+          fixtures={}
+
+          total_png_bytes=0
+          total_pixel_bytes=0
+
+          with pack.open('rb') as f:
+
+              head_length=struct.unpack(
+                  '<I',f.read(4)
+              )[0]
+
+              assert 10<head_length<pack.stat().st_size-4
+
+              head=json.loads(
+                  f.read(head_length)
+              )
+
+              assert head['kind']=='shared'
+
+              start=4+head_length
+
+              entries={}
+
+              for key,offset,length in head['files']:
+
+                  assert isinstance(offset,int)
+                  assert isinstance(length,int)
+                  assert offset>=0
+                  assert length>0
+
+                  assert (
+                      start+offset+length
+                      <=pack.stat().st_size
+                  ),key
+
+                  if key in expected:
+
+                      assert key not in entries,key
+
+                      entries[key]=(offset,length)
+
+              assert set(entries)==expected
+
+              for key in sorted(expected):
+
+                  mapped=mapping[key]
+
+                  assert '?h=' in mapped,key
+
+                  relative,md5=mapped.split(
+                      '?h=',1
+                  )
+
+                  assert relative.lower().endswith(
+                      '.png'
+                  ),key
+
+                  png=(ga/relative).read_bytes()
+
+                  assert png[:8]==(
+                      b'\x89PNG\r\n\x1a\n'
+                  ),key
+
+                  assert hashlib.md5(
+                      png
+                  ).hexdigest()==md5,key
+
+                  width,height=struct.unpack_from(
+                      '>II',png,16
+                  )
+
+                  value=bitmaps[key]
+
+                  assert len(value)==3,key
+
+                  assert value[:2]==[
+                      width,height
+                  ],key
+
+                  uri=value[2]
+
+                  assert uri.startswith(
+                      'data:image/png;base64,'
+                  ),key
+
+                  embedded=base64.b64decode(
+                      uri.split(',',1)[1],
+                      validate=True
+                  )
+
+                  assert embedded==png,(
+                      'embedded PNG differs',key
+                  )
+
+                  offset,length=entries[key]
+
+                  assert length==len(png),key
+
+                  f.seek(start+offset)
+
+                  assert f.read(length)==png,(
+                      'packed PNG differs',key
+                  )
+
+                  fixtures[key]=[
+                      mapped,value
+                  ]
+
+                  total_png_bytes+=len(png)
+
+                  total_pixel_bytes+=(
+                      width*height*4
+                  )
+
+          assert len(fixtures)==169
+
+          (tmp/'fixtures.json').write_text(
+              json.dumps(
+                  fixtures,
+                  ensure_ascii=False,
+                  separators=(',',':')
               ),
-              "other class fields #{i}"
-            )
-          end
+              'utf8'
+          )
 
-          {
-            'Weapons'=>ws,
-            'Armors'=>as,
-            'Skills'=>sk
-          }.each do |n,db|
-            ck(
-              Marshal.dump(db)==db_before[n],
-              "original #{n} preserved"
-            )
-          end
+          print('PASS 13 monster species')
+          print('PASS 52 character sheets')
+          print('PASS 104 animation sheets')
+          print('PASS 13 reaction sheets')
+          print('PASS 169 exact duplicated PNG files')
 
-          probe=Module.new
-          probe.module_eval(arrow_method)
+          print(
+              'Target compressed PNG bytes:',
+              total_png_bytes
+          )
 
-          party_class=Class.new do
-            def initialize(items)
-              @items=items
-            end
+          print(
+              'Target RGBA pixel bytes:',
+              total_pixel_bytes
+          )
+          PYTHON
 
-            def item_number(id)
-              @items.fetch(id,0)
-            end
-          end
+      - name: Bypass duplicate bitmap installation for verified staged PNGs
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          cases=0
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import json
 
-          [0,1].repeated_permutation(3).each do |counts|
-            ([nil]+ammo_ids+[-1]).each do |choice|
-              $game_party=party_class.new(
-                ammo_ids.zip(counts).to_h
+          game=Path('site/knight')
+          tmp=Path('/tmp/sl522')
+
+          loader=game/'js/sl-assets-v229r115.js'
+
+          old=loader.read_text('utf8')
+
+          fixtures=json.loads(
+              (tmp/'fixtures.json').read_text('utf8')
+          )
+
+          assert len(fixtures)==169
+
+          anchor=(
+              '  window.loadFileAsync='
+              'function(fullPath,bitmap,callback){'
+          )
+
+          original=(
+              '    if(!found)'
+              'return nativeMapLoad.apply(this,arguments);'
+          )
+
+          assert old.count(anchor)==1
+          assert old.count(original)==1
+
+          assert 'var directBitmapKeys=' not in old
+
+          assert old.count(
+              "var version='V5.21';"
+          )==1
+
+          keys={
+              k:1 for k in fixtures
+          }
+
+          declaration=(
+              '  var directBitmapKeys='+
+              json.dumps(
+                  keys,
+                  ensure_ascii=False,
+                  separators=(',',':')
+              )+
+              ';\n'
+          )
+
+          replacement="""    if(!found){
+                var key=bitmap?window.getMappingKey(fullPath):null;
+                if(key&&Object.prototype.hasOwnProperty.call(directBitmapKeys,key)&&
+                   mapping[key]&&bitmapSizeMapping[key]&&
+                   !Object.prototype.hasOwnProperty.call(window.fileAsyncCache,key)&&
+                   staged[mapping[key].split('?')[0].toLowerCase()]){
+                  var original=bitmapSizeMapping[key];
+                  try{
+                    bitmapSizeMapping[key]=null;
+                    return nativeMapLoad.apply(this,arguments);
+                  }finally{
+                    bitmapSizeMapping[key]=original;
+                  }
+                }
+                return nativeMapLoad.apply(this,arguments);
+              }"""
+
+          replacement='\n'.join(
+              line[6:] if i>0 else line
+              for i,line in enumerate(
+                  replacement.splitlines()
               )
+          )
 
-              $game_party.instance_variable_set(
-                :@sl521_arrow_id,choice
-              )
+          new=old.replace(
+              original,replacement,1
+          )
 
-              expected=
-                if ammo_ids.include?(choice) &&
-                   $game_party.item_number(choice)>0
-                  choice
-                else
-                  ammo_ids.find do |id|
-                    $game_party.item_number(id)>0
-                  end
-                end
+          new=new.replace(
+              anchor,
+              declaration+anchor,
+              1
+          )
 
-              ck(
-                probe.arrow_id==expected,
-                "ammo selection #{counts.inspect}/#{choice.inspect}"
-              )
+          new=new.replace(
+              "var version='V5.21';",
+              "var version='V5.22';",
+              1
+          )
 
-              cases+=1
-            end
-          end
+          restored=new.replace(
+              declaration,'',1
+          ).replace(
+              replacement,original,1
+          ).replace(
+              "var version='V5.22';",
+              "var version='V5.21';",
+              1
+          )
 
-          ck(cases==40,'40 ammo selection cases')
+          assert restored==old
 
-          {
-            'Classes'=>cs,
-            'Items'=>is,
-            'CommonEvents'=>ce,
-            'Scripts'=>rows
-          }.each do |n,db|
-            bytes=Marshal.dump(db)
+          loader.write_text(
+              new,'utf8'
+          )
 
-            ck(
-              Marshal.dump(
-                Marshal.load(bytes)
-              )==bytes,
-              "roundtrip #{n}"
-            )
+          print('PASS direct installation for verified staged PNGs')
+          print('PASS original unstaged image fallback preserved')
+          print('PASS original cached image path preserved')
+          print('PASS original map preparation preserved')
+          print('PASS original map installation preserved')
+          print('PASS no bitmap metadata permanently modified')
+          PYTHON
 
-            File.binwrite(path.call(n),bytes)
-          end
+          node --check \
+            site/knight/js/sl-assets-v229r115.js
 
-          puts 'PASS all 43 L1J item identities'
-          puts 'PASS 11 equipment eligibility records'
-          puts 'PASS four connected inventory items'
-          puts 'PASS four CommonEvent command lists'
-          puts 'PASS separate equipment and CommonEvent variables'
-          puts 'PASS six non-usable materials preserved'
-          puts 'PASS all original ammo paths connected'
-          puts 'PASS Game_Player ranged attack guard'
-          puts 'PASS 40 ammo selection tests'
-          puts 'PASS all existing common events preserved'
-          puts 'PASS original weapon and armor statistics preserved'
-          puts "CHANGED scripts #{changed.inspect}"
-          RUBY
+      - name: Verify native bitmap loading and cache behavior
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          ruby -c /tmp/sl521/patch.rb
+          cat > /tmp/sl522/verify.cjs <<'JS'
+          const fs=require('fs');
+          const vm=require('vm');
+          const assert=require('assert');
 
-          ruby /tmp/sl521/patch.rb \
-            site/knight/gameasync/Data
+          const [
+            driveFile,
+            oldFile,
+            newFile,
+            fixtureFile
+          ]=process.argv.slice(2);
 
-      - name: Register V5.21 and verify exact scope
+          const drive=fs.readFileSync(
+            driveFile,'utf8'
+          );
+
+          const old=fs.readFileSync(
+            oldFile,'utf8'
+          );
+
+          const next=fs.readFileSync(
+            newFile,'utf8'
+          );
+
+          const f=JSON.parse(
+            fs.readFileSync(fixtureFile,'utf8')
+          );
+
+          const keys=Object.keys(f);
+
+          assert.equal(keys.length,169);
+
+          const files=[];
+          const parts=[];
+
+          let offset=0;
+
+          for(const k of keys){
+
+            const b=Buffer.from(
+              f[k][1][2].split(',')[1],
+              'base64'
+            );
+
+            files.push([
+              k,offset,b.length
+            ]);
+
+            parts.push(b);
+
+            offset+=b.length;
+
+          }
+
+          const head=Buffer.from(
+            JSON.stringify({
+              kind:'shared',
+              files
+            })
+          );
+
+          const len=Buffer.alloc(4);
+
+          len.writeUInt32LE(head.length);
+
+          const pack=Buffer.concat([
+            len,head,...parts
+          ]);
+
+          function make(source,staged){
+
+            const q=[];
+
+            const record={
+              installs:[],
+              reloads:0,
+              images:0,
+              network:0,
+              loaded:0
+            };
+
+            const canvas={
+
+              getContext(){
+                return {
+                  drawImage(){}
+                };
+              },
+
+              toDataURL(){
+                return 'data:image/png;base64,AA==';
+              }
+
+            };
+
+            const c={
+
+              console:{
+                warn(){},
+                error(){},
+                log(){}
+              },
+
+              document:{
+                createElement(){
+                  return canvas;
+                }
+              },
+
+              TextDecoder,
+              Uint8Array,
+              DataView,
+
+              setTimeout(fn){
+                q.push(fn);
+                return q.length;
+              },
+
+              clearTimeout(){},
+
+              Image:class{
+
+                set src(v){
+
+                  record.images++;
+
+                  q.push(
+                    ()=>this.onload()
+                  );
+
+                }
+
+              },
+
+              FS:{
+
+                createPreloadedFile(
+                  dir,name,bytes,r,w,
+                  ok,fail,x,y,before
+                ){
+
+                  record.installs.push(
+                    typeof bytes==='string'?
+                      'dummy':
+                      Buffer.from(bytes)
+                  );
+
+                  if(before)before();
+
+                  q.push(ok);
+
+                },
+
+                unlink(){}
+
+              },
+
+              Module:{
+
+                cwrap(){
+                  return ()=>record.reloads++;
+                }
+
+              }
+
+            };
+
+            c.window=c;
+
+            c.mapping={};
+
+            c.bitmapSizeMapping={};
+
+            for(const k of keys){
+
+              c.mapping[k]=f[k][0];
+
+              c.bitmapSizeMapping[k]=(
+                f[k][1].slice()
+              );
+
+            }
+
+            vm.createContext(c);
+
+            vm.runInContext(drive,c);
+
+            c.fileLoadedAsync=()=>{
+              record.loaded++;
+            };
+
+            c.getLazyAsset=(
+              url,filename,cb
+            )=>{
+
+              record.network++;
+
+              const key=keys.find(
+                k=>'gameasync/'+f[k][0]===url
+              );
+
+              assert(key);
+
+              q.push(
+                ()=>cb(
+                  Buffer.from(
+                    f[key][1][2].split(',')[1],
+                    'base64'
+                  )
+                )
+              );
+
+            };
+
+            const anchor=(
+              '  window.loadFileAsync='+
+              'function(fullPath,bitmap,callback){'
+            );
+
+            assert.equal(
+              source.split(anchor).length,2
+            );
+
+            // Test-only access to the existing stage function.
+            // This is never written to the deployed loader.
+
+            vm.runInContext(
+              source.replace(
+                anchor,
+                '  window.__sl522TestStage=stage;\n'+
+                anchor
+              ),
+              c
+            );
+
+            if(staged){
+
+              assert.equal(
+                c.__sl522TestStage(
+                  pack,'shared',null
+                ),
+                keys.length
+              );
+
+            }
+
+            function drain(){
+
+              let n=0;
+
+              while(q.length){
+
+                assert(++n<100);
+
+                q.shift()();
+
+              }
+
+            }
+
+            return {
+              c,record,drain
+            };
+
+          }
+
+          let checks=0;
+
+          for(
+            const [source,staged,direct] of [
+              [old,true,false],
+              [next,true,true],
+              [next,false,false]
+            ]
+          ){
+
+            const {
+              c,record:r,drain
+            }=make(source,staged);
+
+            for(const k of keys){
+
+              r.installs=[];
+
+              r.images=0;
+              r.reloads=0;
+              r.network=0;
+              r.loaded=0;
+
+              let callbacks=0;
+
+              const tuple=(
+                c.bitmapSizeMapping[k]
+              );
+
+              const path=(
+                c.mapping[k].split('?')[0]
+              );
+
+              c.loadFileAsync(
+                path,42,()=>callbacks++
+              );
+
+              assert.strictEqual(
+                c.bitmapSizeMapping[k],
+                tuple
+              );
+
+              drain();
+
+              assert.equal(
+                callbacks,1
+              );
+
+              assert.equal(
+                r.installs.length,
+                direct?1:2
+              );
+
+              assert.equal(
+                r.images,
+                direct?0:1
+              );
+
+              assert.equal(
+                r.reloads,
+                direct?0:1
+              );
+
+              assert.equal(
+                r.network,
+                staged?0:1
+              );
+
+              assert.equal(
+                r.loaded,1
+              );
+
+              assert.deepEqual(
+                r.installs.at(-1),
+                Buffer.from(
+                  f[k][1][2].split(',')[1],
+                  'base64'
+                )
+              );
+
+              const n=r.installs.length;
+
+              c.loadFileAsync(
+                path,42,()=>callbacks++
+              );
+
+              drain();
+
+              assert.equal(callbacks,2);
+
+              assert.equal(
+                r.installs.length,n
+              );
+
+              checks+=2;
+
+            }
+
+          }
+
+          assert.equal(
+            checks,169*3*2
+          );
+
+          console.log(
+            'PASS 169 original PNG identities'
+          );
+
+          console.log(
+            'PASS 1014 load/cache control-flow cases'
+          );
+
+          console.log(
+            'PASS staged installation 2 -> 1'
+          );
+
+          console.log(
+            'PASS staged bitmap reload 1 -> 0'
+          );
+
+          console.log(
+            'PASS unstaged fallback unchanged'
+          );
+
+          console.log(
+            'PASS cached resource behavior unchanged'
+          );
+          JS
+
+          node /tmp/sl522/verify.cjs \
+            site/knight/js/drive.js \
+            /tmp/sl522/original-loader.js \
+            site/knight/js/sl-assets-v229r115.js \
+            /tmp/sl522/fixtures.json
+
+      - name: Register V5.22 and verify exact file scope
         shell: bash
         run: |
           set -euo pipefail
@@ -984,61 +920,31 @@ jobs:
           root=Path('site')
           game=root/'knight'
           ga=game/'gameasync'
-          data=ga/'Data'
-          tmp=Path('/tmp/sl521')
+
+          tmp=Path('/tmp/sl522')
 
           before=json.loads(
               (tmp/'before.json').read_text()
           )
 
-          old=json.loads(
-              (tmp/'md5.json').read_text()
-          )
-
-          mapper=ga/'mapping.js'
-          bitmap=ga/'bitmap-map.js'
           loader=game/'js/sl-assets-v229r115.js'
+
           page=game/'index.html'
 
+          mapper=ga/'mapping.js'
+
+          bitmap=ga/'bitmap-map.js'
+
           def rel(p):
-              return p.relative_to(root).as_posix()
+              return p.relative_to(
+                  root
+              ).as_posix()
 
           def digest(p,kind='sha256'):
               with p.open('rb') as f:
-                  return hashlib.file_digest(f,kind).hexdigest()
-
-          mapping=mapper.read_bytes()
-
-          for n,h in old.items():
-              new=digest(data/n,'md5')
-
-              assert new!=h,n
-
-              a=('Data/'+n+'?h='+h).encode()
-              b=('Data/'+n+'?h='+new).encode()
-
-              assert mapping.count(a)==1,n
-
-              mapping=mapping.replace(a,b,1)
-
-              assert mapping.count(a)==0,n
-              assert mapping.count(b)==1,n
-
-          mapper.write_bytes(mapping)
-
-          s=loader.read_text('utf8')
-
-          assert s.count(
-              "var version='V5.20';"
-          )==1
-
-          s=s.replace(
-              "var version='V5.20';",
-              "var version='V5.21';",
-              1
-          )
-
-          loader.write_text(s,'utf8')
+                  return hashlib.file_digest(
+                      f,kind
+                  ).hexdigest()
 
           html=page.read_text('utf8')
 
@@ -1047,27 +953,32 @@ jobs:
               (bitmap,'gameasync/bitmap-map.js',2),
               (loader,'js/sl-assets-v229r115.js',1)
           ]:
-              pat=(
+
+              pattern=(
                   '('+
                   re.escape(url)+
-                  r'\?v=)([vV])5\.20(&(?:amp;)?h=)'+
+                  r'\?v=)([vV])5\.21(&(?:amp;)?h=)'+
                   before[rel(p)][:16]
               )
 
               html,n=re.subn(
-                  pat,
+                  pattern,
                   lambda m:
                       m[1]+
                       m[2]+
-                      '5.21'+
+                      '5.22'+
                       m[3]+
                       digest(p)[:16],
                   html
               )
 
-              assert n==count,(url,n,count)
+              assert n==count,(
+                  url,n,count
+              )
 
-          page.write_text(html,'utf8')
+          page.write_text(
+              html,'utf8'
+          )
 
           after={
               rel(p):digest(p)
@@ -1083,28 +994,92 @@ jobs:
           }
 
           expected={
-              rel(data/n)
-              for n in old
-          }|{
-              rel(mapper),
               rel(loader),
               rel(page)
           }
 
-          assert actual==expected,actual^expected
-          assert len(actual)==7
-          assert len(after)==6302
-          assert len(before)-len(actual)==6295
+          assert actual==expected,(
+              actual^expected
+          )
 
-          print('PASS exactly seven files changed')
-          print('PASS other 6295 files preserved')
+          assert len(actual)==2
+
+          assert len(after)==6302
+
+          assert after[
+              'knight/js/drive.js'
+          ]==before[
+              'knight/js/drive.js'
+          ]
+
+          assert after[
+              rel(mapper)
+          ]==before[
+              rel(mapper)
+          ]
+
+          assert after[
+              rel(bitmap)
+          ]==before[
+              rel(bitmap)
+          ]
+
+          pack_keys=[
+              k for k in before
+              if k.endswith('.pack')
+          ]
+
+          assert pack_keys
+
+          for k in pack_keys:
+
+              assert after[k]==before[k],k
+
+          data_keys=[
+              k for k in before
+              if k.startswith(
+                  'knight/gameasync/Data/'
+              )
+          ]
+
+          assert data_keys
+
+          for k in data_keys:
+
+              assert after[k]==before[k],k
+
+          graphics_keys=[
+              k for k in before
+              if k.startswith(
+                  'knight/gameasync/Graphics/'
+              )
+          ]
+
+          assert graphics_keys
+
+          for k in graphics_keys:
+
+              assert after[k]==before[k],k
+
+          print('PASS exactly two files changed')
+          print('PASS all other 6300 files preserved')
+          print('PASS all original resource packs preserved')
+          print('PASS all original game data preserved')
+          print('PASS all original graphics preserved')
+          print('PASS all original bitmap metadata preserved')
+          print('PASS original native drive.js preserved')
           print('PASS V5.20 monster movement preserved')
-          print('PASS all maps and drops preserved')
-          print('PASS all graphics and engine files preserved')
+          print('PASS V5.21 item functions preserved')
+          print('PASS original combat and save/load preserved')
 
           for n in sorted(actual):
+
               print('CHANGED',n)
+
           PYTHON
+
+          node --check \
+            site/knight/js/sl-assets-v229r115.js
 
           node --check \
             site/knight/gameasync/mapping.js
@@ -1112,10 +1087,7 @@ jobs:
           node --check \
             site/knight/gameasync/bitmap-map.js
 
-          node --check \
-            site/knight/js/sl-assets-v229r115.js
-
-      - name: Upload V5.21 deployment
+      - name: Upload V5.22 deployment
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -1130,6 +1102,6 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Deploy V5.21
+      - name: Deploy V5.22
         id: deployment
         uses: actions/deploy-pages@v5
