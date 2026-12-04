@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V5.22 | Conditional Combat and Bitmap Reuse
+name: build-slknight-web.yml | V5.23 | Conditional Combat and Bitmap Reuse
 
 "on":
   workflow_dispatch:
@@ -22,23 +22,23 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Restore exact V5.21 deployment
+      - name: Restore exact V5.22 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: "47246153495"
+          run-id: "47255815669"
           name: github-pages
           github-token: ${{ github.token }}
           path: baseline
 
-      - name: Verify V5.21 deployment
+      - name: Verify V5.22 deployment
         shell: bash
         run: |
           set -euo pipefail
 
           test -s baseline/artifact.tar
 
-          mkdir -p site /tmp/sl522
+          mkdir -p site /tmp/sl523
 
           tar -xf baseline/artifact.tar -C site
 
@@ -46,12 +46,13 @@ jobs:
 
           python3 - <<'PYTHON'
           from pathlib import Path
-          import hashlib,json
+          import hashlib,json,re
 
           root=Path('site')
           game=root/'knight'
           ga=game/'gameasync'
           data=ga/'Data'
+          tmp=Path('/tmp/sl523')
 
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
@@ -68,840 +69,901 @@ jobs:
           assert len(before)==6302,len(before)
 
           loader=game/'js/sl-assets-v229r115.js'
+          js=loader.read_text('utf8')
 
-          assert loader.read_text('utf8').count(
-              "var version='V5.21';"
-          )==1
+          assert js.count("var version='V5.22';")==1
 
           assert before['knight/js/drive.js']==(
               'f067948f17c115bc78aaea04a3bd83f14'
               'ad8b5b325c528e56f273a2c13bce502'
           )
 
-          assert len(list(
-              data.glob(pre+'Map[0-9][0-9][0-9].rxdata')
-          ))==46
+          direct=re.findall(
+              r'var directBitmapKeys=(\{[^\n]*\});',
+              js
+          )
 
-          tmp=Path('/tmp/sl522')
+          assert len(direct)==1
+          assert len(json.loads(direct[0]))==169
+
+          maps=sorted(
+              int(re.search(
+                  r'Map(\d{3})\.rxdata$',
+                  p.name
+              )[1])
+              for p in data.glob(
+                  pre+'Map[0-9][0-9][0-9].rxdata'
+              )
+          )
+
+          assert maps==list(range(1,43))+[47,48,49,50]
+
+          scripts=data/'Scripts.rxdata'
+          md5=digest(scripts,'md5')
+
+          mapping=(ga/'mapping.js').read_text('utf8')
+
+          assert mapping.count(
+              'Data/Scripts.rxdata?h='+md5
+          )==1
 
           (tmp/'before.json').write_text(
               json.dumps(before)
           )
 
+          (tmp/'maps.json').write_text(
+              json.dumps(maps)
+          )
+
+          (tmp/'scripts-md5.txt').write_text(md5)
+
           (tmp/'original-loader.js').write_bytes(
               loader.read_bytes()
           )
 
-          print('PASS exact V5.21 deployment')
-          print('PASS original native drive.js')
+          (tmp/'original-index.html').write_bytes(
+              (game/'index.html').read_bytes()
+          )
+
+          print('PASS exact V5.22 deployment')
           print('PASS 6302 original files')
           print('PASS 46 original maps')
+          print('PASS 169 optimized bitmap identities')
+          print('PASS original native drive.js')
           PYTHON
 
-      - name: Audit all Talking Island monster bitmap registrations
+      - name: Defer gameplay resources until map entry
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PYTHON'
+          cat > /tmp/sl523/patch.py <<'PYTHON'
           from pathlib import Path
-          import base64,hashlib,json,re,struct
+          import json,re,sys
 
-          game=Path('site/knight')
-          ga=game/'gameasync'
+          def one(s,a,b):
+              assert s.count(a)==1,(a[:160],s.count(a))
+              return s.replace(a,b,1)
 
-          tmp=Path('/tmp/sl522')
+          def unique(pattern,s):
+              ms=list(re.finditer(pattern,s))
+              assert len(ms)==1,(pattern,len(ms))
+              return ms[0]
 
-          mapping_source=(
-              ga/'mapping.js'
-          ).read_text('utf8')
+          def patch(html,js):
+              oldh,oldj=html,js
 
-          bitmap_source=(
-              ga/'bitmap-map.js'
-          ).read_text('utf8')
+              assert js.count("var version='V5.22';")==1
+              assert 'var directBitmapKeys=' in js
 
-          match=re.search(
-              r'var mappingArray = \[(.*?)\];\s*var mapping =',
-              mapping_source,
-              re.S
-          )
+              boot='window.slR115BootIcons();'
 
-          assert match,'original mapping array'
+              assert html.count(boot)==1
 
-          mapping_rows=json.loads(
-              '['+
-              re.sub(r',\s*$','',match[1])+
-              ']'
-          )
+              assert (
+                  'createDummies();'+boot+
+                  'window.restoreLocalFilesBeforeRun();'
+              ) in html
 
-          mapping=dict(mapping_rows)
+              html=one(html,boot,'')
 
-          target_pattern=re.compile(
-              r'^graphics/(?:characters|animations)/'
-              r'(?:sl513_|sl517_)'
-          )
+              assets=[]
 
-          bitmaps={}
+              for var,kind,tag,count in [
+                  ('slAttackSheets','Animations','SLANIMERR',25),
+                  ('slAttackCoords','Characters','SLCOORDERR',22),
+                  ('slTransformSheets','Characters','SLTRANSFORMERR',12),
+              ]:
 
-          lines=bitmap_source.splitlines()
+                  p=(
+                      r'(?ms)^  var '+var+
+                      r'=(\[[^\n]*\]);\n'
+                      r'  '+var+
+                      r'\.forEach\(function\(name\)\{\n'
+                      r'(.*?)^  \}\);\n'
+                  )
 
-          assert lines[0].strip()==(
-              'var bitmapSizeMapping = {'
-          )
+                  m=unique(p,html)
 
-          assert lines[-1].strip()=='};'
+                  names=json.loads(m[1])
 
-          for line in lines[1:-1]:
+                  assert len(names)==count
+                  assert len(set(names))==count
 
-              if not line.strip():
-                  continue
+                  folder='/game/Graphics/'+kind
+                  prefix='gameasync/Graphics/'+kind+'/'
 
-              m=re.fullmatch(
-                  r'\s*("(?:[^"\\]|\\.)*")'
-                  r'\s*:\s*(\[.*\]),\s*',
-                  line
+                  u=unique(
+                      r"encodeURI\('"+
+                      re.escape(prefix)+
+                      r"'\+file\+'([^']+)'\)",
+                      m[2]
+                  )
+
+                  urltail=u[1]
+
+                  body=(
+                      "var file=name+'.png';var p='"+
+                      folder+"/'+file;"
+                      "try{if(FS.analyzePath(p).exists)"
+                      "FS.unlink(p);}catch(e){}"
+                      "FS.createPreloadedFile('"+
+                      folder+"',file,encodeURI('"+
+                      prefix+"'+file+'"+urltail+
+                      "'),true,true,function(){},"
+                      "function(){console.error('"+
+                      tag+"|'+file);});"
+                  )
+
+                  assert re.sub(
+                      r'\s+','',m[2]
+                  )==re.sub(
+                      r'\s+','',body
+                  ),var
+
+                  assets.extend([
+                      [
+                          folder,
+                          n+'.png',
+                          prefix+n+'.png'+urltail,
+                          tag
+                      ]
+                      for n in names
+                  ])
+
+                  html=one(html,m[0],'')
+
+              assert len(assets)==59
+
+              assert len({
+                  (x[0],x[1]) for x in assets
+              })==59
+
+              m=unique(
+                  r'(?m)^( +)console\.log\(text\);[ \t]*$',
+                  html
               )
 
-              assert m,line[:100]
+              assert 'print:' in html[:m.start()]
 
-              key=json.loads(m[1])
-
-              if not target_pattern.match(key):
-                  continue
-
-              assert key not in bitmaps,key
-
-              bitmaps[key]=json.loads(m[2])
-
-          sprites=[
-              29,31,32,49,54,56,57,
-              94,95,96,110,111,1110
-          ]
-
-          expected=set()
-
-          for spr in sprites:
-
-              for state in ['l','h','d','b']:
-
-                  pattern=re.compile(
-                      rf'graphics/characters/'
-                      rf'sl513_{spr}_{state}_'
-                      r'\d+_\d+_\d+'
-                  )
-
-                  found=[
-                      k for k in bitmaps
-                      if pattern.fullmatch(k)
-                  ]
-
-                  assert len(found)==1,(
-                      spr,state,found
-                  )
-
-                  expected.add(found[0])
-
-              for kind in ['attack','death']:
-
-                  for direction in [2,4,6,8]:
-
-                      key=(
-                          f'graphics/animations/'
-                          f'sl513_{spr}_{kind}_{direction}'
-                      )
-
-                      assert key in bitmaps,key
-
-                      expected.add(key)
-
-              key=(
-                  f'graphics/characters/'
-                  f'sl517_{spr}_reaction'
+              html=one(
+                  html,
+                  m[0],
+                  m[1]+
+                  "if(typeof window.sl523FrameReady==='function')"
+                  "window.sl523FrameReady(text);\n"+
+                  m[0]
               )
 
-              assert key in bitmaps,key
-
-              expected.add(key)
-
-          assert set(bitmaps)==expected,(
-              set(bitmaps)^expected
-          )
-
-          assert len(expected)==169
-
-          for key in expected:
-
-              assert sum(
-                  row[0]==key
-                  for row in mapping_rows
-              )==1,key
-
-          pack=game/'assets/shared-v229r115.pack'
-
-          fixtures={}
-
-          total_png_bytes=0
-          total_pixel_bytes=0
-
-          with pack.open('rb') as f:
-
-              head_length=struct.unpack(
-                  '<I',f.read(4)
-              )[0]
-
-              assert 10<head_length<pack.stat().st_size-4
-
-              head=json.loads(
-                  f.read(head_length)
+              icon=unique(
+                  r'(?ms)^  window\.slR115BootIcons='
+                  r'function\(\)\{\n.*?^  \};\n',
+                  js
               )
 
-              assert head['kind']=='shared'
+              call=unique(
+                  r"prepare\('icons','icons',null,'[^']+',"
+                  r"function\(a,b\)\{"
+                  r"progress\('Inventory icons',a,b\);\}\)",
+                  icon[0]
+              )
 
-              start=4+head_length
+              count=unique(
+                  r"if\(n!==(\\d+)\)throw new Error"
+                  r"\('Expected (\\d+) icons, received '\+n\);"
+                  r"hide\(\);finish\(\);",
+                  icon[0]
+              ) if False else unique(
+                  r"if\(n!==(\d+)\)throw new Error"
+                  r"\('Expected (\d+) icons, received '\+n\);"
+                  r"hide\(\);finish\(\);",
+                  icon[0]
+              )
 
-              entries={}
+              assert count[1]==count[2]
 
-              for key,offset,length in head['files']:
+              assert 'addRunDependency(dep);' in icon[0]
+              assert 'removeRunDependency(dep);' in icon[0]
 
-                  assert isinstance(offset,int)
-                  assert isinstance(length,int)
-                  assert offset>=0
-                  assert length>0
+              replacement=(
+                  "  window.slR115BootIcons=function(){\n"
+                  "    return "+call[0]+".then(function(n){\n"
+                  "      if(n!=="+count[1]+
+                  ")throw new Error('Expected "+
+                  count[1]+" icons, received '+n);\n"
+                  "      return n;\n"
+                  "    });\n"
+                  "  };\n"
+              )
 
-                  assert (
-                      start+offset+length
-                      <=pack.stat().st_size
-                  ),key
+              js=one(js,icon[0],replacement)
 
-                  if key in expected:
+              anchor='  function prepareMap(mid){\n'
 
-                      assert key not in entries,key
-
-                      entries[key]=(offset,length)
-
-              assert set(entries)==expected
-
-              for key in sorted(expected):
-
-                  mapped=mapping[key]
-
-                  assert '?h=' in mapped,key
-
-                  relative,md5=mapped.split(
-                      '?h=',1
-                  )
-
-                  assert relative.lower().endswith(
-                      '.png'
-                  ),key
-
-                  png=(ga/relative).read_bytes()
-
-                  assert png[:8]==(
-                      b'\x89PNG\r\n\x1a\n'
-                  ),key
-
-                  assert hashlib.md5(
-                      png
-                  ).hexdigest()==md5,key
-
-                  width,height=struct.unpack_from(
-                      '>II',png,16
-                  )
-
-                  value=bitmaps[key]
-
-                  assert len(value)==3,key
-
-                  assert value[:2]==[
-                      width,height
-                  ],key
-
-                  uri=value[2]
-
-                  assert uri.startswith(
-                      'data:image/png;base64,'
-                  ),key
-
-                  embedded=base64.b64decode(
-                      uri.split(',',1)[1],
-                      validate=True
-                  )
-
-                  assert embedded==png,(
-                      'embedded PNG differs',key
-                  )
-
-                  offset,length=entries[key]
-
-                  assert length==len(png),key
-
-                  f.seek(start+offset)
-
-                  assert f.read(length)==png,(
-                      'packed PNG differs',key
-                  )
-
-                  fixtures[key]=[
-                      mapped,value
-                  ]
-
-                  total_png_bytes+=len(png)
-
-                  total_pixel_bytes+=(
-                      width*height*4
-                  )
-
-          assert len(fixtures)==169
-
-          (tmp/'fixtures.json').write_text(
-              json.dumps(
-                  fixtures,
-                  ensure_ascii=False,
-                  separators=(',',':')
-              ),
-              'utf8'
-          )
-
-          print('PASS 13 monster species')
-          print('PASS 52 character sheets')
-          print('PASS 104 animation sheets')
-          print('PASS 13 reaction sheets')
-          print('PASS 169 exact duplicated PNG files')
-
-          print(
-              'Target compressed PNG bytes:',
-              total_png_bytes
-          )
-
-          print(
-              'Target RGBA pixel bytes:',
-              total_pixel_bytes
-          )
-          PYTHON
-
-      - name: Bypass duplicate bitmap installation for verified staged PNGs
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import json
-
-          game=Path('site/knight')
-          tmp=Path('/tmp/sl522')
-
-          loader=game/'js/sl-assets-v229r115.js'
-
-          old=loader.read_text('utf8')
-
-          fixtures=json.loads(
-              (tmp/'fixtures.json').read_text('utf8')
-          )
-
-          assert len(fixtures)==169
-
-          anchor=(
-              '  window.loadFileAsync='
-              'function(fullPath,bitmap,callback){'
-          )
-
-          original=(
-              '    if(!found)'
-              'return nativeMapLoad.apply(this,arguments);'
-          )
-
-          assert old.count(anchor)==1
-          assert old.count(original)==1
-
-          assert 'var directBitmapKeys=' not in old
-
-          assert old.count(
-              "var version='V5.21';"
-          )==1
-
-          keys={
-              k:1 for k in fixtures
-          }
-
-          declaration=(
-              '  var directBitmapKeys='+
-              json.dumps(
-                  keys,
-                  ensure_ascii=False,
-                  separators=(',',':')
-              )+
-              ';\n'
-          )
-
-          replacement="""    if(!found){
-                var key=bitmap?window.getMappingKey(fullPath):null;
-                if(key&&Object.prototype.hasOwnProperty.call(directBitmapKeys,key)&&
-                   mapping[key]&&bitmapSizeMapping[key]&&
-                   !Object.prototype.hasOwnProperty.call(window.fileAsyncCache,key)&&
-                   staged[mapping[key].split('?')[0].toLowerCase()]){
-                  var original=bitmapSizeMapping[key];
-                  try{
-                    bitmapSizeMapping[key]=null;
-                    return nativeMapLoad.apply(this,arguments);
-                  }finally{
-                    bitmapSizeMapping[key]=original;
-                  }
+              legacy="""  var legacyFiles=ASSETS;
+            var legacyJobs=Object.create(null),legacyReady=null;
+            function prepareLegacy(){
+              if(legacyReady)return legacyReady;
+              legacyReady=Promise.all(legacyFiles.map(function(row){
+                var path=row[0]+'/'+row[1];
+                if(!legacyJobs[path]){
+                  legacyJobs[path]=Promise.resolve().then(function(){
+                    return new Promise(function(resolve,reject){
+                      try{
+                        try{if(FS.analyzePath(path).exists)FS.unlink(path);}catch(e){}
+                        FS.createPreloadedFile(row[0],row[1],encodeURI(row[2]),true,true,
+                          resolve,function(err){
+                            console.error(row[3]+'|'+row[1]);
+                            reject(new Error(row[3]+'|'+row[1]+': '+err));
+                          });
+                      }catch(err){reject(err);}
+                    });
+                  }).catch(function(err){delete legacyJobs[path];throw err;});
                 }
-                return nativeMapLoad.apply(this,arguments);
-              }"""
+                return legacyJobs[path];
+              })).catch(function(err){legacyReady=null;throw err;});
+              return legacyReady;
+            }
+          """.replace(
+                  'ASSETS',
+                  json.dumps(
+                      assets,
+                      ensure_ascii=False,
+                      separators=(',',':')
+                  )
+              )
 
-          new=old.replace(
-              original,replacement,1
-          )
+              js=one(js,anchor,legacy+anchor)
 
-          new=new.replace(
-              anchor,
-              declaration+anchor,
-              1
-          )
+              mapline=unique(
+                  r"(?m)^      prepare\('map'\+mid,.*\)\n"
+                  r"    \]\)\.then\(function\(result\)\{",
+                  js
+              )
 
-          new=new.replace(
-              "var version='V5.21';",
-              "var version='V5.22';",
-              1
-          )
+              a=mapline[0].split('\n')[0]
 
-          restored=new.replace(
-              declaration,'',1
-          ).replace(
-              replacement,original,1
-          ).replace(
-              "var version='V5.22';",
-              "var version='V5.21';",
-              1
-          )
+              js=one(
+                  js,
+                  mapline[0],
+                  a+',\n'
+                  '      window.slR115BootIcons(),\n'
+                  '      prepareLegacy()\n'
+                  '    ]).then(function(result){'
+              )
 
-          assert restored==old
+              hook="""  var awaitingFrame=null;
+            window.sl523FrameReady=function(text){
+              var m=/^SL523\\|MAP_READY\\|(\\d+)$/.exec(String(text).trim());
+              var ticket=awaitingFrame;
+              if(!m||!ticket||Number(m[1])!==ticket.mid||!ticket.loaded||ticket.queued)return;
+              ticket.queued=true;
+              requestAnimationFrame(function(){
+                requestAnimationFrame(function(){
+                  if(awaitingFrame!==ticket)return;
+                  awaitingFrame=null;
+                  clearTimeout(ticket.guard);
+                  hide();
+                  label('Map '+ticket.mid+' ready');
+                });
+              });
+            };
+          """
 
-          loader.write_text(
-              new,'utf8'
-          )
+              a='  window.loadFileAsync=function(fullPath,bitmap,callback){\n'
 
-          print('PASS direct installation for verified staged PNGs')
-          print('PASS original unstaged image fallback preserved')
-          print('PASS original cached image path preserved')
-          print('PASS original map preparation preserved')
-          print('PASS original map installation preserved')
-          print('PASS no bitmap metadata permanently modified')
+              js=one(js,a,hook+a)
+
+              old=(
+                  "        var finished=false;\n"
+                  "        var guard=setTimeout(function(){\n"
+                  "          if(!finished)display('Map '+mid+"
+                  "' engine loading exceeded 35 seconds',"
+                  "function(){location.reload();});\n"
+                  "        },35000);\n"
+              )
+
+              new=(
+                  "        var finished=false;\n"
+                  "        var ticket={mid:mid,loaded:false,"
+                  "queued:false,guard:null};\n"
+                  "        if(awaitingFrame)"
+                  "clearTimeout(awaitingFrame.guard);\n"
+                  "        awaitingFrame=ticket;\n"
+                  "        var guard=setTimeout(function(){\n"
+                  "          if(awaitingFrame===ticket)"
+                  "display('Map '+mid+"
+                  "' engine loading exceeded 35 seconds',"
+                  "function(){location.reload();});\n"
+                  "        },35000);\n"
+                  "        ticket.guard=guard;\n"
+              )
+
+              js=one(js,old,new)
+
+              js=one(
+                  js,
+                  "finished=true;clearTimeout(guard);"
+                  "hide();label('Map '+mid+' ready');",
+                  "finished=true;ticket.loaded=true;"
+              )
+
+              js=one(
+                  js,
+                  "clearTimeout(guard);"
+                  "console.error('SLRUNTIMEERR|R115_MAP_NATIVE '+err);",
+                  "clearTimeout(guard);"
+                  "if(awaitingFrame===ticket)awaitingFrame=null;"
+                  "console.error('SLRUNTIMEERR|R115_MAP_NATIVE '+err);"
+              )
+
+              js=one(
+                  js,
+                  "var version='V5.22';",
+                  "var version='V5.23';"
+              )
+
+              pat=(
+                  r'(?ms)^  var directBitmapKeys=.*?'
+                  r'^    var mid=Number\(found\[1\]\),'
+                  r'args=arguments,self=this;'
+              )
+
+              assert unique(
+                  pat,js.replace(hook,'')
+              )[0]==unique(pat,oldj)[0]
+
+              assert html.count(
+                  'window.restoreLocalFilesBeforeRun();'
+              )==oldh.count(
+                  'window.restoreLocalFilesBeforeRun();'
+              )==1
+
+              return html,js,assets
+
+          if __name__=='__main__':
+
+              game=Path('site/knight')
+              tmp=Path('/tmp/sl523')
+
+              page=game/'index.html'
+              loader=game/'js/sl-assets-v229r115.js'
+
+              html,js,assets=patch(
+                  page.read_text('utf8'),
+                  loader.read_text('utf8')
+              )
+
+              for folder,file,url,tag in assets:
+
+                  p=game/url.split('?',1)[0]
+
+                  assert p.is_file(),p
+
+                  with p.open('rb') as f:
+                      assert f.read(8)==b'\x89PNG\r\n\x1a\n',p
+
+              page.write_text(html,'utf8')
+              loader.write_text(js,'utf8')
+
+              (tmp/'assets.json').write_text(
+                  json.dumps(assets,ensure_ascii=False),
+                  'utf8'
+              )
+
+              print('PASS 25 original attack sheets deferred')
+              print('PASS 22 original coordinate sheets deferred')
+              print('PASS 12 original transformation sheets deferred')
+              print('PASS original icon dependency deferred')
+              print('PASS local save restoration preserved')
+              print('PASS V5.22 direct bitmap branch preserved')
           PYTHON
+
+          python3 /tmp/sl523/patch.py
 
           node --check \
             site/knight/js/sl-assets-v229r115.js
 
-      - name: Verify native bitmap loading and cache behavior
+      - name: Signal actual map frame without additional transitions
         shell: bash
         run: |
           set -euo pipefail
 
-          cat > /tmp/sl522/verify.cjs <<'JS'
+          cat > /tmp/sl523/frame.rb <<'RUBY'
+          # encoding: UTF-8
+
+          require 'zlib'
+
+          def ck(v,m)
+            raise m unless v
+          end
+
+          path=ARGV.fetch(0)
+
+          rows=Marshal.load(
+            File.binread(path)
+          )
+
+          ck(
+            rows.size==137,
+            'original script archive size'
+          )
+
+          before=rows.map{|r|Marshal.dump(r)}
+
+          ck(
+            rows[78][1]=='Scene_Map',
+            'original Scene_Map script'
+          )
+
+          raw=Zlib::Inflate.inflate(rows[78][2])
+
+          src=raw.dup.force_encoding(
+            'UTF-8'
+          ).gsub("\r\n","\n")
+
+          ck(
+            src.valid_encoding?,
+            'Scene_Map source encoding'
+          )
+
+          anchor=
+            "      sl_native_skill_icons\n"+
+            "      Graphics.update\n"
+
+          ck(
+            src.scan(
+              Regexp.new(Regexp.escape(anchor))
+            ).size==1,
+            'existing rendered frame path'
+          )
+
+          addition=<<'SRC'
+                if $scene.equal?(self) && @sl523_presented_map!=$game_map.map_id
+                  @sl523_presented_map=$game_map.map_id
+                  puts("SL523|MAP_READY|"+@sl523_presented_map.to_s)
+                end
+          SRC
+
+          replacement=anchor+addition
+
+          updated=src.sub(anchor){replacement}
+
+          ck(
+            updated.sub(replacement){anchor}==src,
+            'only the rendered frame signal added'
+          )
+
+          ck(
+            updated.scan(/Graphics\.update/).size==
+              src.scan(/Graphics\.update/).size,
+            'no extra Graphics.update'
+          )
+
+          ck(
+            updated.scan(/Graphics\.transition/).size==
+              src.scan(/Graphics\.transition/).size,
+            'no extra Graphics.transition'
+          )
+
+          RubyVM::InstructionSequence.compile(updated)
+
+          updated=updated.gsub(
+            "\n","\r\n"
+          ) if raw.include?("\r\n")
+
+          rows[78][2]=Zlib::Deflate.deflate(
+            updated.b
+          )
+
+          changed=rows.each_index.select do |i|
+            Marshal.dump(rows[i])!=before[i]
+          end
+
+          ck(
+            changed==[78],
+            "changed script scope #{changed.inspect}"
+          )
+
+          bytes=Marshal.dump(rows)
+
+          ck(
+            Marshal.dump(
+              Marshal.load(bytes)
+            )==bytes,
+            'script archive roundtrip'
+          )
+
+          File.binwrite(path,bytes)
+
+          puts 'PASS only Scene_Map script changed'
+          puts 'PASS all other 136 script slots preserved'
+          puts 'PASS native map frame signal'
+          puts 'PASS no additional frame update'
+          puts 'PASS no additional transition'
+          RUBY
+
+          ruby -c /tmp/sl523/frame.rb
+
+          ruby /tmp/sl523/frame.rb \
+            site/knight/gameasync/Data/Scripts.rxdata
+
+      - name: Verify loading sequence across all 46 maps
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/sl523/verify.cjs <<'JS'
           const fs=require('fs');
           const vm=require('vm');
-          const assert=require('assert');
+          const assert=require('assert/strict');
 
-          const [
-            driveFile,
-            oldFile,
-            newFile,
-            fixtureFile
-          ]=process.argv.slice(2);
-
-          const drive=fs.readFileSync(
-            driveFile,'utf8'
+          const source=fs.readFileSync(
+            process.argv[2],'utf8'
           );
 
-          const old=fs.readFileSync(
-            oldFile,'utf8'
+          const legacy=JSON.parse(
+            fs.readFileSync(process.argv[3],'utf8')
           );
 
-          const next=fs.readFileSync(
-            newFile,'utf8'
+          const mapIds=JSON.parse(
+            fs.readFileSync(process.argv[4],'utf8')
           );
 
-          const f=JSON.parse(
-            fs.readFileSync(fixtureFile,'utf8')
-          );
-
-          const keys=Object.keys(f);
-
-          assert.equal(keys.length,169);
-
-          const files=[];
-          const parts=[];
-
-          let offset=0;
-
-          for(const k of keys){
-
-            const b=Buffer.from(
-              f[k][1][2].split(',')[1],
-              'base64'
-            );
-
-            files.push([
-              k,offset,b.length
-            ]);
-
-            parts.push(b);
-
-            offset+=b.length;
-
-          }
-
-          const head=Buffer.from(
-            JSON.stringify({
-              kind:'shared',
-              files
-            })
-          );
-
-          const len=Buffer.alloc(4);
-
-          len.writeUInt32LE(head.length);
-
-          const pack=Buffer.concat([
-            len,head,...parts
-          ]);
-
-          function make(source,staged){
-
-            const q=[];
-
-            const record={
-              installs:[],
-              reloads:0,
-              images:0,
-              network:0,
-              loaded:0
-            };
-
-            const canvas={
-
-              getContext(){
-                return {
-                  drawImage(){}
-                };
-              },
-
-              toDataURL(){
-                return 'data:image/png;base64,AA==';
-              }
-
-            };
-
-            const c={
-
-              console:{
-                warn(){},
-                error(){},
-                log(){}
-              },
-
-              document:{
-                createElement(){
-                  return canvas;
-                }
-              },
-
-              TextDecoder,
-              Uint8Array,
-              DataView,
-
-              setTimeout(fn){
-                q.push(fn);
-                return q.length;
-              },
-
-              clearTimeout(){},
-
-              Image:class{
-
-                set src(v){
-
-                  record.images++;
-
-                  q.push(
-                    ()=>this.onload()
-                  );
-
-                }
-
-              },
-
-              FS:{
-
-                createPreloadedFile(
-                  dir,name,bytes,r,w,
-                  ok,fail,x,y,before
-                ){
-
-                  record.installs.push(
-                    typeof bytes==='string'?
-                      'dummy':
-                      Buffer.from(bytes)
-                  );
-
-                  if(before)before();
-
-                  q.push(ok);
-
-                },
-
-                unlink(){}
-
-              },
-
-              Module:{
-
-                cwrap(){
-                  return ()=>record.reloads++;
-                }
-
-              }
-
-            };
-
-            c.window=c;
-
-            c.mapping={};
-
-            c.bitmapSizeMapping={};
-
-            for(const k of keys){
-
-              c.mapping[k]=f[k][0];
-
-              c.bitmapSizeMapping[k]=(
-                f[k][1].slice()
-              );
-
-            }
-
-            vm.createContext(c);
-
-            vm.runInContext(drive,c);
-
-            c.fileLoadedAsync=()=>{
-              record.loaded++;
-            };
-
-            c.getLazyAsset=(
-              url,filename,cb
-            )=>{
-
-              record.network++;
-
-              const key=keys.find(
-                k=>'gameasync/'+f[k][0]===url
-              );
-
-              assert(key);
-
-              q.push(
-                ()=>cb(
-                  Buffer.from(
-                    f[key][1][2].split(',')[1],
-                    'base64'
-                  )
-                )
-              );
-
-            };
-
-            const anchor=(
-              '  window.loadFileAsync='+
-              'function(fullPath,bitmap,callback){'
-            );
-
-            assert.equal(
-              source.split(anchor).length,2
-            );
-
-            // Test-only access to the existing stage function.
-            // This is never written to the deployed loader.
-
-            vm.runInContext(
-              source.replace(
-                anchor,
-                '  window.__sl522TestStage=stage;\n'+
-                anchor
-              ),
-              c
-            );
-
-            if(staged){
-
-              assert.equal(
-                c.__sl522TestStage(
-                  pack,'shared',null
-                ),
-                keys.length
-              );
-
-            }
-
-            function drain(){
-
-              let n=0;
-
-              while(q.length){
-
-                assert(++n<100);
-
-                q.shift()();
-
-              }
-
-            }
-
-            return {
-              c,record,drain
-            };
-
-          }
-
-          let checks=0;
-
-          for(
-            const [source,staged,direct] of [
-              [old,true,false],
-              [next,true,true],
-              [next,false,false]
-            ]
-          ){
-
-            const {
-              c,record:r,drain
-            }=make(source,staged);
-
-            for(const k of keys){
-
-              r.installs=[];
-
-              r.images=0;
-              r.reloads=0;
-              r.network=0;
-              r.loaded=0;
-
-              let callbacks=0;
-
-              const tuple=(
-                c.bitmapSizeMapping[k]
-              );
-
-              const path=(
-                c.mapping[k].split('?')[0]
-              );
-
-              c.loadFileAsync(
-                path,42,()=>callbacks++
-              );
-
-              assert.strictEqual(
-                c.bitmapSizeMapping[k],
-                tuple
-              );
-
-              drain();
-
-              assert.equal(
-                callbacks,1
-              );
-
-              assert.equal(
-                r.installs.length,
-                direct?1:2
-              );
-
-              assert.equal(
-                r.images,
-                direct?0:1
-              );
-
-              assert.equal(
-                r.reloads,
-                direct?0:1
-              );
-
-              assert.equal(
-                r.network,
-                staged?0:1
-              );
-
-              assert.equal(
-                r.loaded,1
-              );
-
-              assert.deepEqual(
-                r.installs.at(-1),
-                Buffer.from(
-                  f[k][1][2].split(',')[1],
-                  'base64'
-                )
-              );
-
-              const n=r.installs.length;
-
-              c.loadFileAsync(
-                path,42,()=>callbacks++
-              );
-
-              drain();
-
-              assert.equal(callbacks,2);
-
-              assert.equal(
-                r.installs.length,n
-              );
-
-              checks+=2;
-
-            }
-
-          }
+          assert.equal(legacy.length,59);
+          assert.equal(mapIds.length,46);
+
+          const anchor=
+            '  window.loadFileAsync='+
+            'function(fullPath,bitmap,callback){';
 
           assert.equal(
-            checks,169*3*2
+            source.split(anchor).length,2
           );
 
-          console.log(
-            'PASS 169 original PNG identities'
+          const count=source.match(
+            /if\(n!==(\d+)\)throw new Error\('Expected/
           );
 
-          console.log(
-            'PASS 1014 load/cache control-flow cases'
+          assert(count);
+
+          let calls=[];
+          let installs=[];
+          let pending=[];
+          let raf=[];
+          let overlay=null;
+          let guards=new Set();
+          let mapDone=null;
+
+          let c={
+
+            console,
+
+            document:{
+
+              body:{
+                appendChild(e){
+                  overlay=e;
+                }
+              },
+
+              getElementById(){
+                return null;
+              },
+
+              createElement(){
+
+                return {
+
+                  style:{},
+
+                  appendChild(){},
+
+                  remove(){
+                    overlay=null;
+                  }
+
+                };
+
+              }
+
+            },
+
+            FS:{
+
+              analyzePath(){
+                return {exists:true};
+              },
+
+              unlink(){},
+
+              createPreloadedFile(
+                folder,file,url,r,w,ok,fail
+              ){
+
+                installs.push([
+                  folder,file,url
+                ]);
+
+                pending.push(ok);
+
+              }
+
+            },
+
+            loadFileAsync(path,bitmap,cb){
+
+              calls.push([
+                'native',path
+              ]);
+
+              mapDone=cb;
+
+            },
+
+            getLazyAsset(){},
+
+            requestAnimationFrame(f){
+              raf.push(f);
+            },
+
+            setTimeout(f,ms){
+
+              const id={f,ms};
+
+              guards.add(id);
+
+              return id;
+
+            },
+
+            clearTimeout(id){
+              guards.delete(id);
+            },
+
+            location:{
+
+              reload(){
+                throw new Error('unexpected reload');
+              }
+
+            },
+
+            mapping:{},
+            bitmapSizeMapping:{},
+            fileAsyncCache:{},
+
+            encodeURI
+
+          };
+
+          c.window=c;
+          c.prepareLog=[];
+          c.prepareWait=[];
+          c.installLog=[];
+
+          vm.createContext(c);
+
+          // Controlled download and terrain preparation
+          // promises for the actual loader orchestration.
+          // These substitutions are used only in this test.
+
+          vm.runInContext(
+            source.replace(
+              anchor,
+              `  prepare=function(id,kind,mid,filename){
+                window.prepareLog.push([id,kind,mid,filename]);
+                if(ready[id])return Promise.resolve(ready[id]);
+                return new Promise(function(resolve){
+                  window.prepareWait.push(function(){
+                    ready[id]=kind==='icons'?${count[1]}:1;
+                    resolve(ready[id]);
+                  });
+                });
+              };
+              installMap47Files=function(mid){
+                window.installLog.push(mid);
+                return Promise.resolve();
+              };
+          `+anchor
+            ),
+            c
           );
 
-          console.log(
-            'PASS staged installation 2 -> 1'
+          const tick=()=>new Promise(
+            resolve=>setImmediate(resolve)
           );
 
-          console.log(
-            'PASS staged bitmap reload 1 -> 0'
-          );
+          (async()=>{
 
-          console.log(
-            'PASS unstaged fallback unchanged'
-          );
+            assert.equal(c.prepareLog.length,0);
+            assert.equal(installs.length,0);
+            assert.equal(overlay,null);
 
-          console.log(
-            'PASS cached resource behavior unchanged'
-          );
+            let checks=0;
+
+            for(const mid of mapIds){
+
+              const path=
+                'Data/Map'+
+                String(mid).padStart(3,'0')+
+                '.rxdata';
+
+              const first=checks===0;
+
+              mapDone=null;
+
+              let resumed=0;
+
+              c.loadFileAsync(
+                path,0,()=>resumed++
+              );
+
+              await tick();
+
+              assert(overlay);
+              assert.equal(mapDone,null);
+
+              assert.equal(
+                c.prepareLog.slice(-3)
+                  .map(x=>x[1]).join(','),
+                'shared,map,icons'
+              );
+
+              assert.equal(
+                installs.length,
+                legacy.length
+              );
+
+              c.sl523FrameReady(
+                'SL523|MAP_READY|'+mid
+              );
+
+              assert.equal(raf.length,0);
+
+              c.prepareWait.splice(0)
+                .forEach(f=>f());
+
+              await tick();
+
+              if(first){
+
+                assert.equal(
+                  pending.length,
+                  legacy.length
+                );
+
+                assert.equal(mapDone,null);
+
+                pending.splice(0)
+                  .forEach(f=>f());
+
+                await tick();
+
+              }
+
+              assert.equal(
+                typeof mapDone,
+                'function'
+              );
+
+              assert(overlay);
+
+              mapDone();
+              mapDone();
+
+              assert.equal(resumed,1);
+
+              assert(overlay);
+
+              c.sl523FrameReady(
+                'SL523|MAP_READY|'+(mid+100)
+              );
+
+              assert.equal(raf.length,0);
+
+              c.sl523FrameReady(
+                'SL523|MAP_READY|'+mid
+              );
+
+              c.sl523FrameReady(
+                'SL523|MAP_READY|'+mid
+              );
+
+              assert.equal(raf.length,1);
+
+              raf.shift()();
+
+              assert(overlay);
+              assert.equal(raf.length,1);
+
+              raf.shift()();
+
+              assert.equal(overlay,null);
+
+              assert.equal(
+                guards.size,0
+              );
+
+              checks++;
+
+            }
+
+            assert.deepEqual(
+              installs,
+              legacy.map(
+                x=>[
+                  x[0],x[1],encodeURI(x[2])
+                ]
+              )
+            );
+
+            assert.deepEqual(
+              c.installLog,
+              mapIds.filter(x=>x>=47)
+            );
+
+            assert.equal(checks,46);
+
+            console.log(
+              'PASS 46 map-entry flow cases'
+            );
+
+            console.log(
+              'PASS no icon or legacy asset requests at boot'
+            );
+
+            console.log(
+              'PASS all 59 legacy files installed once'
+            );
+
+            console.log(
+              'PASS native map callback does not hide loading'
+            );
+
+            console.log(
+              'PASS matching rendered frame and two browser frames'
+            );
+
+            console.log(
+              'PASS original map terrain installation calls'
+            );
+
+          })().catch(e=>{
+
+            console.error(e);
+
+            process.exitCode=1;
+
+          });
           JS
 
-          node /tmp/sl522/verify.cjs \
-            site/knight/js/drive.js \
-            /tmp/sl522/original-loader.js \
+          node /tmp/sl523/verify.cjs \
             site/knight/js/sl-assets-v229r115.js \
-            /tmp/sl522/fixtures.json
+            /tmp/sl523/assets.json \
+            /tmp/sl523/maps.json
 
-      - name: Register V5.22 and verify exact file scope
+      - name: Register V5.23 and preserve unchanged asset cache
         shell: bash
         run: |
           set -euo pipefail
@@ -913,44 +975,84 @@ jobs:
           root=Path('site')
           game=root/'knight'
           ga=game/'gameasync'
-
-          tmp=Path('/tmp/sl522')
+          data=ga/'Data'
+          tmp=Path('/tmp/sl523')
 
           before=json.loads(
               (tmp/'before.json').read_text()
           )
 
           loader=game/'js/sl-assets-v229r115.js'
-
           page=game/'index.html'
-
           mapper=ga/'mapping.js'
-
           bitmap=ga/'bitmap-map.js'
+          scripts=data/'Scripts.rxdata'
 
           def rel(p):
-              return p.relative_to(
-                  root
-              ).as_posix()
+              return p.relative_to(root).as_posix()
 
           def digest(p,kind='sha256'):
               with p.open('rb') as f:
-                  return hashlib.file_digest(
-                      f,kind
-                  ).hexdigest()
+                  return hashlib.file_digest(f,kind).hexdigest()
+
+          oldmd5=(
+              tmp/'scripts-md5.txt'
+          ).read_text().strip()
+
+          newmd5=digest(scripts,'md5')
+
+          assert newmd5!=oldmd5
+
+          mapping=mapper.read_text('utf8')
+
+          a='Data/Scripts.rxdata?h='+oldmd5
+          b='Data/Scripts.rxdata?h='+newmd5
+
+          assert mapping.count(a)==1
+
+          mapper.write_text(
+              mapping.replace(a,b,1),
+              'utf8'
+          )
 
           html=page.read_text('utf8')
 
+          old_html=(
+              tmp/'original-index.html'
+          ).read_text('utf8')
+
+          # Keep the original bitmap-map.js URL.
+          # Its content is unchanged, so invalidating
+          # its existing cache is unnecessary.
+
+          bitmap_pattern=(
+              r'gameasync/bitmap-map\.js'
+              r'\?v=[vV]5\.22'
+              r'&(?:amp;)?h='+
+              before[rel(bitmap)][:16]
+          )
+
+          bitmap_urls=re.findall(
+              bitmap_pattern,
+              old_html
+          )
+
+          assert len(bitmap_urls)==2
+
+          assert re.findall(
+              bitmap_pattern,
+              html
+          )==bitmap_urls
+
           for p,url,count in [
               (mapper,'gameasync/mapping.js',1),
-              (bitmap,'gameasync/bitmap-map.js',2),
               (loader,'js/sl-assets-v229r115.js',1)
           ]:
 
               pattern=(
                   '('+
                   re.escape(url)+
-                  r'\?v=)([vV])5\.21(&(?:amp;)?h=)'+
+                  r'\?v=)([vV])5\.22(&(?:amp;)?h=)'+
                   before[rel(p)][:16]
               )
 
@@ -959,15 +1061,17 @@ jobs:
                   lambda m:
                       m[1]+
                       m[2]+
-                      '5.22'+
+                      '5.23'+
                       m[3]+
                       digest(p)[:16],
                   html
               )
 
-              assert n==count,(
-                  url,n,count
-              )
+              assert n==count,(url,n,count)
+
+          assert re.findall(
+              bitmap_pattern,html
+          )==bitmap_urls
 
           page.write_text(
               html,'utf8'
@@ -981,22 +1085,21 @@ jobs:
 
           assert set(after)==set(before)
 
-          actual={
+          changed={
               k for k in before
               if before[k]!=after[k]
           }
 
           expected={
+              rel(scripts),
+              rel(mapper),
               rel(loader),
               rel(page)
           }
 
-          assert actual==expected,(
-              actual^expected
-          )
+          assert changed==expected,changed^expected
 
-          assert len(actual)==2
-
+          assert len(changed)==4
           assert len(after)==6302
 
           assert after[
@@ -1006,67 +1109,42 @@ jobs:
           ]
 
           assert after[
-              rel(mapper)
-          ]==before[
-              rel(mapper)
-          ]
-
-          assert after[
               rel(bitmap)
           ]==before[
               rel(bitmap)
           ]
 
-          pack_keys=[
-              k for k in before
-              if k.endswith('.pack')
-          ]
+          for k in before:
 
-          assert pack_keys
+              if k.endswith('.pack'):
 
-          for k in pack_keys:
+                  assert after[k]==before[k],k
 
-              assert after[k]==before[k],k
-
-          data_keys=[
-              k for k in before
-              if k.startswith(
-                  'knight/gameasync/Data/'
-              )
-          ]
-
-          assert data_keys
-
-          for k in data_keys:
-
-              assert after[k]==before[k],k
-
-          graphics_keys=[
-              k for k in before
               if k.startswith(
                   'knight/gameasync/Graphics/'
-              )
-          ]
+              ):
 
-          assert graphics_keys
+                  assert after[k]==before[k],k
 
-          for k in graphics_keys:
+              if (
+                  k.startswith(
+                      'knight/gameasync/Data/'
+                  ) and k!=rel(scripts)
+              ):
 
-              assert after[k]==before[k],k
+                  assert after[k]==before[k],k
 
-          print('PASS exactly two files changed')
-          print('PASS all other 6300 files preserved')
+          print('PASS exactly four files changed')
+          print('PASS all other 6298 files preserved')
+          print('PASS original bitmap-map cache URL preserved')
           print('PASS all original resource packs preserved')
-          print('PASS all original game data preserved')
           print('PASS all original graphics preserved')
-          print('PASS all original bitmap metadata preserved')
-          print('PASS original native drive.js preserved')
-          print('PASS V5.20 monster movement preserved')
-          print('PASS V5.21 item functions preserved')
-          print('PASS original combat and save/load preserved')
+          print('PASS original native engine preserved')
+          print('PASS all original maps preserved')
+          print('PASS original save data structure preserved')
+          print('PASS V5.22 bitmap optimization preserved')
 
-          for n in sorted(actual):
-
+          for n in sorted(changed):
               print('CHANGED',n)
 
           PYTHON
@@ -1080,7 +1158,7 @@ jobs:
           node --check \
             site/knight/gameasync/bitmap-map.js
 
-      - name: Upload V5.22 deployment
+      - name: Upload V5.23 deployment
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -1095,6 +1173,6 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Deploy V5.22
+      - name: Deploy V5.23
         id: deployment
         uses: actions/deploy-pages@v5
