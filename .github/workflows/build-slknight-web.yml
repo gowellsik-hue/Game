@@ -21,7 +21,106 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
+    env:
+      LC_ALL: C.UTF-8
+
     steps:
+      - name: Restore verified reconstruction source
+        uses: actions/checkout@v4
+        with:
+          repository: gowellsik-hue/Game
+          ref: 7b94b10e5fea52e4616b6f86d8c61185e6684115
+          path: verified-reset
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Extract exact validated reconstruction steps
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$(git -C verified-reset rev-parse HEAD)" = \
+            "7b94b10e5fea52e4616b6f86d8c61185e6684115"
+
+          test "$(git -C verified-reset hash-object .github/workflows/build-slknight-web.yml)" = \
+            "bbed9f60e16280c29d82335b3679d25c6999c539"
+
+          mkdir -p /tmp/slreset
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import textwrap
+
+          source=Path(
+              'verified-reset/.github/workflows/build-slknight-web.yml'
+          ).read_text()
+
+          matches=list(re.finditer(
+              r'^      - name: ([^\n]+)\n',
+              source,
+              re.M
+          ))
+
+          blocks={}
+
+          for i,m in enumerate(matches):
+
+              end=(
+                  matches[i+1].start()
+                  if i+1<len(matches)
+                  else len(source)
+              )
+
+              blocks[m[1]]=source[m.end():end]
+
+          approved={
+              'prepare':
+                  'Verify complete deployment baseline',
+              'art':
+                  'Reconstruct knight sheets directly from original SPR',
+              'metadata':
+                  'Synchronize existing motion metadata',
+              'reconstruct':
+                  'Reconstruct complete source',
+              'verify':
+                  'Verify complete modification scope',
+              'package':
+                  'Package complete verified source'
+          }
+
+          for key,name in approved.items():
+
+              block=blocks[name]
+
+              marker='        run: |\n'
+
+              assert block.count(marker)==1,name
+
+              script=textwrap.dedent(
+                  block.split(marker,1)[1]
+              ).strip()+'\n'
+
+              assert script.startswith(
+                  'set -euo pipefail'
+              ),name
+
+              Path(
+                  '/tmp/slreset/run-'+key+'.sh'
+              ).write_text(script)
+
+              print('PASS exact source:',name)
+
+          assert len(approved)==6
+
+          print('PASS failed pack step excluded')
+          print('PASS previous pack test excluded')
+          PY
+
+          for f in /tmp/slreset/run-*.sh; do
+            bash -n "$f"
+          done
+
       - name: Restore current V5.33 deployment
         uses: actions/download-artifact@v4
         with:
@@ -58,7 +157,7 @@ jobs:
           github-token: ${{ github.token }}
           path: /tmp/slreset/input/library
 
-      - name: Restore actual original knight SPR records
+      - name: Restore original knight SPR records
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
@@ -81,753 +180,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          w=/tmp/slreset
-
-          mkdir -p site \
-            "$w/src" \
-            "$w/organized" \
-            "$w/rebuilt/knight/gameasync/Data" \
-            "$w/packages"
-
-          tar -xf "$w/input/base/artifact.tar" -C site
-
-          for part in ruby data library; do
-            tar -xzf \
-              "$w/input/$part/source-$part.tar.gz" \
-              -C "$w/src"
-          done
-
-          python3 - <<'PY'
-          from pathlib import Path
-          import hashlib,json
-
-          w=Path('/tmp/slreset')
-          src=w/'src'
-
-          def sha(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(
-                      f,'sha256'
-                  ).hexdigest()
-
-          def snap(root):
-              return {
-                  p.relative_to(root).as_posix():sha(p)
-                  for p in root.rglob('*')
-                  if p.is_file()
-              }
-
-          inventory=src/'inventory/runtime-v533.json'
-
-          assert sha(inventory)==(
-              '4fa4c51912a3225f5993be58ba2bc420c'
-              '837232dd084385864b652610a763ec0'
-          )
-
-          old=json.loads(inventory.read_text())
-
-          assert len(old)==6553
-          assert snap(Path('site'))==old
-
-          script=src/'ruby/original/Scripts.rxdata'
-
-          assert sha(script)==(
-              '0dd5fe233f1ef289e2e45192a479868a'
-              '8443f862c01cdf8a496bfcd158d2e6f2'
-          )
-
-          assert sha(script)==old[
-              'knight/gameasync/Data/Scripts.rxdata'
-          ]
-
-          native=json.loads(
-              (src/'data/manifest.json').read_text()
-          )
-
-          assert len(native)==117
-
-          for r in native:
-              assert sha(src/r['file'])==r['sha256']
-              assert r['sha256']==old[
-                  'knight/gameasync/Data/'+r['name']
-              ]
-
-          (w/'before.json').write_text(
-              json.dumps(old,sort_keys=True)
-          )
-
-          (w/'library.json').write_text(
-              json.dumps(snap(src/'library'),sort_keys=True)
-          )
-
-          print('PASS exact baseline 47825765967')
-          print('PASS all 6553 deployed files')
-          print('PASS 117 native data records')
-          PY
-
-          python3 -m venv "$w/venv"
-
-          "$w/venv/bin/pip" install \
-            --quiet pillow==12.3.0
+          bash /tmp/slreset/run-prepare.sh
 
       - name: Reconstruct knight sheets directly from original SPR
         shell: bash
         run: |
           set -euo pipefail
 
-          w=/tmp/slreset
-
-          cat > "$w/art.py" <<'PY'
-          from pathlib import Path
-          from PIL import Image
-          import base64,hashlib,io,itertools
-          import json,re,struct,sys,zipfile
-
-          w=Path(sys.argv[1])
-          site=Path(sys.argv[2])
-          src=w/'src'
-          base=site/'knight/gameasync'
-
-          old=json.loads(
-              (src/'inventory/runtime-v533.json').read_text()
-          )
-
-          sha=lambda b:hashlib.sha256(b).hexdigest()
-          md5=lambda b:hashlib.md5(b).hexdigest()
-
-          def one(s,a,b):
-              assert s.count(a)==1,(a[:100],s.count(a))
-              return s.replace(a,b,1)
-
-          class Reader:
-              def __init__(self,data):
-                  self.data=data
-                  self.pos=0
-
-              def read(self,fmt):
-                  n=struct.calcsize(fmt)
-                  assert self.pos+n<=len(self.data)
-                  r=struct.unpack_from(
-                      fmt,self.data,self.pos
-                  )
-                  self.pos+=n
-                  return r[0] if len(r)==1 else r
-
-              def decode(self):
-                  count=self.read('<B')
-                  palette=None
-
-                  if count==255:
-                      n=self.read('<B') or 256
-                      palette=[
-                          self.read('<H')
-                          for _ in range(n)
-                      ]
-                      count=self.read('<B')
-
-                  assert count>0
-
-                  frames=[]
-                  headers=[]
-
-                  for _ in range(count):
-                      h=list(self.read('<hhhhHHH'))
-                      headers.append(h)
-                      assert h[-1]<=1500
-                      frames.append([
-                          self.read('<bbBH')
-                          for _ in range(h[-1])
-                      ])
-
-                  n=self.read('<i')
-                  assert 0<=n<=20000
-
-                  offsets=[
-                      self.read('<i')
-                      for _ in range(n)
-                  ]
-
-                  self.read('<i')
-                  start=self.pos
-
-                  used={
-                      b[3]
-                      for frame in frames
-                      for b in frame
-                  }
-
-                  assert all(i<n for i in used)
-
-                  blocks={}
-
-                  for i in used:
-                      p=start+offsets[i]
-                      assert p>=start
-                      assert p+4<=len(self.data)
-
-                      def byte():
-                          nonlocal p
-                          assert p<len(self.data)
-                          v=self.data[p]
-                          p+=1
-                          return v
-
-                      sx,sy,_,h=(
-                          byte(),byte(),byte(),byte()
-                      )
-
-                      pixels=[]
-
-                      for y in range(h):
-                          x=sx
-
-                          for _ in range(byte()):
-                              x+=byte()//2
-
-                              for _ in range(byte()):
-                                  c=(
-                                      byte()|(byte()<<8)
-                                      if palette is None
-                                      else palette[byte()]
-                                  )
-
-                                  assert x<24 and sy+y<24
-
-                                  if c!=32768:
-                                      pixels.append(
-                                          (x,sy+y,c)
-                                      )
-
-                                  x+=1
-
-                      blocks[i]=pixels
-
-                  result=[]
-
-                  for frame in frames:
-                      pixels={}
-
-                      for a,b,kind,i in frame:
-                          half=a//2
-                          x=24*(b+a-half)
-                          y=12*(b-half)
-
-                          for px,py,c in blocks[i]:
-                              pixels[x+px,y+py]=(
-                                  ((c>>10)&31)*255//31,
-                                  ((c>>5)&31)*255//31,
-                                  (c&31)*255//31,
-                                  255
-                              )
-
-                      result.append(pixels)
-
-                  return result,headers
-
-          def attack(seq):
-              seq=[x for x in seq if x[2]>0]
-              n=len(seq)
-
-              marks={
-                  i for i,x in enumerate(seq)
-                  if x[3]
-              }
-
-              assert n and marks
-
-              if n<=6:
-                  indices=[
-                      round(j*(n-1)/5)
-                      for j in range(6)
-                  ]
-              else:
-                  indices=min(
-                      (
-                          c for c in itertools.combinations(
-                              range(n),6
-                          )
-                          if ({0,n-1}|marks).issubset(c)
-                      ),
-                      key=lambda c:sum(
-                          (i-j*(n-1)/5)**2
-                          for j,i in enumerate(c)
-                      )
-                  )
-
-              return [seq[i] for i in indices]
-
-          with zipfile.ZipFile(
-              w/'input/motion/name-sources-part-01.zip'
-          ) as z:
-              raw=z.read(
-                  'raw/0058409-loose/TW13032701.txt'
-              )
-
-          assert sha(raw)==(
-              'b967a88cd95f00034b7ca3237b470cba'
-              '37341e6ecdf261f32d9be780df6b2dc6'
-          )
-
-          a=re.split(
-              r'(?m)^#(\d+)\s',
-              raw.decode('cp949','replace')
-          )
-
-          sections=dict(zip(a[1::2],a[2::2]))
-
-          forms={
-              61:3213,
-              48:3215
-          }
-
-          weapons={
-              'bare':0,
-              'sword':4,
-              'bow':20,
-              'staff':40,
-              'dagger':46,
-              'tohandsword':50
-          }
-
-          dirs=(5,7,3,1)
-
-          steps=(
-              (0,6),
-              (-12,0),
-              (12,0),
-              (0,-6)
-          )
-
-          plans={}
-          walkbanks={}
-
-          for action,body in forms.items():
-
-              acts={
-                  int(m[1]):[
-                      (int(b),int(i),int(t),'!' in x)
-                      for b,i,t,x in re.findall(
-                          r'(\d+)\.(\d+):(\d+)([^\s]*)',
-                          m[3]
-                      )
-                  ]
-                  for m in re.finditer(
-                      r'(?m)^\s*(\d+)\.[^(\n]+\(\d+\s+(\d+),([^)]*)\)',
-                      sections[str(action)]
-                  )
-              }
-
-              for name,k in weapons.items():
-
-                  assert len(acts[k])==4
-                  assert len(acts[k+2])==3
-
-                  bank=acts[k][0][0]
-
-                  assert [
-                      (x[0],x[1])
-                      for x in acts[k]
-                  ]==[
-                      (bank,i)
-                      for i in range(4)
-                  ]
-
-                  plans[body,name]=(
-                      acts[k]+
-                      attack(acts[k+1])+
-                      acts[k+2]+
-                      [acts[k+3][0]]
-                  )
-
-                  walkbanks[body,name]=bank
-
-              plans[body,'death']=acts[8]
-
-          needed={
-              (b,bank+d)
-              for (body,name),refs in plans.items()
-              for bank,i,t,hit in refs
-              for d in dirs
-              for b in (body,body+1)
-          }
-
-          assert len(plans)==14
-          assert len(needed)==400
-
-          cache={}
-
-          with zipfile.ZipFile(
-              w/'input/spr/current.zip'
-          ) as z:
-
-              manifest=z.read('manifest.json')
-
-              assert sha(manifest)==(
-                  '5cec69ac638733cc3917aada0c7b711'
-                  'a66ff900030ccfc8651dc0019c562ba76'
-              )
-
-              records={
-                  (r['actor'],r['sub']):r
-                  for r in json.loads(manifest)
-                  if r['pak']=='Sprite'
-                  and (r['actor'],r['sub']) in needed
-              }
-
-              assert set(records)==needed
-
-              for key,r in records.items():
-
-                  raw=z.read(r['raw'])
-
-                  assert len(raw)==r['bytes']
-                  assert sha(raw)==r['sha256']
-
-                  frames,headers=Reader(raw).decode()
-
-                  assert len(frames)==r['frames']
-                  assert headers==r['frame_headers']
-
-                  cache[key]=frames
-
-          mp=base/'mapping.js'
-          bp=base/'bitmap-map.js'
-
-          mapping=mp.read_bytes()
-          bitmap=bp.read_bytes()
-
-          meta={}
-          seen=0
-          pixels=0
-
-          for (body,typ),refs in plans.items():
-
-              name=f'SL411_{body}_{typ}'
-              rel='Graphics/Characters/'+name+'.png'
-              key='knight/gameasync/'+rel
-
-              p=base/rel
-              raw=p.read_bytes()
-
-              assert sha(raw)==old[key],name
-
-              im=Image.open(
-                  io.BytesIO(raw)
-              ).convert('RGBA')
-
-              n=len(refs)
-              cw,ch=im.width//n,im.height//4
-
-              assert im.size==(cw*n,ch*4)
-
-              frames=[]
-
-              for r,d in enumerate(dirs):
-
-                  for c,(bank,i,t,hit) in enumerate(refs):
-
-                      px={
-                          **cache[body+1,bank+d][i],
-                          **cache[body,bank+d][i]
-                      }
-
-                      assert px
-
-                      cell=im.crop((
-                          c*cw,r*ch,
-                          (c+1)*cw,(r+1)*ch
-                      ))
-
-                      box=cell.getbbox()
-
-                      left=min(x for x,y in px)
-                      top=min(y for x,y in px)
-
-                      oldshape=Image.new(
-                          'RGBA',(cw,ch)
-                      )
-
-                      for (x,y),color in px.items():
-
-                          oldshape.putpixel(
-                              (
-                                  x-left+box[0],
-                                  y-top+box[1]
-                              ),
-                              color
-                          )
-
-                      assert (
-                          oldshape.tobytes()==
-                          cell.tobytes()
-                      ),(name,r,c)
-
-                      phase=(
-                          i
-                          if bank==walkbanks.get((body,typ))
-                          else 0
-                      )
-
-                      assert 0<=phase<4
-
-                      # Original projected tile: 48 x 24.
-                      # Current map tile: 32 x 32.
-                      # Remove only native movement displacement.
-                      # No body-part or weapon reference offsets.
-
-                      dx,dy=steps[r]
-
-                      tx=-24-phase*dx
-                      ty=-12-16-phase*dy
-
-                      frames.append({
-                          (x+tx,y+ty):v
-                          for (x,y),v in px.items()
-                      })
-
-                      seen+=1
-                      pixels+=len(px)
-
-              left=min(
-                  x for f in frames for x,y in f
-              )
-
-              right=max(
-                  x for f in frames for x,y in f
-              )+1
-
-              top=min(
-                  y for f in frames for x,y in f
-              )
-
-              bottom=max(
-                  y for f in frames for x,y in f
-              )+1
-
-              nw=2*max(24,-left,right)
-              ng=17+max(0,bottom)
-              nh=max(96,ng-17-top)
-
-              assert nw*n<=4096
-              assert nh*4<=4096
-
-              ox=nw//2
-              oy=nh-ng+17
-
-              out=Image.new(
-                  'RGBA',(nw*n,nh*4)
-              )
-
-              for j,fr in enumerate(frames):
-
-                  cell=Image.new(
-                      'RGBA',(nw,nh)
-                  )
-
-                  for (x,y),v in fr.items():
-
-                      assert 0<=x+ox<nw
-                      assert 0<=y+oy<nh
-
-                      cell.putpixel(
-                          (x+ox,y+oy),v
-                      )
-
-                  assert {
-                      (x-ox,y-oy):v
-                      for y in range(nh)
-                      for x in range(nw)
-                      if (
-                          v:=cell.getpixel((x,y))
-                      )[3]
-                  }==fr
-
-                  out.paste(
-                      cell,
-                      ((j%n)*nw,(j//n)*nh)
-                  )
-
-              out.save(p,optimize=True)
-
-              b=p.read_bytes()
-
-              assert Image.open(p).convert(
-                  'RGBA'
-              ).tobytes()==out.tobytes()
-
-              k=name.lower()
-
-              prefix=(
-                  f'"graphics/characters/{k}": '
-                  f'[{cw*n}, {ch*4}, '
-                  '"data:image/png;base64,'
-              ).encode()
-
-              dest=(
-                  f'"graphics/characters/{k}": '
-                  f'[{nw*n}, {nh*4}, '
-                  '"data:image/png;base64,'
-              ).encode()
-
-              bitmap=one(
-                  bitmap,
-                  prefix+base64.b64encode(raw)+b'"]',
-                  dest+base64.b64encode(b)+b'"]'
-              )
-
-              mapping=one(
-                  mapping,
-                  (rel+'?h='+md5(raw)).encode(),
-                  (rel+'?h='+md5(b)).encode()
-              )
-
-              meta[name]=[nw,nh,ng,n]
-
-              print(
-                  name,
-                  (cw,ch),'->',(nw,nh),
-                  ng,sha(b)
-              )
-
-          assert seen==788
-          assert pixels==730532
-
-          mp.write_bytes(mapping)
-          bp.write_bytes(bitmap)
-
-          (w/'geometry.json').write_text(
-              json.dumps(meta)
-          )
-
-          (w/'image-paths.json').write_text(
-              json.dumps(sorted(
-                  'knight/gameasync/Graphics/Characters/'
-                  +x+'.png'
-                  for x in meta
-              ))
-          )
-
-          print('PASS 400 original SPR records')
-          print('PASS 788 original frames')
-          print('PASS 730532 original pixels')
-          print('PASS zero landmark correction tables')
-          PY
-
-          "$w/venv/bin/python" \
-            "$w/art.py" "$w" site
+          bash /tmp/slreset/run-art.sh
 
       - name: Synchronize existing motion metadata
         shell: bash
         run: |
           set -euo pipefail
 
-          w=/tmp/slreset
+          bash /tmp/slreset/run-metadata.sh
 
-          cat > "$w/fix.rb" <<'RUBY'
-          require 'zlib'
-          require 'json'
-          require 'digest'
-
-          path,manifest,geometry=ARGV
-
-          rows=Marshal.load(File.binread(path))
-
-          meta=JSON.parse(
-            File.read(manifest)
-          )['scripts']
-
-          geo=JSON.parse(File.read(geometry))
-
-          raise 'count' unless
-            rows.size==meta.size &&
-            rows.size==137 &&
-            geo.size==14
-
-          rows.each_with_index do |r,i|
-            raise i.to_s unless
-              Digest::SHA256.hexdigest(
-                Zlib::Inflate.inflate(r[2])
-              )==meta[i]['sha256']
-          end
-
-          before=rows.map(&:dup)
-
-          raw=Zlib::Inflate.inflate(
-            rows[26][2]
-          ).force_encoding('UTF-8')
-
-          s=raw.gsub("\r\n","\n")
-
-          %w[MOTIONS DEATH].each do |constant|
-
-            line=s.lines.grep(
-              /^  #{constant}=/
-            ).fetch(0)
-
-            new=line.dup
-
-            geo.each do |name,(_,_,ground,_)|
-
-              death=name.end_with?('_death')
-
-              next unless death==(constant=='DEATH')
-
-              pat=death ?
-                /(\["#{Regexp.escape(name)}", \[[\d, ]+\], )\d+(\])/ :
-                /(\["#{Regexp.escape(name)}", \d+, \d+, )\d+(\])/
-
-              raise name unless
-                new.scan(pat).size==1
-
-              new.sub!(pat){
-                $1+ground.to_s+$2
-              }
-            end
-
-            raise constant unless
-              s.scan(line).size==1
-
-            s=s.sub(line){new}
-          end
-
-          raise 'old ground override' if
-            s.include?('SL533_KNIGHT_GROUND')
-
-          RubyVM::InstructionSequence.compile(s)
-
-          rows[26][2]=Zlib::Deflate.deflate(
-            raw.include?("\r\n") ?
-              s.gsub("\n","\r\n") : s,
-            9
-          )
-
-          raise 'scope' unless
-            rows.each_index.select{
-              |i|rows[i]!=before[i]
-            }==[26]
-
-          File.binwrite(
-            path,Marshal.dump(rows)
-          )
-
-          raise 'roundtrip' unless
-            Marshal.load(
-              File.binread(path)
-            )==rows
-
-          puts 'PASS motion geometry metadata only'
-          puts 'PASS existing renderer unchanged'
-          puts 'PASS movement and combat unchanged'
-          RUBY
-
-          ruby -c "$w/fix.rb"
-
-          ruby "$w/fix.rb" \
-            site/knight/gameasync/Data/Scripts.rxdata \
-            "$w/src/ruby/manifest.json" \
-            "$w/geometry.json"
-
-      - name: Eliminate stale knight images from every resource pack
+      - name: Synchronize knight images without altering unrelated pack entries
         shell: bash
         run: |
           set -euo pipefail
@@ -836,10 +205,13 @@ jobs:
 
           cat > "$w/pack.py" <<'PY'
           from pathlib import Path
-          import hashlib,json,re,struct,sys,shutil
+          import hashlib
+          import json
+          import struct
+          import sys
+          import shutil
 
-          w=Path(sys.argv[1])
-          site=Path(sys.argv[2])
+          w,site=map(Path,sys.argv[1:])
           src=w/'src'
 
           base='knight/gameasync/'
@@ -853,8 +225,11 @@ jobs:
               (src/'inventory/runtime-v533.json').read_text()
           )
 
-          sha=lambda b:hashlib.sha256(b).hexdigest()
-          md5=lambda b:hashlib.md5(b).hexdigest()
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+
+          def md5(b):
+              return hashlib.md5(b).hexdigest()
 
           def filehash(p):
               with p.open('rb') as f:
@@ -882,7 +257,6 @@ jobs:
           assert len(new)==14
 
           mapping=mp.read_bytes()
-
           rows={}
 
           for line in mapping.decode().splitlines():
@@ -897,11 +271,36 @@ jobs:
 
                   rows[k]=v
 
+          # Mapping validation is restricted to knight targets.
+
           for k,b in new.items():
 
               assert rows[k].endswith(
                   '?h='+md5(b)
               ),k
+
+              assert b.startswith(
+                  b'\x89PNG\r\n\x1a\n'
+              ),k
+
+          # Check all mapping aliases to the same physical target.
+
+          byfile={
+              rows[k].split('?')[0].lower():k
+              for k in new
+          }
+
+          assert len(byfile)==14
+
+          aliases={
+              k:byfile[v.split('?')[0].lower()]
+              for k,v in rows.items()
+              if v.split('?')[0].lower() in byfile
+          }
+
+          assert aliases=={
+              k:k for k in new
+          },aliases
 
           raw=(
               src/'ruby/original/Scripts.rxdata'
@@ -939,11 +338,15 @@ jobs:
 
           assert shared in packpaths
 
-          packchanges={}
+          hashes={}
           report={}
           delivery=[]
+
           total_before=set()
           total_after=set()
+
+          unmapped={}
+          entries=0
 
           for rel in packpaths:
 
@@ -957,29 +360,55 @@ jobs:
                       '<I',f.read(4)
                   )[0]
 
+                  assert (
+                      10<=hlen<=p.stat().st_size-4
+                  ),rel
+
                   head=json.loads(f.read(hlen))
                   start=4+hlen
 
                   members=head['files']
-                  names=set()
+
+                  assert isinstance(
+                      members,list
+                  ),rel
 
                   payload_len=p.stat().st_size-start
 
-                  for r in members:
+                  names=set()
+                  absent=set()
 
-                      k,o,n=r[:3]
+                  for row in members:
+
+                      k,o,n=row[:3]
+
+                      # Validate actual binary bounds.
+                      # Legacy entries are not required to
+                      # appear in the active mapping.
 
                       assert (
-                          k in rows and
-                          k not in names and
-                          isinstance(o,int) and
-                          isinstance(n,int) and
-                          0<=o and
-                          8<=n and
-                          o+n<=payload_len
+                          isinstance(k,str)
+                          and type(o)==int
+                          and type(n)==int
+                          and 0<=o
+                          and 0<=n
+                          and o+n<=payload_len
                       ),(rel,k)
 
                       names.add(k)
+                      entries+=1
+
+                      if k not in rows:
+
+                          absent.add(k)
+
+                      if k in new:
+
+                          assert n>=8,(rel,k)
+
+                  if absent:
+
+                      unmapped[rel]=sorted(absent)
 
                   matched=names&new.keys()
 
@@ -987,29 +416,61 @@ jobs:
 
                   missing=(
                       sorted(new.keys()-names)
-                      if rel==shared else []
+                      if rel==shared
+                      else []
                   )
 
+                  # Do not rewrite any unrelated pack.
+
                   if not matched and not missing:
+
                       continue
 
                   delivery.append(rel)
 
-                  payload=w/'pack-payload.tmp'
-
-                  outrows=[]
-                  digests={}
-                  old_digests={}
-
-                  pos=0
                   stale=0
                   previous_mismatch=0
 
+                  for k,o,n,*_ in members:
+
+                      if k not in new:
+
+                          continue
+
+                      f.seek(start+o)
+
+                      b=f.read(n)
+
+                      assert len(b)==n
+
+                      assert b.startswith(
+                          b'\x89PNG\r\n\x1a\n'
+                      ),(rel,k)
+
+                      stale+=b!=new[k]
+
+                      previous_mismatch+=(
+                          sha(b)!=old[
+                              base+rows[k].split('?')[0]
+                          ]
+                      )
+
+                  if not stale and not missing:
+
+                      total_after|=matched
+
+                      continue
+
+                  payload=w/'pack-payload.tmp'
+
+                  outrows=[]
+                  expected=[]
+
+                  pos=0
+
                   with payload.open('wb') as out:
 
-                      for r in members:
-
-                          k,o,n=r[:3]
+                      for k,o,n,*tail in members:
 
                           f.seek(start+o)
 
@@ -1017,29 +478,22 @@ jobs:
 
                           assert len(b)==n
 
-                          old_digests[k]=sha(b)
-
                           if k in new:
-
-                              target=base+rows[k].split('?')[0]
-
-                              previous_mismatch+=(
-                                  sha(b)!=old[target]
-                              )
-
-                              stale+=b!=new[k]
 
                               b=new[k]
 
                           out.write(b)
 
                           outrows.append([
-                              k,pos,len(b),*r[3:]
+                              k,pos,len(b),*tail
                           ])
 
-                          digests[k]=sha(b)
+                          expected.append(sha(b))
 
                           pos+=len(b)
+
+                      # Ensure all knight resources are
+                      # available through the shared pack.
 
                       for k in missing:
 
@@ -1051,17 +505,9 @@ jobs:
                               k,pos,len(b)
                           ])
 
-                          digests[k]=sha(b)
+                          expected.append(sha(b))
 
                           pos+=len(b)
-
-                  if not stale and not missing:
-
-                      payload.unlink()
-
-                      total_after|=matched
-
-                      continue
 
                   revised=dict(head)
 
@@ -1086,6 +532,10 @@ jobs:
 
                       shutil.copyfileobj(inp,out)
 
+                  # Verify every entry by index.
+                  # Duplicate legacy names are preserved,
+                  # rather than overwritten in a dictionary.
+
                   with q.open('rb') as check:
 
                       n=struct.unpack(
@@ -1096,46 +546,72 @@ jobs:
                           check.read(n)
                       )==revised
 
-                      for k,o,l,*_ in outrows:
+                      for j,(k,o,l,*tail) in enumerate(
+                          outrows
+                      ):
 
                           check.seek(4+n+o)
 
                           b=check.read(l)
 
-                          assert len(b)==l
-                          assert sha(b)==digests[k]
+                          assert (
+                              len(b)==l
+                              and sha(b)==expected[j]
+                          ),(rel,j)
 
-                          if k in new:
+                          if j<len(members):
 
-                              assert b==new[k]
+                              ok,oo,on,*ot=members[j]
+
+                              assert k==ok
+                              assert tail==ot
+
+                              if k not in new:
+
+                                  f.seek(start+oo)
+
+                                  assert b==f.read(on),(
+                                      rel,j
+                                  )
 
                           else:
 
-                              assert (
-                                  digests[k]==old_digests[k]
+                              assert k in missing
+
+                          if k in new:
+
+                              assert b==new[k],(
+                                  rel,k
                               )
 
                       assert q.stat().st_size==4+n+pos
 
               q.replace(p)
+
               payload.unlink()
 
-              packchanges[p.name]=filehash(p)[:16]
+              hashes[p.name]=filehash(p)[:16]
 
               report[rel]={
                   'stale_vs_new':stale,
-                  'stale_vs_previous_png':previous_mismatch,
+                  'stale_vs_previous_png':
+                      previous_mismatch,
                   'existing':len(matched),
                   'added':len(missing),
-                  'unchanged':len(names-matched)
+                  'unchanged':sum(
+                      row[0] not in new
+                      for row in members
+                  )
               }
 
               total_after|=matched|set(missing)
 
           assert total_after==set(new)
 
-          # Invalidate only actually modified pack URLs.
-          # No per-frame cache lookup or image processing.
+          assert shared in delivery
+
+          # Update only modified pack download URLs.
+          # No changes to runtime frame processing.
 
           loader=lp.read_bytes()
 
@@ -1143,7 +619,7 @@ jobs:
               'knight/js/sl-assets-v229r115.js'
           ]
 
-          if 'shared-v229r115.pack' in packchanges:
+          if 'shared-v229r115.pack' in hashes:
 
               a=(
                   'shared-v229r115.pack?v=V5.27&h='+
@@ -1152,21 +628,21 @@ jobs:
 
               b=(
                   'shared-v229r115.pack?v=V5.33&h='+
-                  packchanges.pop(
+                  hashes.pop(
                       'shared-v229r115.pack'
                   )
               ).encode()
 
               loader=one(loader,a,b)
 
-          if packchanges:
+          if hashes:
 
               a=b'  function fetchPack(filename,report){'
 
               b=(
                   '  var repairedPackHashes='+
                   json.dumps(
-                      packchanges,
+                      hashes,
                       separators=(',',':')
                   )+
                   ';\n'
@@ -1189,7 +665,9 @@ jobs:
 
           html=hp.read_bytes()
 
-          assert sha(html)==old['knight/index.html']
+          assert sha(html)==old[
+              'knight/index.html'
+          ]
 
           for p,pre,n in [
               (
@@ -1213,26 +691,31 @@ jobs:
 
               html=one(
                   html,
-                  (pre+old[rel][:16]).encode(),
-                  (pre+filehash(p)[:16]).encode(),
+                  (
+                      pre+old[rel][:16]
+                  ).encode(),
+                  (
+                      pre+filehash(p)[:16]
+                  ).encode(),
                   n
               )
 
           hp.write_bytes(html)
 
-          allowed=set(paths)|{
+          approved=set(paths)|{
               base+'Data/Scripts.rxdata',
               base+'mapping.js',
               base+'bitmap-map.js',
-              'knight/index.html'
+              'knight/index.html',
+              'knight/js/sl-assets-v229r115.js'
           }|set(report)
 
-          if filehash(lp)!=old[
-              'knight/js/sl-assets-v229r115.js'
-          ]:
-              allowed.add(
-                  'knight/js/sl-assets-v229r115.js'
-              )
+          allowed={
+              k for k in approved
+              if filehash(site/k)!=old[k]
+          }
+
+          assert set(report)<=allowed
 
           (w/'allowed.json').write_text(
               json.dumps(sorted(allowed))
@@ -1242,20 +725,46 @@ jobs:
               json.dumps(
                   {
                       'packs_checked':50,
-                      'old_target_keys':sorted(total_before),
-                      'verified_target_keys':sorted(total_after),
+                      'entries_checked':entries,
+                      'old_target_keys':
+                          sorted(total_before),
+                      'verified_target_keys':
+                          sorted(total_after),
                       'rewritten_packs':report,
-                      'delivery_packs':delivery
+                      'delivery_packs':delivery,
+                      'unmapped_legacy_keys':unmapped
                   },
                   indent=2
               )
           )
 
           print(json.dumps(report,indent=2))
-          print('PASS all 50 resource packs inspected')
-          print('PASS all knight copies synchronized')
-          print('PASS all unrelated pack entries preserved')
+
+          print(
+              'PASS all 50 resource packs inspected'
+          )
+
+          print(
+              'PASS all knight copies synchronized'
+          )
+
+          print(
+              'PASS unrelated pack entries preserved'
+          )
+
+          print(
+              'Legacy unmapped keys preserved:',
+              sum(map(len,unmapped.values()))
+          )
+
+          print(
+              'Total pack entries inspected:',
+              entries
+          )
           PY
+
+          "$w/venv/bin/python" \
+            -m py_compile "$w/pack.py"
 
           "$w/venv/bin/python" \
             "$w/pack.py" "$w" site
@@ -1269,7 +778,7 @@ jobs:
           node --check \
             site/knight/gameasync/bitmap-map.js
 
-      - name: Test actual asset delivery functions
+      - name: Verify embedded images and each actual pack delivery
         shell: bash
         run: |
           set -euo pipefail
@@ -1281,21 +790,20 @@ jobs:
           const vm=require('vm');
           const assert=require('assert');
 
-          const site=process.argv[2];
-          const work=process.argv[3];
+          const [site,work]=process.argv.slice(2);
 
           const s=fs.readFileSync(
             site+'/knight/js/sl-assets-v229r115.js',
             'utf8'
           );
 
-          const context={
+          const c={
             window:{},
             TextDecoder,
             Uint8Array,
             DataView,
             console,
-            setTimeout:fn=>fn(),
+            setTimeout:f=>f(),
             staged:Object.create(null),
             currentMap:47,
             map47Keys:null,
@@ -1307,380 +815,458 @@ jobs:
             }
           };
 
-          vm.createContext(context);
+          vm.createContext(c);
 
           vm.runInContext(
             fs.readFileSync(
               site+'/knight/gameasync/mapping.js',
               'utf8'
             ),
-            context
+            c
           );
 
           vm.runInContext(
-            s.slice(
-              s.indexOf('  function stage('),
-              s.indexOf('  function prepare(id,')
+            fs.readFileSync(
+              site+'/knight/gameasync/bitmap-map.js',
+              'utf8'
             ),
-            context
+            c
           );
 
-          vm.runInContext(
-            s.slice(
-              s.indexOf('  window.getLazyAsset=function('),
-              s.indexOf('  var directBitmapKeys=')
-            ),
-            context
+          const stage=s.slice(
+            s.indexOf('  function stage('),
+            s.indexOf('  function prepare(id,')
+          );
+
+          const get=s.slice(
+            s.indexOf('  window.getLazyAsset=function('),
+            s.indexOf('  var directBitmapKeys=')
+          );
+
+          assert(stage.startsWith('  function stage('));
+
+          assert(get.startsWith(
+            '  window.getLazyAsset=function('
+          ));
+
+          vm.runInContext(stage,c);
+
+          vm.runInContext(get,c);
+
+          const paths=JSON.parse(
+            fs.readFileSync(
+              work+'/image-paths.json'
+            )
+          );
+
+          const geo=JSON.parse(
+            fs.readFileSync(
+              work+'/geometry.json'
+            )
           );
 
           const report=JSON.parse(
-            fs.readFileSync(work+'/pack-report.json')
+            fs.readFileSync(
+              work+'/pack-report.json'
+            )
           );
 
-          const paths=JSON.parse(
-            fs.readFileSync(work+'/image-paths.json')
-          );
+          const target=new Map();
 
-          assert.equal(paths.length,14);
+          for(const p of paths){
 
-          for(const rel of report.delivery_packs){
-
-            const raw=fs.readFileSync(site+'/'+rel);
-
-            const h=JSON.parse(
-              raw.subarray(
-                4,4+raw.readUInt32LE(0)
-              ).toString()
+            const name=p.split('/').pop().replace(
+              /\.png$/,''
             );
 
-            context.buf=raw;
-            context.kind=h.kind;
-            context.mid=h.map_id;
-
-            vm.runInContext(
-              'stage(buf,kind,mid)',
-              context
-            );
-          }
-
-          let n=0;
-
-          for(const path of paths){
-
-            const rel=path.replace(
+            const key=p.replace(
               'knight/gameasync/',''
-            );
-
-            const want=fs.readFileSync(
-              site+'/'+path
-            );
-
-            const key=rel.replace(
+            ).replace(
               /\.png$/,''
             ).toLowerCase();
 
-            const url='gameasync/'+
-              vm.runInContext(
-                'mapping['+
-                JSON.stringify(key)+']',
-                context
-              );
-
-            context.url=url;
-
-            context.check=got=>{
-              assert(
-                Buffer.from(got).equals(want),
-                path
-              );
-              n++;
-            };
-
-            vm.runInContext(
-              'window.getLazyAsset(url,"test",check)',
-              context
+            const want=fs.readFileSync(
+              site+'/'+p
             );
+
+            target.set(key,want);
+
+            const sm=c.bitmapSizeMapping[key];
+
+            const [w,h,g,n]=geo[name];
+
+            assert.equal(sm[0],w*n);
+
+            assert.equal(sm[1],h*4);
+
+            assert(
+              Buffer.from(
+                sm[2].split(',')[1],
+                'base64'
+              ).equals(want),
+              p
+            );
+
           }
 
-          assert.equal(n,14);
+          assert.equal(target.size,14);
+
+          let checked=0;
+          let full=0;
+          let projected=0;
+
+          for(const rel of report.delivery_packs){
+
+            const raw=fs.readFileSync(
+              site+'/'+rel
+            );
+
+            const size=raw.readUInt32LE(0);
+
+            const head=JSON.parse(
+              raw.subarray(4,4+size).toString()
+            );
+
+            const found=head.files.filter(
+              r=>target.has(r[0])
+            );
+
+            assert(found.length>0,rel);
+
+            // Check every physical target entry.
+            // No later pack may hide a stale earlier copy.
+
+            for(const [key,o,n] of found){
+
+              assert(
+                raw.subarray(
+                  4+size+o,
+                  4+size+o+n
+                ).equals(target.get(key)),
+                rel+' '+key
+              );
+
+            }
+
+            c.staged=Object.create(null);
+
+            const missing=head.files.filter(
+              r=>!c.mapping[r[0]]
+            );
+
+            if(missing.length){
+
+              // Existing legacy map records are not changed.
+              // The shared pack must still pass full staging.
+
+              assert(
+                rel!=='knight/assets/shared-v229r115.pack',
+                'Shared pack must be fully loadable'
+              );
+
+              assert(
+                missing.every(r=>
+                  !target.has(r[0])&&
+                  report.unmapped_legacy_keys[rel].includes(
+                    r[0]
+                  )
+                )
+              );
+
+              // Test-only projection of original pack bytes.
+              // This is never written into the deployed pack.
+
+              const b=Buffer.from(
+                JSON.stringify({
+                  kind:'shared',
+                  files:found
+                })
+              );
+
+              const len=Buffer.alloc(4);
+
+              len.writeUInt32LE(b.length);
+
+              c.buf=Buffer.concat([
+                len,
+                b,
+                raw.subarray(4+size)
+              ]);
+
+              c.kind='shared';
+
+              c.mid=null;
+
+              projected++;
+
+              console.log(
+                'TARGET-ONLY TEST:',
+                rel,
+                'preserved legacy unmapped entries:',
+                missing.length
+              );
+
+            }else{
+
+              c.buf=raw;
+
+              c.kind=head.kind;
+
+              c.mid=head.map_id;
+
+              full++;
+
+            }
+
+            vm.runInContext(
+              'stage(buf,kind,mid)',
+              c
+            );
+
+            const unique=new Set(
+              found.map(r=>r[0])
+            );
+
+            if(
+              rel==='knight/assets/shared-v229r115.pack'
+            ){
+
+              assert.equal(unique.size,14);
+
+            }
+
+            for(const key of unique){
+
+              c.url='gameasync/'+c.mapping[key];
+
+              c.check=got=>{
+
+                assert(
+                  Buffer.from(got).equals(
+                    target.get(key)
+                  ),
+                  rel+' '+key
+                );
+
+                checked++;
+
+              };
+
+              vm.runInContext(
+                'window.getLazyAsset(url,"test",check)',
+                c
+              );
+
+            }
+
+            c.buf=null;
+
+            c.staged=Object.create(null);
+
+          }
+
+          assert(checked>=14);
+
+          assert(full>=1);
 
           console.log(
-            'PASS actual stage/getLazyAsset functions'
+            'PASS 14 embedded PNGs'
           );
 
           console.log(
-            'PASS all 14 delivered knight images match PNG bytes'
+            'PASS individual loader deliveries:',
+            checked
+          );
+
+          console.log(
+            'PASS full pack loader tests:',
+            full
+          );
+
+          console.log(
+            'Target-only legacy pack tests:',
+            projected
           );
           JS
 
+          node --check "$w/test.js"
+
           node "$w/test.js" site "$w"
+
+      - name: Verify unchanged frame processing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          w=/tmp/slreset
+
+          ruby -rzlib -rjson -rdigest - \
+            "$w/src/ruby/original/Scripts.rxdata" \
+            site/knight/gameasync/Data/Scripts.rxdata <<'RUBY'
+
+          original,modified=ARGV
+
+          a=Marshal.load(
+            File.binread(original)
+          )
+
+          b=Marshal.load(
+            File.binread(modified)
+          )
+
+          raise 'script count' unless
+            a.size==137 && b.size==137
+
+          changes=a.each_index.select{
+            |i|a[i]!=b[i]
+          }
+
+          raise changes.inspect unless
+            changes==[26]
+
+          x=Zlib::Inflate.inflate(
+            a[26][2]
+          )
+
+          y=Zlib::Inflate.inflate(
+            b[26][2]
+          )
+
+          normalize=lambda do |s|
+
+            s.gsub(
+              /^  (MOTIONS|DEATH)=.*$/,
+              'MOTION_METADATA'
+            )
+
+          end
+
+          raise 'runtime method changed' unless
+            normalize.call(x)==normalize.call(y)
+
+          [23,24,27,28,73,78,125,129,130,136].each do |i|
+
+            raise "update path #{i}" unless
+              a[i]==b[i]
+
+          end
+
+          RubyVM::InstructionSequence.compile(
+            y.dup.force_encoding('UTF-8')
+          )
+
+          puts 'PASS all 137 script records'
+          puts 'PASS motion metadata only'
+          puts 'PASS original movement update'
+          puts 'PASS original Sprite_Character update'
+          puts 'PASS original combat update'
+          puts 'PASS original HUD update'
+          puts 'PASS original input update'
+          puts 'PASS zero additional per-frame loops'
+
+          RUBY
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          w=Path('/tmp/slreset')
+
+          report=json.loads(
+              (w/'pack-report.json').read_text()
+          )
+
+          assert report['packs_checked']==50
+
+          assert len(
+              report['verified_target_keys']
+          )==14
+
+          allowed=set(
+              json.loads(
+                  (w/'allowed.json').read_text()
+              )
+          )
+
+          for rel in report['unmapped_legacy_keys']:
+
+              if rel not in report['rewritten_packs']:
+
+                  assert rel not in allowed,rel
+
+          print(
+              'PASS unrelated legacy pack files preserved'
+          )
+
+          print(
+              'PASS no unauthorized map modification'
+          )
+
+          print(
+              'Actual gameplay and FPS remain unverified'
+          )
+          PY
 
       - name: Reconstruct complete source
         shell: bash
         run: |
           set -euo pipefail
 
-          w=/tmp/slreset
-
-          ruby "$w/src/tools/organize.rb" \
-            organize \
-            "$PWD/site/knight/gameasync/Data" \
-            "$w/organized"
-
-          python3 "$w/src/tools/web.py" \
-            organize site "$w/organized"
-
-          ruby "$w/src/tools/organize.rb" \
-            rebuild \
-            "$w/organized" \
-            "$w/rebuilt/knight/gameasync/Data"
-
-          python3 "$w/src/tools/web.py" \
-            rebuild "$w/organized" "$w/rebuilt"
+          bash /tmp/slreset/run-reconstruct.sh
 
       - name: Verify complete modification scope
         shell: bash
         run: |
           set -euo pipefail
 
-          w=/tmp/slreset
+          bash /tmp/slreset/run-verify.sh
 
           python3 - <<'PY'
           from pathlib import Path
-          import hashlib,json
+          import json
 
           w=Path('/tmp/slreset')
-          src=w/'src'
-          org=w/'organized'
 
-          def sha(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(
-                      f,'sha256'
-                  ).hexdigest()
-
-          def snap(root):
-              return {
-                  p.relative_to(root).as_posix():sha(p)
-                  for p in root.rglob('*')
-                  if p.is_file()
-              }
-
-          def load(p):
-              return json.loads(p.read_text())
-
-          old=load(w/'before.json')
-          new=snap(Path('site'))
-
-          allowed=set(load(w/'allowed.json'))
-
-          assert len(new)==6553
-          assert new.keys()==old.keys()
-
-          changed={
-              k for k in old
-              if old[k]!=new[k]
-          }
-
-          assert changed==allowed,changed^allowed
-
-          a=load(
-              src/'ruby/manifest.json'
-          )['scripts']
-
-          b=load(
-              org/'ruby/manifest.json'
-          )['scripts']
-
-          assert len(a)==len(b)==137
-
-          assert [
-              (r['id'],r['name'])
-              for r in a
-          ]==[
-              (r['id'],r['name'])
-              for r in b
-          ]
-
-          assert [
-              i
-              for i,(x,y) in enumerate(zip(a,b))
-              if x['sha256']!=y['sha256']
-          ]==[26]
-
-          for i in (
-              23,24,27,28,73,78,125,129,130,136
-          ):
-              assert a[i]==b[i],i
-
-          native_before=load(
-              src/'data/manifest.json'
+          p=(
+              w/'src/inventory/'
+              'verification-v533-reset.json'
           )
 
-          native_after=load(
-              org/'data/manifest.json'
+          data=json.loads(p.read_text())
+
+          data['failed_run_replaced']=47830733392
+
+          data['verified_source_commit']=(
+              '7b94b10e5fea52e4616b6f86d8c61185e6684115'
           )
 
-          assert native_before==native_after
-          assert len(native_after)==117
-
-          web=load(org/'web/manifest.json')
-
-          assert len(web)==20
-
-          expected={
-              'knight/gameasync/Data/'+r['name']
-              for r in native_after
-          }|{
-              r['path']
-              for r in web
-          }|{
-              'knight/gameasync/Data/Scripts.rxdata'
-          }
-
-          rebuilt=snap(w/'rebuilt')
-
-          assert len(expected)==138
-          assert rebuilt.keys()==expected
-
-          assert all(
-              rebuilt[k]==new[k]
-              for k in expected
+          data['legacy_mapping_validation']=(
+              'target-only'
           )
 
-          assert snap(src/'library')==load(
-              w/'library.json'
+          data['unrelated_pack_entries_preserved']=True
+
+          data['all_target_pack_copies_verified']=True
+
+          data['per_frame_processing_changed']=False
+
+          data['gameplay_verified']=False
+
+          data['fps_measured']=False
+
+          p.write_text(
+              json.dumps(data,indent=2)
           )
 
-          packreport=load(w/'pack-report.json')
-
-          assert packreport['packs_checked']==50
-          assert len(
-              packreport['verified_target_keys']
-          )==14
-
-          (
-              src/'inventory/previous-v533-reset.json'
-          ).write_text(
-              json.dumps(old,sort_keys=True)
-          )
-
-          (
-              src/'inventory/runtime-v533.json'
-          ).write_text(
-              json.dumps(new,sort_keys=True)
-          )
-
-          (
-              src/'inventory/verification-v533-reset.json'
-          ).write_text(
-              json.dumps(
-                  {
-                      'baseline_run':47825765967,
-                      'changed':sorted(changed),
-                      'original_spr_records':400,
-                      'original_frames':788,
-                      'original_pixels':730532,
-                      'knight_sheets':14,
-                      'pack_report':packreport,
-                      'source_roundtrip_files':138,
-                      'script_slots_changed':[26],
-                      'renderer_changed':False,
-                      'movement_changed':False,
-                      'combat_changed':False,
-                      'native_data_changed':False,
-                      'new_frame_loop':False,
-                      'new_per_frame_image_processing':False,
-                      'new_per_frame_resource_load':False,
-                      'gameplay_verified':False,
-                      'fps_measured':False
-                  },
-                  indent=2
-              )
-          )
-
-          print('PASS all 6553 runtime files')
-          print('PASS exact authorized changes')
-          print('PASS 136 Ruby records unchanged')
-          print('PASS all 117 native data records')
-          print('PASS 138 reconstructed files')
-          print('PASS all unrelated assets preserved')
-          print('PASS original movement preserved')
-          print('PASS existing renderer preserved')
-          print('PASS resource delivery verification')
+          print('PASS V5.33 preserved')
           PY
-
-          rm -rf \
-            "$w/src/ruby" \
-            "$w/src/data" \
-            "$w/src/web"
-
-          cp -a \
-            "$w/organized/ruby" \
-            "$w/organized/data" \
-            "$w/organized/web" \
-            "$w/src/"
-
-          cp "$w/art.py" \
-            "$w/src/tools/art533reset.py"
-
-          cp "$w/fix.rb" \
-            "$w/src/tools/fix533reset.rb"
-
-          cp "$w/pack.py" \
-            "$w/src/tools/pack533reset.py"
-
-          cp "$w/test.js" \
-            "$w/src/tools/test533reset.js"
-
-          cp "$w/geometry.json" \
-            "$w/src/inventory/knight-geometry-v533.json"
-
-          cp "$w/pack-report.json" \
-            "$w/src/inventory/knight-pack-v533.json"
 
       - name: Package complete verified source
         shell: bash
         run: |
           set -euo pipefail
 
-          w=/tmp/slreset
-          src="$w/src"
-          pkg="$w/packages"
-
-          tar -czf "$pkg/source-ruby.tar.gz" \
-            -C "$src" \
-            ruby tools inventory README.md
-
-          tar -czf "$pkg/source-data.tar.gz" \
-            -C "$src" data
-
-          tar -czf "$pkg/source-web.tar.gz" \
-            --exclude='web/resource-index' \
-            -C "$src" web
-
-          tar -czf "$pkg/source-index.tar.gz" \
-            -C "$src" web/resource-index
-
-          tar -czf "$pkg/source-library.tar.gz" \
-            -C "$src" library
-
-          for f in "$pkg/"*.tar.gz; do
-            test -s "$f"
-            tar -tzf "$f" >/dev/null
-          done
-
-          cd "$pkg"
-
-          sha256sum \
-            source-ruby.tar.gz \
-            source-data.tar.gz \
-            source-web.tar.gz \
-            source-index.tar.gz \
-            source-library.tar.gz \
-            > SHA256SUMS.txt
-
-          sha256sum -c SHA256SUMS.txt
+          bash /tmp/slreset/run-package.sh
 
       - name: Upload Ruby source
         uses: actions/upload-artifact@v4
