@@ -29,7 +29,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 47664140488
+          run-id: 47671083114
           name: github-pages
           github-token: ${{ github.token }}
           path: /tmp/sl532/input/base
@@ -38,7 +38,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 47664140488
+          run-id: 47671083114
           name: sl532-source-ruby
           github-token: ${{ github.token }}
           path: /tmp/sl532/input/ruby
@@ -47,7 +47,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 47664140488
+          run-id: 47671083114
           name: sl532-source-data
           github-token: ${{ github.token }}
           path: /tmp/sl532/input/data
@@ -56,10 +56,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 47664140488
+          run-id: 47671083114
           name: sl532-source-library
           github-token: ${{ github.token }}
           path: /tmp/sl532/input/library
+
+      - name: Restore pristine terrain before object placement
+        uses: actions/download-artifact@v4
+        with:
+          repository: gowellsik-hue/Game
+          run-id: 47651750244
+          name: github-pages
+          github-token: ${{ github.token }}
+          path: /tmp/sl532/input/pristine
 
       - name: Verify complete V5.32 baseline
         shell: bash
@@ -140,6 +149,7 @@ jobs:
           )==20739
 
           for r in data:
+
               assert sha(src/r['file'])==r['sha256']
               assert old[base+r['name']]==r['sha256']
 
@@ -149,6 +159,12 @@ jobs:
 
           assert len(master['records'])==466
           assert master['template_count']==1589
+
+          library={
+              p.relative_to(src).as_posix():sha(p)
+              for p in (src/'library').rglob('*')
+              if p.is_file()
+          }
 
           weight=json.loads(
               (src/'inventory/weight-v532.json').read_text()
@@ -164,6 +180,30 @@ jobs:
           assert weight['records']['item']['1028']==[
               47,1,0,0
           ]
+
+          sale=json.loads(
+              (src/'inventory/sale-v532.json').read_text()
+          )
+
+          assert len(sale['changed'])==162
+          assert len(sale['unresolved'])==65
+          assert sale['sale_transaction_tests']==810
+
+          art=json.loads(
+              (src/'inventory/art-v532.json').read_text()
+          )
+
+          assert art['pandora_anchor']==[421,113]
+          assert art['ship_anchor']==[428,138]
+
+          assert old[
+              'knight/assets/map-047-v241.pack'
+          ]==art['pack_sha256']
+
+          assert all(
+              old[k]==v
+              for k,v in art['new_chunk_sha256'].items()
+          )
 
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
@@ -186,17 +226,33 @@ jobs:
               json.dumps(data)
           )
 
+          (w/'original-library.json').write_text(
+              json.dumps(library)
+          )
+
           (
-              src/'inventory/previous-v532-sale.json'
-          ).write_text(json.dumps(old))
+              src/'inventory/previous-v532-full-sale.json'
+          ).write_text(
+              json.dumps(old)
+          )
+
+          (
+              src/'inventory/previous-art-v532-final.json'
+          ).write_text(
+              json.dumps(art)
+          )
 
           print('PASS exact V5.32 deployment')
           print('PASS all 6553 original runtime files')
           print('PASS all 117 native data files')
-          print('PASS original L1J weight records')
+          print('PASS all 137 Ruby script records')
+          print('PASS original weight records')
+          print('PASS previous sale correction')
+          print('PASS original terrain package')
+
           PY
 
-      - name: Repair original item resale prices
+      - name: Enable resale for every native item definition
         shell: bash
         run: |
           set -euo pipefail
@@ -205,11 +261,9 @@ jobs:
           src="$w/source"
           root="$PWD/site/knight/gameasync/Data"
 
-          cat > "$src/tools/repair532sale.rb" <<'RUBY'
+          cat > "$src/tools/sellall532.rb" <<'RUBY'
           require 'json'
           require 'digest'
-          require 'zlib'
-          require 'fileutils'
 
           src,root=ARGV
 
@@ -222,164 +276,80 @@ jobs:
           )
 
           %w[Item Weapon Armor].each do |n|
-            RPG.const_set(n,Class.new do
-              attr_reader :id,:name,:price
-            end)
+
+            RPG.const_set(
+              n,
+              Class.new do
+                attr_reader :id,:name,:price
+              end
+            )
+
           end
 
           m=JSON.parse(
             File.read(src+'/data/manifest.json')
           )
 
-          weights=JSON.parse(
-            File.read(src+'/inventory/weight-v532.json')
-          )
+          raise 'native count' unless m.size==117
 
-          refs=weights.fetch('mapped').to_h do |
-            k,id,n,r,j
-          |
-            [[k,id],[r,j]]
+          sets={}
+          rows={}
+          original={}
+          prices={}
+
+          %w[item weapon armor].zip(
+            %w[Items Weapons Armors]
+          ).each do |k,n|
+
+            r=m.find do |x|
+              x['name']==pre+n+'.rxdata'
+            end
+
+            raise n unless r
+
+            raw=File.binread(
+              src+'/'+r['file']
+            )
+
+            raise 'data baseline' unless
+              Digest::SHA256.hexdigest(raw)==r['sha256'] &&
+              raw==File.binread(root+'/'+r['name'])
+
+            a=Marshal.load(raw)
+
+            raise 'round trip' unless
+              Marshal.dump(a)==raw
+
+            sets[k]=a
+            rows[k]=r
+            original[k]=raw
+
+            a.each_with_index do |o,id|
+
+              next unless o &&
+                !o.name.to_s.strip.empty?
+
+              raise 'id or price' unless
+                id==o.id &&
+                o.price.is_a?(Integer) &&
+                o.price>=0
+
+              prices[[k,id]]=o.price
+
+            end
           end
 
-          raise 'reference count' unless refs.size==1178
+          raise 'definition coverage' unless
+            prices.size==1246 &&
+            prices.values.count(0)==99 &&
+            prices.values.count(1)==20
 
           v=lambda do |o,k|
             o.instance_variable_get('@'+k)
           end
 
-          sha=lambda do |s|
-            Digest::SHA256.hexdigest(s)
-          end
-
-          # L1J-TW 3.80c Taiwan/Japan shop.sql
-          # Commit: 5ccd1549bf60b06f35d7610e97f8844d26dec22a
-          # Verified purchasing_price.
-
-          paid={
-            23=>15,
-            143=>350,
-            20043=>50,
-            20122=>1000,
-            20147=>150,
-            20239=>30,
-            20242=>600,
-            40001=>5,
-            40002=>50,
-            40016=>300,
-            40020=>150,
-            40025=>1,
-            40057=>100,
-            40059=>2,
-            40060=>3,
-            40061=>3,
-            40062=>3,
-            40064=>3,
-            40069=>3,
-            40119=>50,
-            40126=>25,
-            40405=>2
-          }
-
-          # Verified NPC selling_price per unit.
-          # Apply existing native resale rule price/2.
-
-          sold={
-            25=>1800,
-            37=>5000,
-            104=>8000,
-            136=>20,
-            138=>30,
-            148=>12000,
-            20011=>3000,
-            20014=>15000,
-            20110=>8000,
-            20115=>20000,
-            20149=>16000,
-            20205=>2000,
-            20213=>300,
-            40006=>33000,
-            40007=>4950,
-            40171=>3300,
-            40173=>3300,
-            40179=>8250,
-            40180=>8250,
-            40183=>8250,
-            40187=>16500,
-            40188=>16500,
-            40234=>3300,
-            40236=>8250,
-            40260=>16500
-          }
-
-          # Supplementary verified Classic NPC buyback.
-
-          classic={
-            1=>2,
-            21=>5,
-            26=>125,
-            171=>15,
-            144=>1500,
-            20007=>300,
-            20052=>48,
-            20223=>120,
-            20237=>45,
-            40406=>20,
-            40407=>10
-          }
-
-          sets={}
-          rows={}
-          old={}
-
-          existing=Hash.new do |h,k|
-            h[k]=[]
-          end
-
-          %w[item weapon armor].zip(
-            %w[Items Weapons Armors]
-          ).each do |kind,n|
-
-            row=m.find do |r|
-              r['name']==pre+n+'.rxdata'
-            end
-
-            raise n unless row
-
-            rows[kind]=row
-
-            raw=File.binread(
-              src+'/'+row['file']
-            )
-
-            raise 'baseline data' unless
-              sha.call(raw)==row['sha256']
-
-            a=Marshal.load(raw)
-
-            raise 'roundtrip' unless
-              Marshal.dump(a)==raw
-
-            sets[kind]=a
-            old[kind]=raw
-
-            a.each_with_index do |o,i|
-
-              next unless o &&
-                !o.name.to_s.strip.empty? &&
-                o.price>0
-
-              r=refs[[kind,i]]
-
-              if r && o.price/2>0
-                existing[r]<<o.price/2
-              end
-
-            end
-          end
-
-          # Inspect every original shop offer.
-
           goods=[]
+          pandora=[]
 
           m.each do |r|
 
@@ -388,11 +358,30 @@ jobs:
               r['commands']['event:605']
             )
 
-            obj=Marshal.load(
-              File.binread(src+'/'+r['file'])
+            raw=File.binread(
+              src+'/'+r['file']
             )
 
-            v.call(obj,'events').each_value do |e|
+            raise 'map baseline' unless
+              Digest::SHA256.hexdigest(raw)==r['sha256']
+
+            events=v.call(
+              Marshal.load(raw),'events'
+            )
+
+            if r['name']==pre+'Map047.rxdata'
+
+              raise 'Pandora position' unless
+                v.call(events[3],'x')==425 &&
+                v.call(events[3],'y')==115
+
+              raise 'harbor position' unless
+                v.call(events[15],'x')==433 &&
+                v.call(events[15],'y')==124
+
+            end
+
+            events.each do |eid,e|
 
               v.call(e,'pages').each do |pg|
 
@@ -406,208 +395,133 @@ jobs:
 
                   k=%w[item weapon armor].fetch(g[0])
 
-                  o=sets.fetch(k)[g[1]]
+                  id=g[1]
 
-                  next unless o
+                  next unless sets[k][id]
 
                   custom=g[0]==0 && g.size==4
 
-                  goods<<[
+                  offer=[
                     k,
-                    g[1],
+                    id,
                     custom,
-                    custom ? g[2] : o.price,
+                    custom ? g[2] : sets[k][id].price,
                     custom ? g[3] : 1
                   ]
 
+                  goods<<offer
+
+                  if r['name']==pre+'Map047.rxdata' &&
+                    eid==3
+
+                    pandora<<offer
+
+                  end
                 end
               end
             end
           end
 
-          raise 'shop inventory' unless
-            goods.size==127
+          raise 'shop coverage' unless
+            goods.size==127 &&
+            pandora.size==23
 
           changes=[]
-          unresolved=[]
+          all=[]
+          reserved=[]
 
-          count=0
-          zeros=0
-          eligible=0
+          prices.each do |(k,id),price|
 
-          sets.each do |k,a|
+            o=sets[k][id]
 
-            a.each_with_index do |o,i|
+            if price<2
 
-              next unless o &&
-                !o.name.to_s.strip.empty?
+              raise 'default purchase price conflict' if
+                goods.any? do |g|
+                  g[0]==k &&
+                  g[1]==id &&
+                  !g[2]
+                end
 
-              count+=1
-
-              next unless o.price==0
-
-              zeros+=1
-
-              meta=v.call(o,'sl_l1j')
-
-              next unless i>=1000 &&
-                meta.is_a?(Hash) &&
-                meta[:item_id]
-
-              eligible+=1
-
-              ref=refs[[k,i]]
-
-              raise "bad mapping #{k}:#{i}" unless
-                ref && ref[1]==meta[:item_id]
-
-              id=ref[1]
-
-              # Preserve ammunition bundle economics.
-              # Preserve partially charged wand records.
-
-              if k=='item' && (
-                [1006,1026,1028,1033].include?(i) ||
-                (1040..1053).include?(i)
-              )
-
-                unresolved<<[
-                  k,i,id,'ammo_or_partial_charge'
-                ]
-
-                next
-
-              end
-
-              val=nil
-              basis=nil
-
-              native=existing[ref].uniq
-
-              if native.size==1
-
-                val=native[0]
-                basis='same_native_item'
-
-              elsif paid[id]
-
-                val=paid[id]
-                basis='l1j_buyback'
-
-              elsif classic[id]
-
-                val=classic[id]
-                basis='classic_buyback'
-
-              elsif sold[id]
-
-                val=sold[id]/2
-                basis='l1j_sale_native_half'
-
-              end
-
-              if !val || val<1
-
-                unresolved<<[
-                  k,i,id,'no_verified_price'
-                ]
-
-                next
-
-              end
-
-              offers=goods.select do |g|
-                g[0]==k && g[1]==i
-              end
-
-              if offers.any? do |g|
-                !g[2] || val*g[4]>g[3]
-              end
-
-                unresolved<<[
-                  k,i,id,'purchase_price_conflict'
-                ]
-
-                next
-
-              end
-
-              # Existing Scene_Shop uses item.price/2.
-              # Change only the native price field.
+              # The original sale formula is price / 2.
+              # Minimum actual resale payment: 1 adena.
 
               o.instance_variable_set(
-                :@price,val*2
+                :@price,2
               )
 
               changes<<[
-                k,i,id,val,basis
+                k,id,price,2
               ]
 
             end
+
+            row=[
+              k,id,nil,o.price/2,'native_price'
+            ]
+
+            # Preserve the existing internal hireling
+            # records and their acquisition restrictions.
+
+            if k=='item' && (
+              id==117 ||
+              (1000..1005).include?(id)
+            )
+
+              reserved<<row
+
+            else
+
+              all<<row
+
+            end
+
           end
 
-          raise 'inventory coverage' unless
-            count==1246 && zeros==261
-
-          raise 'eligible coverage' unless
-            eligible==227
-
-          raise 'changed coverage' unless
-            changes.size==162
-
-          raise 'unresolved coverage' unless
-            unresolved.size==65
-
           raise 'coverage' unless
-            eligible==changes.size+unresolved.size
+            changes.size==119 &&
+            all.size==1239 &&
+            reserved.size==7
+
+          raise 'purchase price changed' unless
+            goods.all? do |g|
+
+              g[2] ||
+              sets[g[0]][g[1]].price==g[3]
+
+            end
 
           sets.each do |k,a|
 
-            row=rows[k]
-            name=row['name']
+            raw=Marshal.dump(a)
 
-            b=Marshal.dump(a)
+            restored=Marshal.load(raw)
 
-            restored=Marshal.load(b)
+            changes.select do |g|
+              g[0]==k
+            end.each do |_,id,old,_|
 
-            changes.select do |r|
-              r[0]==k
-            end.each do |_,i,_,p,_|
-
-              raise 'price mismatch' unless
-                restored[i].price/2==p
-
-              restored[i].instance_variable_set(
-                :@price,0
+              restored[id].instance_variable_set(
+                :@price,old
               )
 
             end
 
-            # Entire native object graph must match
-            # after restoring approved price fields.
+            raise 'unexpected data changes' unless
+              Marshal.dump(restored)==original[k]
 
-            raise "unapproved data change #{k}" unless
-              Marshal.dump(restored)==old[k]
-
-            raise 'purchase price changed' unless
-              goods.all? do |g|
-                g[0]!=k ||
-                g[2] ||
-                a[g[1]].price==g[3]
-              end
-
-            next if b==old[k]
+            r=rows[k]
 
             File.binwrite(
-              root+'/'+name,b
+              root+'/'+r['name'],raw
             )
 
             File.binwrite(
-              src+'/'+row['file'],b
+              src+'/'+r['file'],raw
             )
 
-            row['sha256']=sha.call(b)
-            row['bytes']=b.bytesize
+            r['sha256']=Digest::SHA256.hexdigest(raw)
+            r['bytes']=raw.bytesize
 
           end
 
@@ -622,52 +536,53 @@ jobs:
             )
           ).fetch('guaranteed')
 
-          raise 'drop count' unless
+          raise 'drop coverage' unless
             drops.size==126 &&
-            drops.uniq.size==126
+            drops.uniq.size==126 &&
+            drops.all? do |k,id|
 
-          blocked=drops.select do |k,i|
-            !sets.fetch(k)[i] ||
-            sets[k][i].price<2
-          end
+              sets.fetch(k)[id].price>=2 &&
+              !(
+                k=='item' &&
+                (
+                  id==117 ||
+                  (1000..1005).include?(id)
+                )
+              )
 
-          raise 'unresolved drop count' unless
-            blocked.size==40
+            end
 
           report={
             version:'V5.32',
-            baseline_run:47664140488,
-            named_items:count,
-            zero_price_before:zeros,
-            eligible:eligible,
-            changed:changes,
-            unresolved:unresolved,
-            orc_drop_count:drops.size,
-            orc_drop_unpriced:blocked,
-            shop_offers_checked:goods.size,
-            new_update_loops:0,
-            new_timers:0,
-            new_runtime_methods:0,
+            baseline_run:47671083114,
+            price_changes:changes,
+            changed:all,
+            reserved:reserved,
+            pandora:pandora,
+            shop_offers:goods.size,
+            orc_drops:drops,
             live_gameplay_verified:false
           }
 
           File.write(
-            src+'/inventory/sale-v532.json',
+            src+'/inventory/sale-all-v532.json',
             JSON.pretty_generate(report)
           )
 
-          puts "PASS all #{count} item definitions"
-          puts "PASS all #{goods.size} shop offers"
-          puts "Corrected prices: #{changes.size}"
-          puts "Unresolved records: #{unresolved.size}"
-          puts "Unpriced Orc drops: #{blocked.size}"
+          puts "PASS #{prices.size} price records"
+          puts "PASS #{changes.size} corrected prices"
+          puts "PASS #{all.size} attainable items"
+          puts "PASS #{reserved.size} reserved records"
+          puts 'PASS 127 original shop offers'
+          puts 'PASS 23 original Pandora offers'
+          puts 'PASS 126 sellable Orc drops'
 
           RUBY
 
-          ruby "$src/tools/repair532sale.rb" \
+          ruby "$src/tools/sellall532.rb" \
             "$src" "$root"
 
-      - name: Verify actual native sale transactions
+      - name: Verify every original sale transaction
         shell: bash
         run: |
           set -euo pipefail
@@ -676,332 +591,353 @@ jobs:
           src="$w/source"
           root="$PWD/site/knight/gameasync/Data"
 
-          cat > "$src/tools/testsale532.rb" <<'RUBY'
-          require 'json'
-          require 'zlib'
-          require 'ostruct'
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
 
-          src,root=ARGV
+          src=Path('/tmp/sl532/source')
 
-          eval(
-            File.read(
-              src+'/tools/organize.rb'
-            ).split('def ck(')[0]
+          p=src/'tools/testsale532.rb'
+
+          assert hashlib.sha256(
+              p.read_bytes()
+          ).hexdigest()==(
+              'd752869955d69758ed3fa4912caa37fe'
+              '58bc98b0f2264f1832368559870395f1'
           )
 
-          %w[Item Weapon Armor].each do |n|
+          s=p.read_text()
 
-            RPG.const_set(n,Class.new do
-              attr_reader :id,:price,:name
-            end)
+          replacements=[
+              (
+                  "load_method.call(\n"
+                  "  Game_Party,115,'gain_item'\n"
+                  ")",
+                  "%w[gain_item gain_weapon gain_armor].each do |n|\n"
+                  "  load_method.call(Game_Party,115,n)\n"
+                  "end",
+                  1
+              ),
+              (
+                  'sale-v532.json',
+                  'sale-all-v532.json',
+                  2
+              ),
+              (
+                  'checks==810',
+                  'checks==6195',
+                  1
+              ),
+              (
+                  '$game_party.gold==1000+price*n',
+                  '$game_party.gold==[1000+price*n,10000000000].min',
+                  1
+              )
+          ]
 
-          end
+          for a,b,n in replacements:
 
-          class Game_Party
+              assert s.count(a)==n,(a,s.count(a))
 
-            attr_reader :gold
+              s=s.replace(a,b)
 
-            def initialize
-              @gold=1000
-              @items={}
-              @weapons={}
-              @armors={}
-            end
+          (
+              src/'tools/testsellall532.rb'
+          ).write_text(s)
 
-          end
+          PY
 
-          class Scene_Shop
-
-            def sl529_shop_lines(*args)
-            end
-
-          end
-
-          class Window_ShopNumber
-
-            attr_accessor :active,:visible
-            attr_reader :price,:pack
-
-            def refresh
-            end
-
-          end
-
-          class W < OpenStruct
-
-            def refresh
-            end
-
-            def set_text(*args)
-            end
-
-          end
-
-          module Input
-
-            C=1
-            B=2
-
-            def self.trigger?(x)
-              x==C
-            end
-
-          end
-
-          module SL49
-
-            def self.combat_stats(a)
-              [18]
-            end
-
-            def self.origin(a)
-              [18]
-            end
-
-            def self.kind(a)
-              :knight
-            end
-
-          end
-
-          $game_system=Object.new
-
-          def $game_system.se_play(*args)
-          end
-
-          $data_system=OpenStruct.new
-
-          $game_switches=Hash.new(false)
-          $game_variables=Hash.new(0)
-
-          $game_actors={
-            1=>OpenStruct.new(:equipments=>[])
-          }
-
-          rows=Marshal.load(
-            File.binread(
-              src+'/ruby/original/Scripts.rxdata'
-            )
-          )
-
-          manifest=JSON.parse(
-            File.read(src+'/ruby/manifest.json')
-          )['scripts']
-
-          raise 'source slots' unless
-            rows.size==137 &&
-            manifest.size==137
-
-          b=rows.map do |r|
-            Zlib::Inflate.inflate(r[2])
-          end
-
-          load_method=lambda do |klass,slot,name|
-
-            r=manifest[slot]['methods'].select do |x|
-              x['name']==name
-            end
-
-            raise "method #{slot}:#{name}" unless
-              r.size==1
-
-            m=r[0]
-
-            klass.class_eval(
-              b[slot].byteslice(
-                m['start'],
-                m['end']-m['start']
-              ).force_encoding('UTF-8')
-            )
-
-          end
-
-          %w[
-            gain_gold
-            lose_gold
-            item_number
-            weapon_number
-            armor_number
-            gain_weapon
-            gain_armor
-            lose_item
-            lose_weapon
-            lose_armor
-          ].each do |n|
-
-            load_method.call(
-              Game_Party,19,n
-            )
-
-          end
+          cat >> "$src/tools/testsellall532.rb" <<'RUBY'
 
           load_method.call(
-            Game_Party,115,'gain_item'
+            Scene_Shop,115,'update_buy'
           )
 
-          %w[set number].each do |n|
+          def shop_scene(o,mode,price=0,pack=1)
 
-            load_method.call(
-              Window_ShopNumber,55,n
+            number=Window_ShopNumber.new
+
+            sell=W.new(
+              :item=>o,
+              :active=>mode==1,
+              :visible=>mode==1
             )
 
-          end
-
-          %w[update_sell update_number].each do |n|
-
-            load_method.call(
-              Scene_Shop,93,n
+            buy=W.new(
+              :item=>o,
+              :purchase_price=>price,
+              :purchase_pack=>pack,
+              :active=>mode==0,
+              :visible=>mode==0
             )
 
-          end
+            scene=Scene_Shop.new
 
-          eval(
-            b[127].split(
-              'class Hungry',2
-            )[0].force_encoding('UTF-8')
-          )
+            {
+              :sell_window=>sell,
+              :buy_window=>buy,
+              :number_window=>number,
+              :command_window=>W.new(:index=>mode),
+              :status_window=>W.new,
+              :gold_window=>W.new
+            }.each do |k,val|
 
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-
-          data={}
-
-          %w[item weapon armor].zip(
-            %w[Items Weapons Armors]
-          ).each do |k,n|
-
-            data[k]=Marshal.load(
-              File.binread(
-                root+'/'+pre+n+'.rxdata'
+              scene.instance_variable_set(
+                '@'+k.to_s,val
               )
-            )
+
+            end
+
+            [scene,number]
 
           end
 
-          r=JSON.parse(
-            File.read(
-              src+'/inventory/sale-v532.json'
-            )
-          )
+          pchecks=0
 
-          checks=0
+          [1,8].each do |copies|
 
-          r.fetch('changed').each do |
-            k,id,db,price,basis
-          |
+            r.fetch('pandora').each do |
+              k,id,custom,price,pack
+            |
 
-            o=data.fetch(k)[id]
+              $game_party=Game_Party.new
 
-            [1,7,100].each do |held|
+              $game_party.gain_gold(
+                100000000
+              )
 
-              [1,held].uniq.each do |n|
-
-                $game_party=Game_Party.new
+              r.fetch('orc_drops').each do |
+                dk,di
+              |
 
                 $game_party.send(
-                  'gain_'+k,id,held
+                  'gain_'+dk,di,copies
                 )
 
-                raise 'setup quantity' unless
-                  $game_party.send(
-                    k+'_number',id
-                  )==held
+              end
 
-                before=Weight.snapshot[0]
+              raise 'overweight not reproduced' unless
+                Weight.snapshot[0]>Weight.snapshot[1]
 
-                number=Window_ShopNumber.new
+              o=data.fetch(k)[id]
 
-                sell=W.new(
-                  :item=>o,
-                  :active=>true,
-                  :visible=>true
+              scene,number=shop_scene(
+                o,0,price,pack
+              )
+
+              scene.update_buy
+
+              raise 'overweight buy accepted' if
+                number.active
+
+              r.fetch('orc_drops').each do |
+                dk,di
+              |
+
+                item=data.fetch(dk)[di]
+
+                scene,number=shop_scene(
+                  item,1
                 )
-
-                scene=Scene_Shop.new
-
-                {
-                  :@sell_window=>sell,
-                  :@number_window=>number,
-                  :@command_window=>W.new(:index=>1),
-                  :@status_window=>W.new,
-                  :@gold_window=>W.new
-                }.each do |key,val|
-
-                  scene.instance_variable_set(
-                    key,val
-                  )
-
-                end
 
                 scene.update_sell
 
-                raise "sale rejected #{k}:#{id}" unless
-                  number.active &&
-                  number.price==price &&
-                  number.pack==1
-
-                raise 'maximum' unless
-                  number.instance_variable_get(
-                    :@max
-                  )==held
+                raise 'drop sale blocked' unless
+                  number.active
 
                 number.instance_variable_set(
-                  :@number,n
+                  :@number,copies
                 )
 
                 scene.update_number
 
-                raise 'adena' unless
-                  $game_party.gold==1000+price*n
-
-                raise 'quantity' unless
+                raise 'drop sale quantity' unless
                   $game_party.send(
-                    k+'_number',id
-                  )==held-n
-
-                expected=(
-                  Weight.weight(
-                    Weight.record(o),held
-                  )-
-                  Weight.weight(
-                    Weight.record(o),held-n
-                  )
-                )
-
-                raise 'weight' unless
-                  before-Weight.snapshot[0]==expected
-
-                raise 'return to sell' unless
-                  sell.active && sell.visible
-
-                checks+=1
+                    dk+'_number',di
+                  )==0
 
               end
+
+              raise 'inventory not cleared' unless
+                Weight.snapshot[0]==0
+
+              scene,number=shop_scene(
+                o,0,price,pack
+              )
+
+              before=$game_party.gold
+
+              scene.update_buy
+
+              raise 'purchase blocked after selling' unless
+                number.active &&
+                number.price==price &&
+                number.pack==pack
+
+              scene.update_number
+
+              raise 'purchase amount' unless
+                $game_party.send(
+                  k+'_number',id
+                )==pack &&
+                $game_party.gold==before-price
+
+              pchecks+=1
+
             end
           end
 
-          raise 'test coverage' unless
-            checks==810 &&
-            checks==r['changed'].size*5
+          raise 'Pandora coverage' unless
+            pchecks==46
 
-          puts "PASS #{checks} original sale transactions"
-          puts 'PASS item quantity'
-          puts 'PASS adena payment'
-          puts 'PASS L1J inventory weight'
-          puts 'PASS return to sale window'
-
-          r['sale_transaction_tests']=checks
+          r['pandora_purchase_tests']=pchecks
 
           File.write(
-            src+'/inventory/sale-v532.json',
+            src+'/inventory/sale-all-v532.json',
             JSON.pretty_generate(r)
           )
 
+          puts "PASS #{pchecks} Pandora purchase cases"
+          puts 'PASS overweight restriction'
+          puts 'PASS complete Orc drop liquidation'
+          puts 'PASS restored purchasing capacity'
+
           RUBY
 
-          ruby "$src/tools/testsale532.rb" \
+          ruby "$src/tools/testsellall532.rb" \
             "$src" "$root"
 
-      - name: Refresh changed native data resource hashes
+      - name: Correct Pandora and harbor image alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          w=/tmp/sl532
+          src="$w/source"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+
+          src=Path('/tmp/sl532/source')
+
+          p=src/'tools/art532.py'
+
+          assert hashlib.sha256(
+              p.read_bytes()
+          ).hexdigest()==(
+              'bb5d45a283587a44a04a34af777379c'
+              '8fd7c212dcb5fabeafeaf8dc41f04e74c'
+          )
+
+          s=p.read_text()
+
+          replacements=[
+              (
+                  'runtime-v531.json',
+                  'runtime-v532.json'
+              ),
+              (
+                  'for x in range(421,430):',
+                  'for x in (425,):'
+              ),
+              (
+                  'for y in range(110,115):',
+                  'for y in (113,):'
+              ),
+              (
+                  'bbox=alpha.getbbox()',
+                  'bbox=alpha.getbbox()\n'
+                  'ox=(bbox[0]+bbox[2]+1)//2'
+              ),
+              (
+                  'sx,sy=428,138',
+                  'sx,sy=445,133'
+              )
+          ]
+
+          for a,b in replacements:
+
+              assert s.count(a)==1,(a,s.count(a))
+
+              s=s.replace(a,b,1)
+
+          (
+              src/'tools/art532-final.py'
+          ).write_text(s)
+
+          PY
+
+          python3 "$src/tools/art532-final.py" \
+            "$PWD/site" \
+            "$src" \
+            "$w/input/pristine/artifact.tar"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import hashlib
+          import struct
+          from PIL import Image
+
+          src=Path('/tmp/sl532/source')
+          site=Path('site')
+
+          art=json.loads(
+              (src/'inventory/art-v532.json').read_text()
+          )
+
+          assert art['pandora_anchor']==[425,113]
+          assert art['ship_anchor']==[445,133]
+
+          assert art['stall_display_scale']==1
+          assert art['ship_display_size']==[372,372]
+
+          assert len(art['chunks'])==6
+          assert art['unchanged_pack_rows']==391
+
+          for k,v in art['new_chunk_sha256'].items():
+
+              raw=(site/k).read_bytes()
+
+              assert hashlib.sha256(raw).hexdigest()==v
+
+              assert hashlib.sha256(
+                  (
+                      src/'tools/art532'/Path(k).name
+                  ).read_bytes()
+              ).hexdigest()==v
+
+              with Image.open(site/k) as im:
+
+                  assert im.size==(512,512)
+
+          pack=(
+              site/'knight/assets/map-047-v241.pack'
+          ).read_bytes()
+
+          assert hashlib.sha256(
+              pack
+          ).hexdigest()==art['pack_sha256']
+
+          hlen=struct.unpack('<I',pack[:4])[0]
+
+          head=json.loads(
+              pack[4:4+hlen]
+          )
+
+          assert head['map_id']==47
+          assert len(head['files'])==397
+
+          print('PASS Pandora centered behind NPC')
+          print('PASS ship in eastern harbor water')
+          print('PASS original sprite scale')
+          print('PASS original terrain collision data')
+          print('PASS 397 reconstructed pack entries')
+
+          PY
+
+      - name: Refresh only modified resource hashes
         shell: bash
         run: |
           set -euo pipefail
@@ -1016,78 +952,125 @@ jobs:
           site=Path('site')
 
           def sha(p,algorithm='sha256'):
+
               with p.open('rb') as f:
+
                   return hashlib.file_digest(
                       f,algorithm
                   ).hexdigest()
+
+          old=json.loads(
+              (
+                  src/'inventory/previous-v532-full-sale.json'
+              ).read_text()
+          )
 
           original=json.loads(
               (w/'original-data-md5.json').read_text()
           )
 
-          old=json.loads(
-              (
-                  src/'inventory/previous-v532-sale.json'
-              ).read_text()
+          art=json.loads(
+              (src/'inventory/art-v532.json').read_text()
           )
 
           base='knight/gameasync/'
-          mapping=site/base/'mapping.js'
-          html=site/'knight/index.html'
 
-          assert sha(mapping)==old[
-              base+'mapping.js'
-          ]
+          mapping=base+'mapping.js'
+          loader='knight/js/sl-assets-v229r115.js'
+          html='knight/index.html'
+          pack='knight/assets/map-047-v241.pack'
 
-          assert sha(html)==old[
-              'knight/index.html'
-          ]
+          for k in (mapping,loader,html):
 
-          raw=mapping.read_bytes()
+              assert sha(site/k)==old[k],k
 
-          for name,md5 in original.items():
+          assert sha(site/pack)==art['pack_sha256']
 
-              target=site/base/'Data'/name
+          def once(k,a,b):
 
-              new=sha(target,'md5')
+              p=site/k
 
-              assert new!=md5
+              raw=p.read_bytes()
 
-              a=(
-                  'Data/'+name+'?h='+md5
-              ).encode()
+              assert raw.count(a)==1,(
+                  k,a,raw.count(a)
+              )
 
-              b=(
-                  'Data/'+name+'?h='+new
-              ).encode()
+              p.write_bytes(
+                  raw.replace(a,b,1)
+              )
 
-              assert raw.count(a)==1,name
+          replacements={
+              base+'Data/'+name:md5
+              for name,md5 in original.items()
+          }
 
-              raw=raw.replace(a,b,1)
-
-          mapping.write_bytes(raw)
-
-          raw=html.read_bytes()
-
-          a=(
-              'gameasync/mapping.js?v=v5.32&h='+
-              old[base+'mapping.js'][:16]
-          ).encode()
-
-          b=(
-              'gameasync/mapping.js?v=v5.32&h='+
-              sha(mapping)[:16]
-          ).encode()
-
-          assert raw.count(a)==1
-
-          html.write_bytes(
-              raw.replace(a,b,1)
+          replacements.update(
+              art['original_chunk_md5']
           )
 
-          print('PASS updated three native data hashes')
+          assert len(replacements)==9
+
+          for k,previous in replacements.items():
+
+              relative=k.removeprefix(base)
+
+              current=sha(site/k,'md5')
+
+              once(
+                  mapping,
+                  (relative+'?h='+previous).encode(),
+                  (relative+'?h='+current).encode()
+              )
+
+          once(
+              loader,
+              (
+                  'map-047-v241.pack?v=V5.32&h='+
+                  old[pack][:16]
+              ).encode(),
+              (
+                  'map-047-v241.pack?v=V5.32&h='+
+                  sha(site/pack)[:16]
+              ).encode()
+          )
+
+          once(
+              html,
+              (
+                  'gameasync/mapping.js?v=v5.32&h='+
+                  old[mapping][:16]
+              ).encode(),
+              (
+                  'gameasync/mapping.js?v=v5.32&h='+
+                  sha(site/mapping)[:16]
+              ).encode()
+          )
+
+          once(
+              html,
+              (
+                  'js/sl-assets-v229r115.js?v=V5.32&h='+
+                  old[loader][:16]
+              ).encode(),
+              (
+                  'js/sl-assets-v229r115.js?v=V5.32&h='+
+                  sha(site/loader)[:16]
+              ).encode()
+          )
+
+          assert (
+              b"var version='V5.32';"
+              in (site/loader).read_bytes()
+          )
+
+          print('PASS native data resource hashes')
+          print('PASS terrain resource hashes')
+          print('PASS current map pack URL')
+          print('PASS current mapping URL')
+          print('PASS current loader URL')
           print('PASS unchanged V5.32 version')
-          print('PASS updated mapping URL')
+
           PY
 
       - name: Reconstruct and verify complete source
@@ -1122,16 +1105,21 @@ jobs:
           rebuilt=w/'rebuilt'
 
           def sha(p):
+
               with p.open('rb') as f:
+
                   return hashlib.file_digest(
                       f,'sha256'
                   ).hexdigest()
 
           def load(p):
-              return json.loads(p.read_text())
+
+              return json.loads(
+                  p.read_text()
+              )
 
           old=load(
-              src/'inventory/previous-v532-sale.json'
+              src/'inventory/previous-v532-full-sale.json'
           )
 
           actual={
@@ -1153,17 +1141,32 @@ jobs:
               base+pre+'Armors.rxdata'
           }
 
-          approved=targets|{
+          art=load(
+              src/'inventory/art-v532.json'
+          )
+
+          pack='knight/assets/map-047-v241.pack'
+
+          mandatory=targets|{
               'knight/gameasync/mapping.js',
-              'knight/index.html'
+              'knight/index.html',
+              'knight/js/sl-assets-v229r115.js',
+              pack
           }
+
+          approved=mandatory|set(art['chunks'])
 
           changed={
               k for k in old
               if old[k]!=actual[k]
           }
 
-          assert changed==approved,changed
+          assert mandatory<=changed
+          assert changed<=approved,changed-approved
+
+          assert changed.intersection(
+              art['chunks']
+          )
 
           data=load(
               src/'data/manifest.json'
@@ -1249,6 +1252,18 @@ jobs:
 
               assert reconstructed[k]==actual[k],k
 
+          original_library=load(
+              w/'original-library.json'
+          )
+
+          current_library={
+              p.relative_to(src).as_posix():sha(p)
+              for p in (src/'library').rglob('*')
+              if p.is_file()
+          }
+
+          assert original_library==current_library
+
           library=load(
               src/'library/monsters.json'
           )
@@ -1277,28 +1292,61 @@ jobs:
           )==126
 
           sale=load(
-              src/'inventory/sale-v532.json'
+              src/'inventory/sale-all-v532.json'
           )
 
-          assert len(sale['changed'])==162
-          assert len(sale['unresolved'])==65
-          assert sale['sale_transaction_tests']==810
+          assert len(sale['price_changes'])==119
+          assert len(sale['changed'])==1239
+          assert len(sale['reserved'])==7
+
+          assert sale['sale_transaction_tests']==6195
+          assert sale['pandora_purchase_tests']==46
+
+          assert sale['shop_offers']==127
+          assert len(sale['pandora'])==23
+
+          assert len(sale['orc_drops'])==126
+
+          assert all(
+              row[3]>=1
+              for row in sale['changed']
+          )
+
+          assert art['pandora_anchor']==[425,113]
+          assert art['ship_anchor']==[445,133]
+
+          assert art['unchanged_pack_rows']==391
+
+          assert actual[pack]==art['pack_sha256']
+
+          for k,v in art['new_chunk_sha256'].items():
+
+              assert actual[k]==v,k
 
           sale.update({
+              'named_item_definitions':1246,
+              'unavailable_internal_records':7,
+              'resale_price_minimum':1,
               'unchanged_ruby_slots':137,
               'changed_native_data':3,
               'unchanged_native_data':114,
               'unchanged_embedded_script_fields':20739,
+              'unchanged_monster_library':True,
               'changed_runtime_files':sorted(changed),
-              'unchanged_runtime_files':6548,
+              'unchanged_runtime_files':6553-len(changed),
               'reconstructed_source_files':138,
+              'pandora_anchor':[425,113],
+              'ship_anchor':[445,133],
+              'unchanged_pack_rows':391,
               'new_update_loops':0,
               'new_timers':0,
+              'new_runtime_methods':0,
+              'new_serialized_fields':0,
               'live_gameplay_verified':False
           })
 
           (
-              src/'inventory/sale-v532.json'
+              src/'inventory/sale-all-v532.json'
           ).write_text(
               json.dumps(sale,indent=2)
           )
@@ -1309,16 +1357,24 @@ jobs:
               json.dumps(actual)
           )
 
-          print('PASS all 137 unchanged Ruby scripts')
-          print('PASS all 20739 unchanged embedded scripts')
-          print('PASS original purchase prices')
-          print('PASS original ammunition bundles')
-          print('PASS original weight calculation')
+          print('PASS all 1246 native price records')
+          print('PASS all 1239 attainable item prices')
+          print('PASS 6195 native sale transactions')
+          print('PASS 46 Pandora purchase transactions')
+          print('PASS original 127 shop offers')
+          print('PASS all 126 guaranteed Orc drops')
+          print('PASS original 137 Ruby scripts')
+          print('PASS original 20739 embedded scripts')
+          print('PASS original L1J weight calculation')
+          print('PASS original ammunition bundle sizes')
           print('PASS original movement and combat')
-          print('PASS original maps and monster drops')
-          print('PASS complete 138-file reconstruction')
-          print('PASS exactly five modified runtime files')
-          print('PASS 6548 unchanged runtime files')
+          print('PASS original map collision data')
+          print('PASS complete monster library')
+          print('PASS 138 reconstructed source files')
+          print('PASS no unauthorized runtime changes')
+          print('Changed runtime files:',len(changed))
+          print('Unchanged runtime files:',6553-len(changed))
+
           PY
 
       - name: Package complete V5.32 source
@@ -1329,6 +1385,101 @@ jobs:
           w=/tmp/sl532
           src="$w/source"
           pkg="$w/packages"
+
+          cat >> "$src/README.md" <<'EOF'
+
+          ## V5.32 Complete Resale and Placement Correction
+
+          Baseline run:
+          47671083114.
+
+          Baseline commit:
+          12570bda8cee52a423612e9f4aa3b87859e3c808.
+
+          Inspect all 1246 named item definitions.
+
+          Preserve the existing prices of 1127 records.
+
+          Correct 99 zero-price records and
+          20 one-price records.
+
+          Existing native sale rule:
+          item.price / 2.
+
+          Minimum resale payment:
+          1 adena.
+
+          Preserve 7 unavailable internal hireling
+          records and their acquisition restrictions.
+
+          All 1239 attainable item definitions
+          can be sold through the existing shop.
+
+          Preserve all 127 existing purchase offers
+          including all 23 Pandora offers.
+
+          Preserve all original purchase prices
+          and original ammunition pack sizes.
+
+          Normal arrow purchase:
+          1 adena per 10 arrows.
+
+          Silver arrow purchase:
+          5 adena per 5 arrows.
+
+          Minimum resale payment is applied to arrows
+          as requested. This allows a positive resale
+          margin on normal arrows.
+
+          All 126 guaranteed Orc drops are sellable.
+
+          Verify 6195 native sale transactions.
+          Verify quantity removal, adena payment
+          and inventory weight reduction.
+
+          Verify 46 Pandora purchase transactions
+          after liquidating complete Orc drop sets.
+
+          Preserve the original L1J inventory
+          capacity and overweight purchase restrictions.
+
+          Pandora NPC:
+          Tile 425,115.
+
+          Pandora decoration:
+          Tile 425,113.
+
+          Center the combined original SPR artwork
+          on the NPC horizontal coordinate.
+
+          Preserve all nine non-empty original
+          decoration components and their relative origins.
+
+          Harbor ship:
+          Tile 445,133.
+
+          Preserve the existing ship display scale.
+          Position the ship in the eastern harbor water.
+
+          Restore the six pristine terrain chunks
+          before composing the corrected artwork.
+
+          Preserve 391 unrelated map pack entries.
+          Preserve original map collision data.
+
+          Preserve all 137 original Ruby scripts.
+          Preserve 114 unrelated native data files.
+          Preserve all 20739 embedded event scripts.
+
+          No new runtime method.
+          No additional frame-update loop.
+          No additional timer.
+          No new serialized field.
+
+          Full GitHub Actions deployment and
+          actual gameplay remain separate validation stages.
+
+          EOF
 
           tar -czf "$pkg/source-ruby.tar.gz" \
             -C "$src" \
@@ -1381,7 +1532,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - name: Upload verified native data
+      - name: Upload preserved native data
         uses: actions/upload-artifact@v4
         with:
           name: sl532-source-data
