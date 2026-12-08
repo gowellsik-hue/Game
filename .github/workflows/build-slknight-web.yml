@@ -19,10 +19,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     env:
       LC_ALL: C.UTF-8
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Restore V5.36 deployment
@@ -61,7 +62,7 @@ jobs:
           github-token: ${{ github.token }}
           path: /tmp/sl61/input/library
 
-      - name: Verify complete V5.36 baseline
+      - name: Verify V5.36 baseline and restore exact original Map0 source
         shell: bash
         run: |
           set -euo pipefail
@@ -71,6 +72,8 @@ jobs:
           mkdir -p \
             site \
             "$w/source" \
+            "$w/native" \
+            "$w/atlas" \
             "$w/organized" \
             "$w/rebuilt/knight/gameasync/Data" \
             "$w/packages"
@@ -84,8 +87,8 @@ jobs:
           done
 
           python3 - <<'PYTHON'
-          import hashlib,json
           from pathlib import Path
+          import hashlib,json
 
           w=Path('/tmp/sl61')
           src=w/'source'
@@ -95,11 +98,11 @@ jobs:
               with p.open('rb') as f:
                   return hashlib.file_digest(f,'sha256').hexdigest()
 
-          def snap(root):
+          def snap(p):
               return {
-                  p.relative_to(root).as_posix():sha(p)
-                  for p in root.rglob('*')
-                  if p.is_file()
+                  f.relative_to(p).as_posix():sha(f)
+                  for f in p.rglob('*')
+                  if f.is_file()
               }
 
           p=src/'inventory/runtime-v536.json'
@@ -125,22 +128,19 @@ jobs:
               'knight/gameasync/Data/Scripts.rxdata'
           ]
 
-          rows=json.loads(
+          native=json.loads(
               (src/'data/manifest.json').read_text()
           )
 
-          assert len(rows)==117
+          assert len(native)==117
 
           assert sum(
               len(r.get('fields',[]))
-              for r in rows
+              for r in native
           )==20743
 
-          for r in rows:
-
-              assert sha(src/r['file'])==r['sha256']
-
-              assert r['sha256']==old[
+          for r in native:
+              assert sha(src/r['file'])==r['sha256']==old[
                   'knight/gameasync/Data/'+r['name']
               ]
 
@@ -155,47 +155,1786 @@ jobs:
               json.dumps(library,sort_keys=True)
           )
 
-          print('PASS all 6553 original runtime files')
-          print('PASS all 117 native data records')
-          print('PASS all 20743 embedded script fields')
-          print('PASS V5.36 baseline identity')
+          print('PASS exact V5.36 baseline')
+          print('PASS 6553 runtime files')
+          print('PASS 117 native data files')
+          print('PASS 20743 embedded source fields')
           PYTHON
 
-      - name: Simplify foreground rendering and preload bear animation
+          gh release download v1.0.0 \
+            -R gowellsik-hue/Game \
+            -p 'Sanctuary.of.Aden.-.Copy.z32' \
+            -p 'Sanctuary.of.Aden.-.Copy.z33' \
+            -p 'Sanctuary.of.Aden.-.Copy.z34' \
+            -p 'Sanctuary.of.Aden.-.Copy.z35' \
+            -p 'Sanctuary.of.Aden.-.Copy.z36' \
+            -p 'Sanctuary.of.Aden.-.Copy.zip' \
+            -D "$w/native"
+
+          for n in 32 33 34 35 36; do
+            test -s "$w/native/Sanctuary.of.Aden.-.Copy.z$n"
+          done
+
+          test -s "$w/native/Sanctuary.of.Aden.-.Copy.zip"
+
+          python3 -m venv "$w/venv"
+
+          "$w/venv/bin/python" -m pip install \
+            --quiet \
+            --disable-pip-version-check \
+            'Pillow>=11,<13' \
+            'numpy>=2,<3'
+
+      - name: Compile exact Map047 foreground patches offline
         shell: bash
         run: |
           set -euo pipefail
 
           w=/tmp/sl61
 
-          cat > "$w/fix61.rb" <<'RUBY'
+          cat > "$w/build47.py" <<'PYTHON'
+          from pathlib import Path
+          from functools import lru_cache
+          from collections import defaultdict,Counter
+          import json,re,struct,zlib
+          import numpy as np
+          from PIL import Image
+
+          W,H=768,384
+          PW,PH=W*16,H*16
+          C=512
+
+          STEM='Sanctuary.of.Aden.-.Copy'
+
+          VALID_TYPES=(
+              0,1,2,3,6,7,8,9,
+              16,17,18,19,22,23,34,35
+          )
+
+          # Original native Map0 source extraction.
+          # Reuse the verified V2.1 projection and tile decoder.
+
+          def source(root):
+
+              raw=(root/(STEM+'.zip')).read_bytes()
+
+              records=[]
+              pos=0
+
+              while True:
+
+                  pos=raw.find(b'PK\x01\x02',pos)
+
+                  if pos<0 or pos+46>len(raw):
+                      break
+
+                  f=struct.unpack_from(
+                      '<IHHHHHHIIIHHHHHII',
+                      raw,pos
+                  )
+
+                  n,ex,com=f[10:13]
+                  end=pos+46+n+ex+com
+
+                  if not 0<n<=1024 or end>len(raw):
+                      pos+=4
+                      continue
+
+                  name=raw[pos+46:pos+46+n].decode(
+                      'utf-8' if f[3]&0x800 else 'cp949',
+                      'replace'
+                  ).replace('\\','/')
+
+                  if (
+                      re.search(
+                          r'/map/0/[0-9a-f]{8}\.s32$',
+                          name,re.I
+                      )
+                      or name.lower().endswith(
+                          ('/tile.idx','/tile.pak')
+                      )
+                  ):
+                      records.append(
+                          (
+                              name,f[4],f[7],f[8],
+                              f[9],f[13],f[16]
+                          )
+                      )
+
+                  pos=end
+
+              maps=[
+                  r for r in records
+                  if re.search(
+                      r'/map/0/[0-9a-f]{8}\.s32$',
+                      r[0],re.I
+                  )
+              ]
+
+              assert len(maps)==64
+
+              assert len(records)==66
+
+              assert len({
+                  r[0].lower() for r in records
+              })==66
+
+              @lru_cache(maxsize=3)
+              def volume(d):
+
+                  assert 0<=d<=45
+
+                  name=STEM+(
+                      f'.z{d+1:02d}'
+                      if d<45 else '.zip'
+                  )
+
+                  return (root/name).read_bytes()
+
+              def span(d,o,n):
+
+                  out=bytearray()
+
+                  while len(out)<n:
+
+                      b=volume(d)
+
+                      k=min(
+                          n-len(out),
+                          len(b)-o
+                      )
+
+                      assert k>=0
+
+                      if not k:
+                          d+=1
+                          o=0
+                          continue
+
+                      out+=b[o:o+k]
+
+                      o+=k
+
+                      if o==len(b):
+                          d+=1
+                          o=0
+
+                  return bytes(out),d,o
+
+              def read(r):
+
+                  name,method,crc,packed,size,d,o=r
+
+                  head,d,o=span(d,o,30)
+
+                  assert head[:4]==b'PK\x03\x04'
+
+                  n,ex=struct.unpack_from(
+                      '<HH',head,26
+                  )
+
+                  _,d,o=span(d,o,n+ex)
+
+                  b,_,_=span(d,o,packed)
+
+                  assert method in (0,8),method
+
+                  if method==8:
+                      b=zlib.decompress(b,-15)
+
+                  assert len(b)==size
+
+                  assert (
+                      zlib.crc32(b)&0xffffffff
+                  )==crc,name
+
+                  return b
+
+              idx=read(
+                  next(
+                      r for r in records
+                      if r[0].lower().endswith('/tile.idx')
+                  )
+              )
+
+              pak=read(
+                  next(
+                      r for r in records
+                      if r[0].lower().endswith('/tile.pak')
+                  )
+              )
+
+              n=struct.unpack_from('<I',idx)[0]
+
+              assert n>4000
+
+              assert len(idx)==4+28*n
+
+              files={}
+
+              for i in range(n):
+
+                  p=4+i*28
+
+                  off=struct.unpack_from(
+                      '<I',idx,p
+                  )[0]
+
+                  name=idx[p+4:p+24].split(
+                      b'\0'
+                  )[0].decode(
+                      'ascii','replace'
+                  ).lower()
+
+                  size=struct.unpack_from(
+                      '<I',idx,p+24
+                  )[0]
+
+                  assert name not in files
+
+                  assert off+size<=len(pak)
+
+                  files[name]=(off,size)
+
+              blocks=[]
+
+              for r in maps:
+
+                  name=Path(r[0]).stem.lower()
+
+                  blocks.append(
+                      (
+                          int(name[:4],16),
+                          int(name[4:],16),
+                          name,
+                          read(r)
+                      )
+                  )
+
+              xs=sorted({
+                  x for x,y,s,d in blocks
+              })
+
+              ys=sorted({
+                  y for x,y,s,d in blocks
+              })
+
+              assert len(xs)==len(ys)==8
+
+              assert xs==list(
+                  range(xs[0],xs[0]+8)
+              )
+
+              assert ys==list(
+                  range(ys[0],ys[0]+8)
+              )
+
+              return blocks,files,pak
+
+          def decoder(files,pak):
+
+              @lru_cache(maxsize=14000)
+              def get(tile,index):
+
+                  info=files.get(f'{tile}.til')
+
+                  if not info:
+                      return None,None
+
+                  off,size=info
+
+                  blob=memoryview(pak)[off:off+size]
+
+                  if len(blob)<12:
+                      return None,None
+
+                  frames=struct.unpack_from(
+                      '<I',blob
+                  )[0]
+
+                  if not 0<=index<frames<=2048:
+                      return None,None
+
+                  base=4+4*(frames+1)
+
+                  a,b=struct.unpack_from(
+                      '<II',blob,4+index*4
+                  )
+
+                  if a>=b or base+b>len(blob):
+                      return None,None
+
+                  f=blob[base+a:base+b]
+
+                  typ=f[0]
+
+                  if typ not in VALID_TYPES:
+                      return typ,None
+
+                  rgba=bytearray(24*24*4)
+
+                  def dot(x,y,val):
+
+                      if 0<=x<24 and 0<=y<24:
+
+                          j=4*(y*24+x)
+
+                          rgba[j:j+4]=bytes(
+                              (
+                                  (val>>10&31)*255//31,
+                                  (val>>5&31)*255//31,
+                                  (val&31)*255//31,
+                                  255
+                              )
+                          )
+
+                  p=1
+
+                  try:
+
+                      if not typ&2:
+
+                          for y in range(24):
+
+                              q=(
+                                  (y+1)*2
+                                  if y<12
+                                  else (23-y)*2
+                              )
+
+                              x0=0 if typ&1 else 24-q
+
+                              for x in range(q):
+
+                                  v=struct.unpack_from(
+                                      '<H',f,p
+                                  )[0]
+
+                                  p+=2
+
+                                  dot(x0+x,y,v)
+
+                      else:
+
+                          xo,yo,_,rows=struct.unpack_from(
+                              '<BBBB',f,p
+                          )
+
+                          p+=4
+
+                          for y in range(rows):
+
+                              x=xo
+                              segments=f[p]
+                              p+=1
+
+                              for _ in range(segments):
+
+                                  x+=f[p]//2
+                                  p+=1
+
+                                  span=f[p]
+                                  p+=1
+
+                                  for j in range(span):
+
+                                      v=struct.unpack_from(
+                                          '<H',f,p
+                                      )[0]
+
+                                      p+=2
+
+                                      dot(x+j,yo+y,v)
+
+                                  x+=span
+
+                  except (struct.error,IndexError):
+                      return typ,None
+
+                  im=Image.frombytes(
+                      'RGBA',(24,24),bytes(rgba)
+                  ).resize(
+                      (12,12),
+                      Image.Resampling.NEAREST
+                  )
+
+                  return typ,np.asarray(im).copy()
+
+              return get
+
+          def native_groups(blocks):
+
+              entries=[]
+              bounds={}
+              sizes={}
+              layer5=[]
+
+              for bx,by,stem,data in blocks:
+
+                  ox=(bx-0x7fff)*64+0x7fff-63
+
+                  oy=(by-0x7fff)*64+0x7fff-63
+
+                  def xy(xx,yy,upper):
+
+                      nx=ox+xx//2
+                      ny=oy+yy
+
+                      return (
+                          12*(nx+ny-65024)-2800+
+                          (12 if upper else 6)*(xx&1)+175*16,
+                          6*(ny-nx)-166+10*16
+                      )
+
+                  p=128*64*4
+
+                  count=struct.unpack_from(
+                      '<H',data,p
+                  )[0]
+
+                  p+=2+6*count+64*64*4
+
+                  ngroups=struct.unpack_from(
+                      '<i',data,p
+                  )[0]
+
+                  p+=4
+
+                  assert 0<=ngroups<100000
+
+                  for _ in range(ngroups):
+
+                      gid,num=struct.unpack_from(
+                          '<hH',data,p
+                      )
+
+                      p+=4
+
+                      key=(stem,gid)
+
+                      assert key not in sizes
+
+                      sizes[key]=num
+
+                      box=[PW,PH,-1,-1]
+
+                      for _ in range(num):
+
+                          xx,yy,layer,index,tile,_=struct.unpack_from(
+                              '<BBBBhB',data,p
+                          )
+
+                          p+=7
+
+                          if tile<0:
+                              continue
+
+                          x,y=xy(xx,yy,True)
+
+                          if (
+                              x<PW and y<PH
+                              and x+12>0 and y+12>0
+                          ):
+
+                              box=[
+                                  min(x,box[0]),
+                                  min(y,box[1]),
+                                  max(x+12,box[2]),
+                                  max(y+12,box[3])
+                              ]
+
+                              entries.append(
+                                  (
+                                      layer,x,y,
+                                      tile,index,key
+                                  )
+                              )
+
+                      if box[2]>box[0] and box[3]>box[1]:
+
+                          bounds[key]=[
+                              max(0,box[0]),
+                              max(0,box[1]),
+                              min(PW,box[2]),
+                              min(PH,box[3])
+                          ]
+
+                  n=struct.unpack_from(
+                      '<i',data,p
+                  )[0]
+
+                  p+=4
+
+                  assert 0<=n<200000
+
+                  assert p+5*n<=len(data)
+
+                  for i in range(n):
+
+                      xx,yy,gid,typ=struct.unpack_from(
+                          '<BBHB',data,p+5*i
+                      )
+
+                      x,y=xy(xx,yy,False)
+
+                      cx=(x+8)//16
+                      cy=(y+8)//16
+
+                      if 0<=cx<W and 0<=cy<H:
+
+                          layer5.append(
+                              (
+                                  cx,cy,
+                                  (stem,gid),
+                                  typ
+                              )
+                          )
+
+              ordered=sorted({
+                  key
+                  for x,y,key,typ in layer5
+                  if key in bounds
+              })
+
+              assert 0<len(ordered)<65535
+
+              serial={
+                  k:i+1
+                  for i,k in enumerate(ordered)
+              }
+
+              g=np.zeros(
+                  (H,W),np.uint16
+              )
+
+              weights=np.full(
+                  (H,W),-1,np.int32
+              )
+
+              for x,y,key,_ in layer5:
+
+                  if (
+                      key in serial
+                      and sizes[key]>weights[y,x]
+                  ):
+
+                      g[y,x]=serial[key]
+
+                      weights[y,x]=sizes[key]
+
+              entries.sort(
+                  key=lambda e:e[0]
+              )
+
+              return entries,serial,g,bounds
+
+          def decompose(ops,shape):
+
+              h,w=shape
+
+              closed=np.zeros(shape,bool)
+
+              depth=np.zeros(shape,np.int32)
+
+              base=np.zeros(
+                  (h,w,4),np.uint8
+              )
+
+              ids=[]
+              colors=[]
+
+              for x,y,pic,g in reversed(ops):
+
+                  ph,pw=pic.shape[:2]
+
+                  reg=(
+                      slice(y,y+ph),
+                      slice(x,x+pw)
+                  )
+
+                  assert np.all(
+                      (pic[:,:,3]==0) |
+                      (pic[:,:,3]==255)
+                  )
+
+                  m=(
+                      (pic[:,:,3]==255)
+                      & ~closed[reg]
+                  )
+
+                  if not m.any():
+                      continue
+
+                  if g==0:
+
+                      base[reg][m]=pic[m]
+
+                      closed[reg][m]=True
+
+                      continue
+
+                  for a in ids:
+                      m &= a[reg]!=g
+
+                  if not m.any():
+                      continue
+
+                  d=depth[reg]
+
+                  need=int(d[m].max())+1
+
+                  while len(ids)<need:
+
+                      ids.append(
+                          np.zeros(
+                              shape,np.uint16
+                          )
+                      )
+
+                      colors.append(
+                          np.zeros(
+                              (h,w,4),np.uint8
+                          )
+                      )
+
+                  for i in range(need):
+
+                      put=m&(d==i)
+
+                      if put.any():
+
+                          ids[i][reg][put]=g
+
+                          colors[i][reg][put]=pic[put]
+
+                  d[m]+=1
+
+              layers={}
+
+              for i,(gid,rgba) in enumerate(
+                  zip(ids,colors)
+              ):
+
+                  z=depth-i
+
+                  for g in np.unique(gid):
+
+                      if not g:
+                          continue
+
+                      mask=gid==g
+
+                      for d in np.unique(z[mask]):
+
+                          take=mask&(z==d)
+
+                          key=(int(d),int(g))
+
+                          dest=layers.setdefault(
+                              key,
+                              np.zeros(
+                                  (h,w,4),np.uint8
+                              )
+                          )
+
+                          dest[take]=rgba[take]
+
+              return base,layers
+
+          def original(ops,shape):
+
+              h,w=shape
+
+              out=np.zeros(
+                  (h,w,4),np.uint8
+              )
+
+              for x,y,pic,g in ops:
+
+                  ph,pw=pic.shape[:2]
+
+                  a=pic[:,:,3]==255
+
+                  out[y:y+ph,x:x+pw][a]=pic[a]
+
+              return out
+
+          def render(base,layers,active=()):
+
+              im=Image.fromarray(base,'RGBA')
+
+              for (d,g),a in sorted(layers.items()):
+
+                  pic=Image.fromarray(a,'RGBA')
+
+                  if g in active:
+
+                      pic.putalpha(
+                          pic.getchannel('A').point(
+                              lambda p:p*135//255
+                          )
+                      )
+
+                  im.alpha_composite(pic)
+
+              return np.asarray(im)
+
+          # Immutable patch atlases.
+          # Rectangles are only storage regions.
+          # Transparency is determined by native object pixels.
+
+          class Atlas:
+
+              def __init__(self,out,prefix):
+
+                  self.out=out
+                  self.prefix=prefix
+                  self.pages=[]
+
+                  self.new()
+
+              def new(self):
+
+                  self.im=Image.new(
+                      'RGBA',(1024,1024)
+                  )
+
+                  self.x=self.y=self.row=0
+
+                  self.bottom=0
+
+              def flush(self):
+
+                  if not self.bottom:
+                      return
+
+                  p=self.out/(
+                      f'{self.prefix}_P{len(self.pages)}.png'
+                  )
+
+                  self.im.crop(
+                      (0,0,1024,self.bottom)
+                  ).save(
+                      p,optimize=True
+                  )
+
+                  self.pages.append(
+                      [p.name,1024,self.bottom]
+                  )
+
+                  self.new()
+
+              def put(self,pic):
+
+                  h,w=pic.shape[:2]
+
+                  if self.x+w>1024:
+
+                      self.y+=self.row
+
+                      self.x=self.row=0
+
+                  if self.y+h>1024:
+                      self.flush()
+
+                  pos=[
+                      len(self.pages),
+                      self.x,
+                      self.y
+                  ]
+
+                  self.im.paste(
+                      Image.fromarray(pic),
+                      (self.x,self.y)
+                  )
+
+                  self.x+=w
+
+                  self.row=max(
+                      self.row,h
+                  )
+
+                  self.bottom=max(
+                      self.bottom,
+                      self.y+h
+                  )
+
+                  return pos
+
+          def clip(ops,l,t,r,b):
+
+              for x,y,p,g in ops:
+
+                  h,w=p.shape[:2]
+
+                  a=max(x,l)
+                  c=max(y,t)
+
+                  d=min(x+w,r)
+                  e=min(y+h,b)
+
+                  if a<d and c<e:
+
+                      yield (
+                          a-l,c-t,
+                          p[c-y:e-y,a-x:d-x],
+                          g
+                      )
+
+          def planes(base,layers,active):
+
+              lo=base.copy()
+
+              hi=Image.new(
+                  'RGBA',
+                  (lo.shape[1],lo.shape[0])
+              )
+
+              for (_,g),pic in sorted(
+                  layers.items()
+              ):
+
+                  mask=pic[:,:,3]>0
+
+                  if g in active:
+
+                      p=Image.fromarray(pic)
+
+                      p.putalpha(
+                          p.getchannel('A').point(
+                              lambda a:a*135//255
+                          )
+                      )
+
+                      hi.alpha_composite(p)
+
+                  else:
+
+                      lo[mask]=pic[mask]
+
+                      u=np.asarray(hi).copy()
+
+                      u[mask]=0
+
+                      hi=Image.fromarray(u)
+
+              return lo,np.asarray(hi).copy()
+
+          def compile_chunk(ops,atlas):
+
+              cells=defaultdict(list)
+
+              records=[]
+              variants=0
+
+              for x,y,p,g in ops:
+
+                  h,w=p.shape[:2]
+
+                  for cy in range(
+                      y//32,
+                      (y+h-1)//32+1
+                  ):
+
+                      for cx in range(
+                          x//32,
+                          (x+w-1)//32+1
+                      ):
+
+                          cells[cx,cy].append(
+                              (x,y,p,g)
+                          )
+
+              def emit(l,t,r,b,local):
+
+                  nonlocal variants
+
+                  h,w=b-t,r-l
+
+                  base,layers=decompose(
+                      local,(h,w)
+                  )
+
+                  groups=sorted({
+                      g for _,g in layers
+                  })
+
+                  if not groups:
+                      return
+
+                  if len(groups)>2 and (
+                      w>4 or h>4
+                  ):
+
+                      if w>=h and w>1:
+
+                          m=w//2
+
+                          emit(
+                              l,t,l+m,b,
+                              list(
+                                  clip(
+                                      local,0,0,m,h
+                                  )
+                              )
+                          )
+
+                          emit(
+                              l+m,t,r,b,
+                              list(
+                                  clip(
+                                      local,m,0,w,h
+                                  )
+                              )
+                          )
+
+                      else:
+
+                          m=h//2
+
+                          emit(
+                              l,t,r,t+m,
+                              list(
+                                  clip(
+                                      local,0,0,w,m
+                                  )
+                              )
+                          )
+
+                          emit(
+                              l,t+m,r,b,
+                              list(
+                                  clip(
+                                      local,0,m,w,h
+                                  )
+                              )
+                          )
+
+                      return
+
+                  if len(groups)>8:
+
+                      raise ValueError(
+                          (
+                              'overlap budget',
+                              l,t,r,b,
+                              len(groups)
+                          )
+                      )
+
+                  lookup=[]
+                  dedup={}
+
+                  zero=original(
+                      local,(h,w)
+                  )
+
+                  for bits in range(
+                      1<<len(groups)
+                  ):
+
+                      active={
+                          g
+                          for i,g in enumerate(groups)
+                          if bits&(1<<i)
+                      }
+
+                      lo,hi=planes(
+                          base,layers,active
+                      )
+
+                      if not bits:
+
+                          assert np.array_equal(
+                              lo,zero
+                          )
+
+                          assert not hi.any()
+
+                      pair=[]
+
+                      for im in (lo,hi):
+
+                          if not im[:,:,3].any():
+
+                              pair.extend(
+                                  [-1,0,0]
+                              )
+
+                              continue
+
+                          raw=im.tobytes()
+
+                          if raw not in dedup:
+
+                              dedup[raw]=atlas.put(im)
+
+                              variants+=1
+
+                          pair.extend(
+                              dedup[raw]
+                          )
+
+                      lookup.append(pair)
+
+                  records.append(
+                      [
+                          l,t,w,h,
+                          groups,lookup
+                      ]
+                  )
+
+              for (cx,cy),ops in sorted(
+                  cells.items()
+              ):
+
+                  l,t=cx*32,cy*32
+
+                  emit(
+                      l,t,l+32,t+32,
+                      list(
+                          clip(
+                              ops,l,t,l+32,t+32
+                          )
+                      )
+                  )
+
+              atlas.flush()
+
+              return records,variants
+
+          def build(root,site,out):
+
+              pano=site/'knight/gameasync/Graphics/Panoramas'
+
+              out.mkdir(
+                  parents=True,
+                  exist_ok=True
+              )
+
+              blocks,files,pak=source(root)
+
+              decode=decoder(files,pak)
+
+              entries,serial,gid,bounds=native_groups(
+                  blocks
+              )
+
+              old=np.asarray(
+                  Image.open(
+                      pano/'SLTI_47_GID.png'
+                  ).convert('RGB')
+              )
+
+              assert np.array_equal(
+                  gid,
+                  old[:,:,0].astype(np.uint16)
+                  +old[:,:,1].astype(np.uint16)*256
+              ),'GID identity'
+
+              chunks=defaultdict(list)
+
+              types=Counter()
+
+              skips=Counter()
+
+              for _,x,y,tile,index,key in entries:
+
+                  typ,pic=decode(tile,index)
+
+                  types[str(typ)]+=1
+
+                  if pic is None:
+
+                      skips[str(typ)]+=1
+
+                      continue
+
+                  # The historical V2.7 renderer treated
+                  # native types 6 and 7 as shadow tiles.
+                  # Their original pixels are never faded.
+
+                  group=(
+                      serial.get(key,0)
+                      if typ not in (6,7)
+                      else 0
+                  )
+
+                  for cy in range(
+                      max(y,0)//C,
+                      (min(y+12,PH)-1)//C+1
+                  ):
+
+                      for cx in range(
+                          max(x,0)//C,
+                          (min(x+12,PW)-1)//C+1
+                      ):
+
+                          l=max(x,cx*C)
+                          t=max(y,cy*C)
+
+                          r=min(
+                              x+12,(cx+1)*C
+                          )
+
+                          b=min(
+                              y+12,(cy+1)*C
+                          )
+
+                          chunks[cx,cy].append(
+                              (
+                                  l-cx*C,
+                                  t-cy*C,
+                                  pic[t-y:b-y,l-x:r-x],
+                                  group
+                              )
+                          )
+
+              data=[None]*288
+
+              index=[
+                  []
+                  for _ in range(len(serial)+1)
+              ]
+
+              pngs=[]
+              counts=[]
+              nvariants=0
+
+              for cy in range(12):
+
+                  for cx in range(24):
+
+                      ops=chunks.get(
+                          (cx,cy),[]
+                      )
+
+                      ref=original(
+                          ops,(512,512)
+                      )
+
+                      p=pano/(
+                          f'SLTI_47_L4_C{cx}_{cy}.png'
+                      )
+
+                      old=np.asarray(
+                          Image.open(p).convert('RGBA')
+                      )
+
+                      assert np.array_equal(
+                          ref[:,:,3],old[:,:,3]
+                      )
+
+                      assert np.array_equal(
+                          ref[ref[:,:,3]>0],
+                          old[ref[:,:,3]>0]
+                      ),('baseline pixels',cx,cy)
+
+                      if not any(
+                          g for _,_,_,g in ops
+                      ):
+
+                          continue
+
+                      atlas=Atlas(
+                          out,
+                          f'SLTI_47_FG61_C{cx}_{cy}'
+                      )
+
+                      rows,n=compile_chunk(
+                          ops,atlas
+                      )
+
+                      if not rows:
+                          continue
+
+                      cid=cy*24+cx
+
+                      data[cid]=rows
+
+                      nvariants+=n
+
+                      pngs.extend(
+                          atlas.pages
+                      )
+
+                      counts.append(
+                          sum(
+                              w*h
+                              for _,w,h in atlas.pages
+                          )
+                      )
+
+                      for ri,row in enumerate(rows):
+
+                          for g in row[4]:
+
+                              index[g].append(
+                                  [cid,ri]
+                              )
+
+              assert pngs and any(index)
+
+              assert all(
+                  len(s)==len({
+                      tuple(x) for x in s
+                  })
+                  for s in index
+              )
+
+              worst=sum(
+                  sorted(
+                      counts,reverse=True
+                  )[:12]
+              )*4
+
+              report={
+                  'source_blocks':len(blocks),
+                  'original_groups':len(serial),
+                  'layer4_entries':len(entries),
+                  'tile_types':dict(types),
+                  'decoder_skips':dict(skips),
+                  'shadow_type_policy':[6,7],
+                  'verified_baseline_chunks':288,
+                  'atlas_pngs':len(pngs),
+                  'patch_regions':sum(
+                      len(r) for r in data if r
+                  ),
+                  'unique_variants':nvariants,
+                  'total_atlas_rgba_bytes':sum(counts)*4,
+                  'max_cached_atlas_rgba_bytes':worst,
+                  'max_cached_overlay_rgba_bytes':12*512*512*4
+              }
+
+              (out/'metadata.json').write_text(
+                  json.dumps(
+                      {
+                          'chunks':data,
+                          'index':index,
+                          'pngs':pngs,
+                          'report':report
+                      },
+                      separators=(',',':')
+                  )
+              )
+
+              print(
+                  json.dumps(
+                      report,ensure_ascii=False
+                  ),
+                  flush=True
+              )
+
+              assert worst<=64*1024*1024,(
+                  'atlas cache budget',worst
+              )
+
+              assert sum(counts)*4<=192*1024*1024,(
+                  'preloaded atlas budget',
+                  sum(counts)*4
+              )
+
+          if __name__=='__main__':
+
+              import sys
+
+              build(
+                  *map(Path,sys.argv[1:])
+              )
+          PYTHON
+
+          cat > "$w/test_build.py" <<'PYTHON'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import numpy as np
+          from PIL import Image
+          from build47 import Atlas,compile_chunk,original,decompose,planes
+
+          rng=np.random.default_rng(61)
+
+          with TemporaryDirectory() as tmp:
+
+              out=Path(tmp)
+
+              for i in range(32):
+
+                  ops=[]
+
+                  for j in range(75):
+
+                      x,y=map(
+                          int,rng.integers(0,52,2)
+                      )
+
+                      g=int(
+                          rng.integers(0,5)
+                      )
+
+                      pic=rng.integers(
+                          0,256,
+                          (12,12,4),
+                          dtype=np.uint8
+                      )
+
+                      pic[:,:,3]=rng.integers(
+                          0,2,
+                          (12,12),
+                          dtype=np.uint8
+                      )*255
+
+                      ops.append(
+                          (x,y,pic,g)
+                      )
+
+                  a=Atlas(out,f'test{i}')
+
+                  rows,n=compile_chunk(
+                      ops,a
+                  )
+
+                  pg=[
+                      np.asarray(
+                          Image.open(out/p).convert('RGBA')
+                      )
+                      for p,_,_ in a.pages
+                  ]
+
+                  base,layers=decompose(
+                      ops,(64,64)
+                  )
+
+                  ref=original(
+                      ops,(64,64)
+                  )
+
+                  for bits in range(16):
+
+                      active={
+                          g for g in range(1,5)
+                          if bits&(1<<(g-1))
+                      }
+
+                      lo=ref.copy()
+
+                      hi=np.zeros_like(lo)
+
+                      for x,y,w,h,gids,lookup in rows:
+
+                          ix=sum(
+                              1<<j
+                              for j,g in enumerate(gids)
+                              if g in active
+                          )
+
+                          lp,lx,ly,hp,hx,hy=lookup[ix]
+
+                          lo[y:y+h,x:x+w]=(
+                              0 if lp<0
+                              else pg[lp][ly:ly+h,lx:lx+w]
+                          )
+
+                          hi[y:y+h,x:x+w]=(
+                              0 if hp<0
+                              else pg[hp][hy:hy+h,hx:hx+w]
+                          )
+
+                      expectlo,expecthi=planes(
+                          base,layers,active
+                      )
+
+                      assert np.array_equal(
+                          lo,expectlo
+                      )
+
+                      assert np.array_equal(
+                          hi,expecthi
+                      ),(i,bits)
+
+              print(
+                  'PASS 512 complete atlas-state combinations'
+              )
+
+              print(
+                  'PASS exact lower and upper pixels'
+              )
+          PYTHON
+
+          "$w/venv/bin/python" -m py_compile \
+            "$w/build47.py" \
+            "$w/test_build.py"
+
+          "$w/venv/bin/python" \
+            "$w/test_build.py"
+
+          "$w/venv/bin/python" \
+            "$w/build47.py" \
+            "$w/native" \
+            site \
+            "$w/atlas"
+
+      - name: Connect Map047 to existing update and renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          w=/tmp/sl61
+
+          cat > "$w/runtime.rb" <<'RUBY'
+            # Map047 only.
+            # Use the original GID and immutable pixel patches.
+
+            def sl61_prepare
+
+              @sl61_tracks={}
+              @sl61_counts=Hash.new(0)
+              @sl61_dirty={}
+              @sl61_cache={}
+
+              @character_sprites.each do |sp|
+
+                c=sp.character
+
+                next unless c.equal?($game_player) ||
+                  (
+                    c.is_a?(Game_Event) &&
+                    (
+                      c.instance_variable_get(:@sl_combat_event) ||
+                      SL535.companion_name?(
+                        c.instance_variable_get(:@event).name
+                      )
+                    )
+                  )
+
+                row=[c,nil,nil,nil,0]
+
+                @sl61_tracks[sp]=row
+
+                sl61_track(sp,row)
+
+              end
+
+            end
+
+            def sl61_track(sp,row)
+
+              c=row[0]
+
+              x=c.x
+              y=c.y
+
+              hidden=!!(
+                c.transparent ||
+                c.character_name.empty? ||
+                sp.instance_variable_get(:@sl517_death)
+              )
+
+              return if row[1]==x &&
+                row[2]==y &&
+                row[3]==hidden
+
+              gid=hidden ? 0 :
+                SLNativeLayerV241.group_at(
+                  @sl_v241_gid_bitmap,x,y
+                )
+
+              gid=0 unless SL61::INDEX[gid] &&
+                !SL61::INDEX[gid].empty?
+
+              old=row[4]
+
+              if old!=gid
+
+                if old>0
+
+                  n=@sl61_counts[old]-1
+
+                  raise 'SL61 invalid group count' if n<0
+
+                  if n==0
+
+                    @sl61_counts.delete(old)
+
+                    @sl61_dirty[old]=true
+
+                  else
+
+                    @sl61_counts[old]=n
+
+                  end
+
+                end
+
+                if gid>0
+
+                  @sl61_dirty[gid]=true if
+                    @sl61_counts[gid]==0
+
+                  @sl61_counts[gid]+=1
+
+                end
+
+              end
+
+              row[1]=x
+              row[2]=y
+              row[3]=hidden
+              row[4]=gid
+
+            end
+
+            def sl61_flush
+
+              @sl61_dirty.each_key do |g|
+
+                SL61::INDEX[g].each do |cid,ri|
+
+                  cache=@sl61_cache[cid]
+
+                  cache[3][ri]=true if cache
+
+                end
+
+              end
+
+              @sl61_dirty.clear
+
+            end
+
+            def sl61_bits(groups)
+
+              bits=0
+
+              groups.each_with_index do |g,i|
+
+                bits|=1<<i if @sl61_counts[g]>0
+
+              end
+
+              bits
+
+            end
+
+            def sl61_register(key)
+
+              cid=key[1]*24+key[0]
+
+              regions=SL61::CHUNKS[cid]
+
+              return unless regions
+
+              dirty={}
+
+              regions.each_with_index do |r,i|
+
+                dirty[i]=true if sl61_bits(r[4])!=0
+
+              end
+
+              @sl61_cache[cid]=[
+                nil,
+                {},
+                Array.new(regions.length,0),
+                dirty,
+                0
+              ]
+
+            end
+
+            def sl61_draw(key,sp)
+
+              cid=key[1]*24+key[0]
+
+              cache=@sl61_cache[cid]
+
+              return unless cache
+
+              overlay,pages,states,dirty,visible_count=cache
+
+              dirty.each_key do |i|
+
+                x,y,w,h,groups,variants=SL61::CHUNKS[cid][i]
+
+                bits=sl61_bits(groups)
+
+                old=states[i]
+
+                next if old==bits
+
+                lp,lx,ly,hp,hx,hy=variants[bits]
+
+                sp.bitmap.clear_rect(x,y,w,h)
+
+                if lp>=0
+
+                  atlas=sl61_atlas(
+                    key,pages,lp
+                  )
+
+                  sp.bitmap.blt(
+                    x,y,atlas,
+                    Rect.new(lx,ly,w,h)
+                  )
+
+                end
+
+                if hp>=0 && !overlay
+
+                  overlay=Sprite.new(@viewport2)
+
+                  overlay.bitmap=Bitmap.new(512,512)
+
+                  overlay.zoom_x=overlay.zoom_y=2.0
+
+                  overlay.z=9999
+
+                  overlay.visible=false
+
+                  cache[0]=overlay
+
+                end
+
+                if overlay
+
+                  overlay.bitmap.clear_rect(
+                    x,y,w,h
+                  )
+
+                  if hp>=0
+
+                    atlas=sl61_atlas(
+                      key,pages,hp
+                    )
+
+                    overlay.bitmap.blt(
+                      x,y,atlas,
+                      Rect.new(hx,hy,w,h)
+                    )
+
+                  end
+
+                end
+
+                visible_count+=
+                  (hp>=0 ? 1 : 0)-
+                  (variants[old][3]>=0 ? 1 : 0)
+
+                states[i]=bits
+
+              end
+
+              cache[4]=visible_count
+
+              dirty.clear
+
+              if overlay
+
+                overlay.x=sp.x if
+                  overlay.x!=sp.x
+
+                overlay.y=sp.y if
+                  overlay.y!=sp.y
+
+                show=visible_count>0
+
+                overlay.visible=show if
+                  overlay.visible!=show
+
+              end
+
+            end
+
+            def sl61_atlas(key,pages,page)
+
+              pages[page] ||= Bitmap.new(
+                "Graphics/Panoramas/SLTI_47_FG61_C#{key[0]}_#{key[1]}_P#{page}"
+              )
+
+            end
+
+            def sl61_hide(key)
+
+              c=@sl61_cache[key[1]*24+key[0]]
+
+              c[0].visible=false if
+                c && c[0] && c[0].visible
+
+            end
+
+            def sl61_release(cid)
+
+              c=@sl61_cache.delete(cid)
+
+              return unless c
+
+              sp=c[0]
+
+              if sp
+
+                b=sp.bitmap
+
+                sp.bitmap=nil
+
+                sp.dispose
+
+                b.dispose unless b.disposed?
+
+              end
+
+              c[1].each_value do |b|
+
+                b.dispose unless b.disposed?
+
+              end
+
+            end
+
+            def sl61_dispose
+
+              return unless @sl61_cache
+
+              @sl61_cache.keys.each do |cid|
+
+                sl61_release(cid)
+
+              end
+
+              @sl61_tracks.clear
+
+              @sl61_counts.clear
+
+              @sl61_dirty.clear
+
+            end
+          RUBY
+
+          cat > "$w/fix.rb" <<'RUBY'
           require 'zlib'
           require 'json'
           require 'digest'
 
-          path,manifest=ARGV
+          path,manifest,metadata,runtime=ARGV
 
           raw=File.binread(path)
-          m=JSON.parse(File.read(manifest))
 
-          sha=->(x){
-            Digest::SHA256.hexdigest(x)
-          }
+          m=JSON.parse(
+            File.read(manifest)
+          )
 
-          raise 'baseline archive' unless
-            sha.call(raw)==m['archive_sha256']
+          raise 'baseline' unless
+            Digest::SHA256.hexdigest(raw)==m['archive_sha256']
 
           rows=Marshal.load(raw)
-          old=rows.map(&:dup)
 
-          raise 'script count' unless
+          before=rows.map(&:dup)
+
+          raise '137 scripts' unless
             rows.size==137 &&
             m['scripts'].size==137
 
           rows.each_with_index do |r,i|
 
             raise "script #{i}" unless
-              sha.call(
+              Digest::SHA256.hexdigest(
                 Zlib::Inflate.inflate(r[2])
               )==m['scripts'][i]['sha256']
 
@@ -203,24 +1942,10 @@ jobs:
 
           def one(s,a,b)
 
-            raise "anchor #{a[0,120]} count=#{s.scan(a).size}" unless
+            raise "anchor #{a[0,100]} count #{s.scan(a).size}" unless
               s.scan(a).size==1
 
             s.sub(a){b}
-
-          end
-
-          def between(s,a,b,replacement)
-
-            i=s.index(a)
-            j=i && s.index(b,i+a.size)
-
-            raise "range #{a}" unless
-              i && j &&
-              s.scan(a).size==1 &&
-              s.scan(b).size==1
-
-            s[0...i]+replacement+s[j..-1]
 
           end
 
@@ -233,6 +1958,7 @@ jobs:
             crlf=raw.include?("\r\n")
 
             s=raw.gsub("\r\n","\n")
+
             t=fn.call(s)
 
             RubyVM::InstructionSequence.compile(t)
@@ -244,246 +1970,152 @@ jobs:
 
           }
 
-          # Preserve the existing sprite update path.
-          # Change only the render depth of characters
-          # that are behind an existing foreground layer.
-          # Character opacity and combat state are unchanged.
-
-          edit.call(28) do |s|
-
-            a="    self.y = @character.screen_y\n"+
-              "    self.z = @character.screen_z(@ch)\n"
-
-            b="    self.y = @character.screen_y\n"+
-              <<~'CODE'.lines.map{|l|'    '+l}.join
-              z=@character.screen_z(@ch)
-              if @sl61_fg_owner && @sl61_fg_owner.sl61_group_for(self,@character,monster_match,@sl517_death)>0
-                z-=1000
-                z=-1499 if z< -1499
-                z=-1 if z>=0
-              end
-              self.z=z
-            CODE
-
-            one(s,a,b)
-
-          end
-
-          # Remove the obsolete foreground piece pool.
-          # Keep all original map resources and cleanup.
-          # Warm only the four existing bear attack animations.
-
           edit.call(97) do |s|
 
-            s=between(
+            s=one(
               s,
               "    if @sl_v241_pieces\n",
-              "    if @sl_v241_upper\n",
-              ''
+              "    sl61_dispose if @sl61_cache\n"+
+              "    if @sl_v241_pieces\n"
             )
 
             a="    for sprite in @character_sprites\n"+
-              "      sprite.dispose\n"+
+              "      sprite.update\n"+
               "    end\n"
 
-            b=<<~'CODE'.lines.map{|l|'    '+l}.join
-              for sprite in @character_sprites
-                sprite.instance_variable_set(:@sl61_fg_owner,nil) if @sl61_tracks && @sl61_tracks.key?(sprite)
-                sprite.dispose
-              end
-              @sl61_tracks.clear if @sl61_tracks
-              @sl61_groups.clear if @sl61_groups
-              @sl61_fade_chunks.clear if @sl61_fade_chunks
-            CODE
+            b="    for sprite in @character_sprites\n"+
+              "      sprite.update\n"+
+              "      sl61_track(sprite,row) if @sl61_tracks && (row=@sl61_tracks[sprite])\n"+
+              "    end\n"
 
             s=one(s,a,b)
 
+            # Bear attack resources: preserve the original
+            # animation IDs and existing attack dispatch.
+
             a="      SL411::MONSTER_REACTION.each_value{|r| RPG::Cache.character(r[0],0)}\n"
 
-            b=a+<<~'CODE'.lines.map{|l|'      '+l}.join
-              (1092..1095).each do |id|
-                a=$data_animations[id]
-                RPG::Cache.animation(a.animation_name,a.animation_hue)
-              end
-            CODE
+            b=a+
+              "      (1092..1095).each{|id| a=$data_animations[id]; RPG::Cache.animation(a.animation_name,a.animation_hue)}\n"
 
             one(s,a,b)
 
           end
 
-          # Use existing Layer4 chunk sprites directly.
-          # Do not create masks, cropped sprites or new bitmaps.
-          # Register the existing character sprites only once.
+          meta=JSON.parse(
+            File.read(metadata)
+          )
+
+          raise 'Map047 metadata' unless
+            meta['chunks'].size==288
 
           edit.call(135) do |s|
 
-            s=between(
-              s,
-              "    @sl_v241_pieces=[]\n",
-              "    @sl529_fg_ready=nil\n  end\n",
-              <<~'CODE'.lines.map{|l|'    '+l}.join
-              @sl_v241_active={}
-              @sl61_tracks={}
-              @sl61_groups={}
-              @sl61_fade_chunks={}
-              @character_sprites.each do |sprite|
-                c=sprite.character
-                next unless c.equal?($game_player) || (c.is_a?(Game_Event) && (c.instance_variable_get(:@sl_combat_event) || SL535.companion_name?(c.instance_variable_get(:@event).name)))
-                sprite.instance_variable_set(:@sl61_fg_owner,self)
-                m=SL535.monster_info(c.character_name)[1]
-                if sl61_group_for(sprite,c,m,false)>0
-                  z=sprite.z-1000
-                  z=-1499 if z< -1499
-                  z=-1 if z>=0
-                  sprite.z=z
-                end
-              end
-            CODE
+            a="    40.times do\n"+
+              "      sp=Sprite.new(@viewport2)\n"+
+              "      sp.zoom_x=2.0\n"+
+              "      sp.zoom_y=2.0\n"+
+              "      sp.visible=false\n"+
+              "      @sl_v241_pieces << sp\n"+
+              "    end\n"
+
+            b="    if @slti_floor==47\n"+
+              "      sl61_prepare\n"+
+              "    else\n"+
+              a.lines.map{|l|'  '+l}.join+
+              "    end\n"
+
+            s=one(s,a,b)
+
+            a="    player_tile=[$game_player.x,$game_player.y]\n"
+
+            i=s.index(a)
+
+            j=s.index(
+              '    left=[camx/1024,0].max',
+              i
             )
 
-            # Read the original GID only when position
-            # or visibility changes.
-            #
-            # Multiple characters behind one object share
-            # the same foreground group reference.
-            #
-            # Multiple groups sharing a chunk keep that
-            # chunk translucent until the last group leaves.
+            raise 'camera anchor' unless
+              i && j && s.scan(a).size==1
 
-            s=between(
-              s,
-              "  def sl_v241_show_piece(",
-              "  def sl_v241_refresh\n",
-              <<~'CODE'.lines.map{|l|'  '+l}.join
-              def sl61_group_for(sprite,c,match,dead)
-                old=@sl61_tracks[sprite]
-                x=c.x; y=c.y; name=c.character_name
-                hidden=c.transparent || dead || name.empty?
-
-                if old && old[0]==x && old[1]==y && old[2]==name && old[3]==hidden
-                  return old[4]
-                end
-
-                eligible=!hidden && !(match && (match[2]=='B' || match[2]=='D'))
-
-                gid=eligible ? SLNativeLayerV241.group_at(@sl_v241_gid_bitmap,x,y) : 0
-
-                gid=0 if gid>0 && !SLNativeLayerV241.box_for(gid,@slti_floor)
-
-                previous=old ? old[4] : 0
-
-                if previous!=gid
-                  sl61_group_ref(previous,-1) if previous>0
-                  sl61_group_ref(gid,1) if gid>0
-                end
-
-                @sl61_tracks[sprite]=[x,y,name,hidden,gid]
-
-                gid
-              end
-
-              def sl61_group_ref(gid,delta)
-                before=@sl61_groups[gid] || 0
-                after=before+delta
-
-                if after>0
-                  @sl61_groups[gid]=after
-                else
-                  @sl61_groups.delete(gid)
-                end
-
-                return if (before>0)==(after>0)
-
-                box=SLNativeLayerV241.box_for(gid,@slti_floor)
-
-                return unless box
-
-                left=[box[0]/512,0].max
-                top=[box[1]/512,0].max
-                right=[(box[2]-1)/512,@slti_cols-1].min
-                bottom=[(box[3]-1)/512,@slti_rows-1].min
-
-                return if left>right || top>bottom
-
-                change=after>0 ? 1 : -1
-
-                (top..bottom).each do |y|
-                  (left..right).each do |x|
-
-                    key=[x,y]
-
-                    next unless @sl_v241_fg_lookup[key]
-
-                    previous=@sl61_fade_chunks[key] || 0
-                    count=previous+change
-
-                    if count>0
-                      @sl61_fade_chunks[key]=count
-                    else
-                      @sl61_fade_chunks.delete(key)
-                    end
-
-                    next if (previous>0)==(count>0)
-
-                    sp=@sl_v241_upper[key]
-
-                    if sp
-                      alpha=count>0 ? SLNativeLayerV241::FADE_ALPHA : 255
-                      sp.opacity=alpha if sp.opacity!=alpha
-                    end
-
-                  end
-                end
-              end
-
+            b=<<~'CODE'.lines.map{|l|'    '+l}.join
+              if @slti_floor==47
+                key=[camx,camy,vw,vh]
+                return if @sl529_fg_ready==key && @sl61_dirty.empty?
+                sl61_flush unless @sl61_dirty.empty?
+                @sl529_fg_ready=nil
+                frame_key=key
+                box=nil
+              else
             CODE
-            )
 
-            # Camera updates remain on the original path.
-            # Actor movement does not force a complete
-            # foreground reconstruction.
+            s=s[0...i]+
+              b+
+              s[i...j].lines.map{|l|'  '+l}.join+
+              "    end\n"+
+              s[j..-1]
 
-            s=between(
+            s=one(
               s,
-              "    player_tile=[$game_player.x,$game_player.y]\n",
-              "    left=[camx/1024,0].max\n",
-              <<~'CODE'.lines.map{|l|'    '+l}.join
-              key=[camx,camy,vw,vh]
-              return if @sl529_fg_ready==key
-              @sl529_fg_ready=nil
-              frame_key=key
-            CODE
+              "      sp.visible=false unless active[key]\n",
+              "      unless active[key]\n"+
+              "        sp.visible=false\n"+
+              "        sl61_hide(key) if @slti_floor==47\n"+
+              "      end\n"
             )
 
             s=one(
               s,
-              "    piece_index=0\n",
-              ''
+              "      @sl_v241_upper_lru << target\n",
+              "      @sl_v241_upper_lru << target\n"+
+              "      sl61_register(target) if @slti_floor==47\n"
             )
 
-            # Apply opacity to the original whole Layer4 chunk.
-            # No src_rect subdivision.
+            a="      if box && r>l && b>t\n"
 
-            s=between(
+            b="      if @slti_floor==47\n"+
+              "        upper.visible=true\n"+
+              "        sl61_draw(key,upper)\n"+
+              "      elsif box && r>l && b>t\n"
+
+            s=one(s,a,b)
+
+            s=one(
               s,
-              "      l=box ? [box[0]-x*512,0].max : 0\n",
-              "    while @sl_v241_upper.length>12\n",
-              "      alpha=@sl61_fade_chunks[key] ? SLNativeLayerV241::FADE_ALPHA : 255\n"+
-              "      upper.opacity=alpha if upper.opacity!=alpha\n"+
-              "      upper.visible=true unless upper.visible\n"+
-              "    end\n"
+              "      sp=@sl_v241_upper.delete(victim)\n",
+              "      sl61_release(victim[1]*24+victim[0]) if @slti_floor==47\n"+
+              "      sp=@sl_v241_upper.delete(victim)\n"
             )
 
-            s
+            a="  def sl_v241_show_piece(bitmap,chunkx,chunky,rect,z,opacity,camx,camy,index)\n"
+
+            s=one(
+              s,
+              a,
+              File.read(runtime)+"\n"+a
+            )
+
+            data=JSON.generate(
+              meta['chunks']
+            ).gsub('null','nil')
+
+            index=JSON.generate(
+              meta['index']
+            )
+
+            s+
+              "\nmodule SL61\n"+
+              "  CHUNKS=#{data}\n"+
+              "  INDEX=#{index}\n"+
+              "end\n"
 
           end
 
-          changed=rows.each_index.select{
-            |i|rows[i]!=old[i]
-          }
-
-          raise "changed #{changed}" unless
-            changed==[28,97,135]
+          raise 'changed slots' unless
+            rows.each_index.select{
+              |i|rows[i]!=before[i]
+            }==[97,135]
 
           File.binwrite(
             path,
@@ -493,73 +2125,492 @@ jobs:
           raise 'roundtrip' unless
             Marshal.load(File.binread(path))==rows
 
-          puts 'PASS exactly three changed Ruby slots'
-          puts 'PASS 134 untouched Ruby slots'
-          puts 'PASS removed original 40 foreground pieces'
-          puts 'PASS original Layer4 sprites reused'
-          puts 'PASS original combat and animation timing retained'
+          puts 'PASS exact V5.36 script baseline'
+          puts 'PASS only Ruby slots 97 and 135 changed'
           RUBY
 
-          ruby -c "$w/fix61.rb"
+          cat > "$w/test_runtime.rb" <<'RUBY'
+          require 'zlib'
 
-          ruby "$w/fix61.rb" \
+          old,new=ARGV.map{
+            |p|Marshal.load(File.binread(p))
+          }
+
+          raise 'script slots' unless
+            old.each_index.select{
+              |i|old[i]!=new[i]
+            }==[97,135]
+
+          s=Zlib::Inflate.inflate(
+            new[135][2]
+          ).force_encoding(
+            'UTF-8'
+          ).gsub("\r\n","\n")
+
+          a=s.index('  def sl61_prepare')
+
+          b=s.index('  def sl_v241_show_piece',a)
+
+          raise 'runtime extraction' unless a && b
+
+          class Spriteset_Map
+          end
+
+          Spriteset_Map.class_eval(s[a...b])
+
+          module SL61
+
+            CHUNKS=[
+              [
+                [
+                  0,0,2,2,[1,2],
+                  [
+                    [0,0,0,-1,0,0],
+                    [0,2,0,0,4,0],
+                    [0,6,0,0,8,0],
+                    [0,10,0,0,12,0]
+                  ]
+                ]
+              ]
+            ]
+
+            INDEX=[
+              [],
+              [[0,0]],
+              [[0,0]]
+            ]
+
+          end
+
+          module SLNativeLayerV241
+
+            def self.group_at(b,x,y)
+
+              b.get(x,y)
+
+            end
+
+          end
+
+          class GID
+
+            attr_reader :reads
+
+            def initialize
+
+              @reads=0
+
+            end
+
+            def get(x,y)
+
+              @reads+=1
+
+              x
+
+            end
+
+          end
+
+          class Rect
+
+            def initialize(*a)
+            end
+
+          end
+
+          class Bitmap
+
+            attr_reader :writes
+
+            def initialize(*a)
+
+              @writes=0
+
+              @disposed=false
+
+            end
+
+            def clear_rect(*a)
+
+              @writes+=1
+
+            end
+
+            def blt(*a)
+
+              @writes+=1
+
+            end
+
+            def dispose
+
+              @disposed=true
+
+            end
+
+            def disposed?
+
+              @disposed
+
+            end
+
+          end
+
+          class Sprite
+
+            attr_accessor :bitmap,:x,:y,:zoom_x,:zoom_y,:z,:visible
+
+            def initialize(*a)
+
+              @x=@y=0
+
+            end
+
+            def dispose
+            end
+
+          end
+
+          Char=Struct.new(
+            :x,:y,:transparent,:character_name
+          )
+
+          s=Spriteset_Map.allocate
+
+          gid=GID.new
+
+          {
+            sl61_tracks:{},
+            sl61_counts:Hash.new(0),
+            sl61_dirty:{},
+            sl61_cache:{},
+            sl_v241_gid_bitmap:gid
+          }.each do |k,v|
+
+            s.instance_variable_set(
+              "@#{k}",v
+            )
+
+          end
+
+          a=Object.new
+          b=Object.new
+          c=Object.new
+
+          ra=[
+            Char.new(1,1,false,'a'),
+            nil,nil,nil,0
+          ]
+
+          rb=[
+            Char.new(1,1,false,'b'),
+            nil,nil,nil,0
+          ]
+
+          rc=[
+            Char.new(2,1,false,'c'),
+            nil,nil,nil,0
+          ]
+
+          sp=Sprite.new
+
+          sp.bitmap=Bitmap.new
+
+          s.sl61_track(a,ra)
+          s.sl61_track(b,rb)
+          s.sl61_track(c,rc)
+
+          s.sl61_flush
+
+          s.sl61_register([0,0])
+
+          s.sl61_draw([0,0],sp)
+
+          cache=s.instance_variable_get(
+            :@sl61_cache
+          )[0]
+
+          raise 'initial bits' unless
+            cache[2]==[3] && cache[0].visible
+
+          reads=gid.reads
+
+          writes=sp.bitmap.writes
+
+          over=cache[0].bitmap.writes
+
+          10000.times do
+
+            s.sl61_track(a,ra)
+            s.sl61_track(b,rb)
+            s.sl61_track(c,rc)
+
+            s.sl61_flush
+
+            s.sl61_draw([0,0],sp)
+
+          end
+
+          raise 'stationary regression' unless
+            gid.reads==reads &&
+            sp.bitmap.writes==writes &&
+            cache[0].bitmap.writes==over
+
+          ra[0].x=0
+
+          s.sl61_track(a,ra)
+
+          s.sl61_flush
+
+          s.sl61_draw([0,0],sp)
+
+          raise 'shared group' unless
+            cache[2]==[3]
+
+          rb[0].transparent=true
+
+          s.sl61_track(b,rb)
+
+          s.sl61_flush
+
+          s.sl61_draw([0,0],sp)
+
+          raise 'leave group' unless
+            cache[2]==[2]
+
+          rc[0].x=0
+
+          s.sl61_track(c,rc)
+
+          s.sl61_flush
+
+          s.sl61_draw([0,0],sp)
+
+          raise 'restore' unless
+            cache[2]==[0] &&
+            !cache[0].visible
+
+          s.sl61_dispose
+
+          raise 'release' unless
+            s.instance_variable_get(
+              :@sl61_cache
+            ).empty?
+
+          puts 'PASS shared and overlapping groups'
+          puts 'PASS 30000 stationary calls'
+          puts 'PASS no repeated GID reads'
+          puts 'PASS no repeated bitmap writes'
+          puts 'PASS original opacity restoration'
+          puts 'PASS atlas and overlay disposal'
+          RUBY
+
+          ruby -c "$w/runtime.rb"
+
+          ruby -c "$w/fix.rb"
+
+          ruby "$w/fix.rb" \
             site/knight/gameasync/Data/Scripts.rxdata \
-            "$w/source/ruby/manifest.json"
+            "$w/source/ruby/manifest.json" \
+            "$w/atlas/metadata.json" \
+            "$w/runtime.rb"
 
-      - name: Preload original bear attack images
+          ruby "$w/test_runtime.rb" \
+            "$w/source/ruby/original/Scripts.rxdata" \
+            site/knight/gameasync/Data/Scripts.rxdata
+
+      - name: Preinstall atlas in existing Map047 pack
         shell: bash
         run: |
           set -euo pipefail
 
           w=/tmp/sl61
 
-          cat > "$w/web61.py" <<'PYTHON'
-          import hashlib,json,sys
+          cat > "$w/webfix.py" <<'PYTHON'
           from pathlib import Path
+          import hashlib,json,re,struct,sys,shutil
 
-          site,src=map(Path,sys.argv[1:])
+          site,src,out=map(
+              Path,sys.argv[1:]
+          )
 
           old=json.loads(
               (src/'inventory/runtime-v536.json').read_text()
           )
 
-          sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-          md5=lambda p:hashlib.md5(p.read_bytes()).hexdigest()
+          meta=json.loads(
+              (out/'metadata.json').read_text()
+          )
+
+          sha=lambda p:hashlib.sha256(
+              p.read_bytes()
+          ).hexdigest()
+
+          md5=lambda b:hashlib.md5(
+              b
+          ).hexdigest()
 
           def one(s,a,b,n=1):
-              assert s.count(a)==n,(a[:100],s.count(a),n)
+
+              assert s.count(a)==n,(
+                  a[:100],s.count(a),n
+              )
+
               return s.replace(a,b)
 
+          def readpack(path):
+
+              raw=path.read_bytes()
+
+              n=struct.unpack_from(
+                  '<I',raw
+              )[0]
+
+              h=json.loads(
+                  raw[4:4+n]
+              )
+
+              body=raw[4+n:]
+
+              seen=set()
+
+              for row in h['files']:
+
+                  k,o,l=row[:3]
+
+                  assert k not in seen
+
+                  assert o>=0
+
+                  assert l>=8
+
+                  assert o+l<=len(body)
+
+                  seen.add(k)
+
+              return h,body,seen
+
           mp=site/'knight/gameasync/mapping.js'
+
           lp=site/'knight/js/sl-assets-v229r115.js'
+
           hp=site/'knight/index.html'
+
           root=site/'index.html'
 
-          for p in (mp,lp,hp,root):
+          pack=site/'knight/assets/map-047-v241.pack'
+
+          for p in (mp,lp,hp,root,pack):
 
               assert sha(p)==old[
                   p.relative_to(site).as_posix()
               ]
 
           original=src/'ruby/original/Scripts.rxdata'
+
           modified=site/'knight/gameasync/Data/Scripts.rxdata'
 
-          assert sha(original)==old[
-              'knight/gameasync/Data/Scripts.rxdata'
-          ]
+          s=mp.read_text('utf8')
 
           s=one(
-              mp.read_bytes(),
-              ('Data/Scripts.rxdata?h='+md5(original)).encode(),
-              ('Data/Scripts.rxdata?h='+md5(modified)).encode()
+              s,
+              'Data/Scripts.rxdata?h='+md5(
+                  original.read_bytes()
+              ),
+              'Data/Scripts.rxdata?h='+md5(
+                  modified.read_bytes()
+              )
           )
 
-          # All four existing bear attack sheets must match
-          # the confirmed V5.36 resource inventory.
+          h,body,keys=readpack(pack)
+
+          assert h['kind']=='map'
+
+          assert h['map_id']==47
+
+          oldrows=[
+              r[:] for r in h['files']
+          ]
+
+          oldbody=body
+
+          newbody=bytearray(body)
+
+          mappings=[]
+          added=[]
+
+          for name,w,height in meta['pngs']:
+
+              assert re.fullmatch(
+                  r'SLTI_47_FG61_C\d+_\d+_P\d+\.png',
+                  name
+              )
+
+              path='Graphics/Panoramas/'+name
+
+              key=path[:-4].lower()
+
+              p=site/'knight/gameasync'/path
+
+              raw=(out/name).read_bytes()
+
+              assert key not in keys
+
+              assert not p.exists()
+
+              assert raw[:8]==b'\x89PNG\r\n\x1a\n'
+
+              assert struct.unpack_from(
+                  '>II',raw,16
+              )==(w,height)
+
+              shutil.copyfile(
+                  out/name,p
+              )
+
+              mappings.append(
+                  json.dumps(
+                      [
+                          key,
+                          path+'?h='+md5(raw)
+                      ],
+                      ensure_ascii=False
+                  )
+              )
+
+              h['files'].append(
+                  [
+                      key,
+                      len(newbody),
+                      len(raw)
+                  ]
+              )
+
+              newbody.extend(raw)
+
+              keys.add(key)
+
+              added.append(
+                  p.relative_to(site).as_posix()
+              )
+
+          # Preserve the existing four directional
+          # bear attack images and preload them before
+          # entering Map047.
+
+          _,shared,sharedkeys=readpack(
+              site/'knight/assets/shared-v229r115.pack'
+          )
+
+          del shared
+
+          bear=[]
 
           for d in (2,4,6,8):
 
               key=f'graphics/animations/sl513_1642_attack_{d}'
+
               path=f'Graphics/Animations/SL513_1642_attack_{d}.png'
 
               p=site/'knight/gameasync'/path
@@ -568,16 +2619,60 @@ jobs:
                   p.relative_to(site).as_posix()
               ]
 
-              entry=(
-                  '['+json.dumps(key)+', '+
-                  json.dumps(path+'?h='+md5(p))+']'
-              ).encode()
+              raw=p.read_bytes()
 
-              assert s.count(entry)==1,key
+              assert json.dumps(
+                  [
+                      key,
+                      path+'?h='+md5(raw)
+                  ],
+                  ensure_ascii=False
+              ) in s
 
-          mp.write_bytes(s)
+              if key not in sharedkeys and key not in keys:
 
-          s=lp.read_text(encoding='utf-8')
+                  h['files'].append(
+                      [
+                          key,
+                          len(newbody),
+                          len(raw)
+                      ]
+                  )
+
+                  newbody.extend(raw)
+
+                  keys.add(key)
+
+              bear.append(key)
+
+          assert h['files'][:len(oldrows)]==oldrows
+
+          assert newbody[:len(oldbody)]==oldbody
+
+          head=json.dumps(
+              h,
+              ensure_ascii=False,
+              separators=(',',':')
+          ).encode()
+
+          pack.write_bytes(
+              struct.pack('<I',len(head))+
+              head+
+              newbody
+          )
+
+          s=one(
+              s,
+              '];\n\nvar mapping = {};',
+              ',\n'.join(mappings)+
+              ',\n];\n\nvar mapping = {};'
+          )
+
+          mp.write_text(
+              s,'utf8'
+          )
+
+          s=lp.read_text('utf8')
 
           s=one(
               s,
@@ -585,118 +2680,47 @@ jobs:
               "var version='V6.1';"
           )
 
-          # Reuse the existing V5.36 preloading implementation.
-          # Keep separate readiness keys for the level-up effect
-          # and the four bear attack sheets.
-
-          a="""  function prepareLevelUp(){
-              if(ready.levelup)return Promise.resolve(ready.levelup);
-              if(jobs.levelup)return jobs.levelup;
-
-              var keys=[
-                'graphics/animations/레벨업이펙트',
-                'audio/se/레벨업'
-              ];
-
-              jobs.levelup=Promise.allSettled(keys.map(function(key){"""
-
-          b="""  function prepareLevelUp(){
-              return prepareEffect('levelup',[
-                'graphics/animations/레벨업이펙트',
-                'audio/se/레벨업'
-              ]);
-            }
-            function prepareEffect(id,keys){
-              if(ready[id])return Promise.resolve(ready[id]);
-              if(jobs[id])return jobs[id];
-
-              jobs[id]=Promise.allSettled(keys.map(function(key){"""
-
-          # Normalize YAML heredoc indentation to the source JS.
-
-          a='\n'.join(
-              line[8:] if line.startswith('        ') else line
-              for line in a.split('\n')
+          s=one(
+              s,
+              'map-047-v241.pack?v=V5.32&h='+
+              old[pack.relative_to(site).as_posix()][:16],
+              'map-047-v241.pack?v=V6.1&h='+
+              sha(pack)[:16]
           )
 
-          b='\n'.join(
-              line[8:] if line.startswith('        ') else line
-              for line in b.split('\n')
-          )
+          a='if(mid===47&&!map47FilesReady){'
+
+          b=a+
+              json.dumps(
+                  bear,separators=(',',':')
+              )+
+              '.forEach(function(k){if(map47Keys.indexOf(k)<0)map47Keys.push(k);});'
 
           s=one(s,a,b)
 
-          a=s.index(
-              '  function prepareEffect(id,keys){'
+          lp.write_text(
+              s,'utf8'
           )
-
-          b=s.index(
-              '  function prepareMap(mid){',a
-          )
-
-          f=s[a:b]
-
-          f=one(
-              f,
-              'ready.levelup=keys.length;',
-              'ready[id]=keys.length;'
-          )
-
-          f=one(
-              f,
-              'return ready.levelup;',
-              'return ready[id];'
-          )
-
-          f=one(
-              f,
-              'delete jobs.levelup;',
-              'delete jobs[id];'
-          )
-
-          f=one(
-              f,
-              'return jobs.levelup;',
-              'return jobs[id];'
-          )
-
-          s=s[:a]+f+s[b:]
-
-          a='      return prepareLevelUp().then(function(){return result;});'
-
-          b='\n'.join([
-              '      return prepareLevelUp().then(function(){',
-              "        if(mid===47)return prepareEffect('bear1642',[",
-              "          'graphics/animations/sl513_1642_attack_2',",
-              "          'graphics/animations/sl513_1642_attack_4',",
-              "          'graphics/animations/sl513_1642_attack_6',",
-              "          'graphics/animations/sl513_1642_attack_8'",
-              '        ]);',
-              '      }).then(function(){return result;});'
-          ])
-
-          s=one(s,a,b)
-
-          lp.write_text(s,encoding='utf-8')
 
           html=hp.read_bytes()
 
-          for p,oldver,newver in [
+          for p,v1,v2 in [
               (mp,'v5.36','v6.1'),
               (lp,'V5.36','V6.1')
           ]:
 
               rel=p.relative_to(site).as_posix()
+
               url=rel.removeprefix('knight/')
 
               html=one(
                   html,
                   (
-                      url+'?v='+oldver+
+                      url+'?v='+v1+
                       '&h='+old[rel][:16]
                   ).encode(),
                   (
-                      url+'?v='+newver+
+                      url+'?v='+v2+
                       '&h='+sha(p)[:16]
                   ).encode()
               )
@@ -718,491 +2742,28 @@ jobs:
               )
           )
 
-          print('PASS four original bear attack PNG files')
-          print('PASS existing preload implementation reused')
-          print('PASS original level-up resources retained')
-          print('PASS V6.1 version references')
+          (out/'added.json').write_text(
+              json.dumps(added)
+          )
+
+          print('PASS all original pack entries and bytes')
+          print('PASS original Map047 preloader reused')
+          print('PASS immutable foreground atlas files',len(added))
+          print('PASS four original bear attack assets')
           PYTHON
 
-          python3 "$w/web61.py" \
-            site "$w/source"
+          python3 "$w/webfix.py" \
+            site \
+            "$w/source" \
+            "$w/atlas"
+
+          node --check \
+            site/knight/gameasync/mapping.js
 
           node --check \
             site/knight/js/sl-assets-v229r115.js
 
-      - name: Verify all foreground groups and runtime cost
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          w=/tmp/sl61
-
-          cat > "$w/test61.rb" <<'RUBY'
-          require 'zlib'
-
-          old,new=ARGV.map{
-            |p|Marshal.load(File.binread(p))
-          }
-
-          raise 'script count' unless
-            old.size==137 && new.size==137
-
-          raise 'changed slots' unless
-            old.each_index.select{
-              |i|old[i]!=new[i]
-            }==[28,97,135]
-
-          src=Zlib::Inflate.inflate(
-            new[135][2]
-          ).force_encoding('UTF-8')
-
-          raise 'piece pool still present' if
-            src.include?('sl_v241_show_piece') ||
-            src.include?('@sl_v241_pieces')
-
-          layer=src[
-            /^module SLNativeLayerV241\n.*?^end$/m
-          ]
-
-          raise 'module extraction' unless layer
-
-          eval(layer)
-
-          klass=src[
-            /^class Spriteset_Map\n\n\n  def sl_v241_prepare\n.*?^end$/m
-          ]
-
-          raise 'class extraction' unless klass
-
-          eval(klass)
-
-          class FakeLayer
-
-            attr_reader :opacity,:writes
-
-            def initialize
-              @opacity=255
-              @writes=0
-            end
-
-            def opacity=(v)
-              @opacity=v
-              @writes+=1
-            end
-
-          end
-
-          class GID
-
-            attr_accessor :values
-            attr_reader :reads
-
-            def initialize
-              @values={}
-              @reads=0
-            end
-
-            def width
-              4096
-            end
-
-            def height
-              4096
-            end
-
-            def get_pixel(x,y)
-              @reads+=1
-              n=@values[[x,y]]||0
-              Struct.new(:red,:green).new(n%256,n/256)
-            end
-
-          end
-
-          Char=Struct.new(
-            :x,
-            :y,
-            :character_name,
-            :transparent
-          )
-
-          count=0
-
-          [47,48,49,50].zip(
-            [24,48,50,24],
-            [12,24,24,13]
-          ).each do |mid,cols,rows|
-
-            suffix=mid==47 ? '' : "_#{mid}"
-
-            ids=SLNativeLayerV241.const_get(
-              'GROUP_BOUNDS'+suffix
-            ).size/16
-
-            keys=SLNativeLayerV241.const_get(
-              'FOREGROUND_KEYS'+suffix
-            )
-
-            s=Spriteset_Map.allocate
-
-            lookup=keys.to_h{
-              |k|[k,true]
-            }
-
-            upper=keys.to_h{
-              |k|[k,FakeLayer.new]
-            }
-
-            groups={}
-            chunks={}
-            tracks={}
-            gidmap=GID.new
-
-            {
-              slti_floor:mid,
-              slti_cols:cols,
-              slti_rows:rows,
-              sl_v241_fg_lookup:lookup,
-              sl_v241_upper:upper,
-              sl_v241_gid_bitmap:gidmap,
-              sl61_groups:groups,
-              sl61_fade_chunks:chunks,
-              sl61_tracks:tracks
-            }.each do |k,v|
-
-              s.instance_variable_set(
-                "@#{k}",v
-              )
-
-            end
-
-            all={}
-
-            # Full scan of every original foreground group.
-
-            (1...ids).each do |g|
-
-              b=SLNativeLayerV241.box_for(g,mid)
-
-              next unless b &&
-                b[2]>b[0] &&
-                b[3]>b[1]
-
-              expected=keys.select do |x,y|
-
-                b[0]<512*(x+1) &&
-                b[2]>512*x &&
-                b[1]<512*(y+1) &&
-                b[3]>512*y
-
-              end
-
-              next if expected.empty?
-
-              all[g]=expected
-
-              s.sl61_group_ref(g,1)
-
-              raise "fade #{mid}:#{g}" unless
-                chunks.keys.sort==expected.sort &&
-                expected.all?{
-                  |k|upper[k].opacity==135
-                }
-
-              s.sl61_group_ref(g,1)
-              s.sl61_group_ref(g,-1)
-
-              raise 'shared group' unless
-                chunks.keys.sort==expected.sort
-
-              s.sl61_group_ref(g,-1)
-
-              raise 'group release' unless
-                chunks.empty? &&
-                groups.empty? &&
-                expected.all?{
-                  |k|upper[k].opacity==255
-                }
-
-              count+=1
-
-            end
-
-            g,expected=all.first
-
-            raise 'empty map' unless g
-
-            gidmap.values[[1,1]]=g
-
-            a=Char.new(
-              1,1,
-              'SL513_1642_L_8_5_41',
-              false
-            )
-
-            b=Char.new(
-              1,1,
-              'knight_men',
-              false
-            )
-
-            c=Object.new
-            d=Object.new
-
-            match=a.character_name.match(
-              /\ASL513_(\d+)_([LHDB])_/
-            )
-
-            raise 'enter' unless
-              s.sl61_group_for(c,a,match,false)==g
-
-            raise 'second entry' unless
-              s.sl61_group_for(d,b,nil,false)==g
-
-            reads=gidmap.reads
-
-            writes=expected.sum{
-              |k|upper[k].writes
-            }
-
-            10000.times do
-
-              s.sl61_group_for(c,a,match,false)
-              s.sl61_group_for(d,b,nil,false)
-
-            end
-
-            raise 'stationary reads' unless
-              gidmap.reads==reads
-
-            raise 'stationary writes' unless
-              expected.sum{
-                |k|upper[k].writes
-              }==writes
-
-            a.character_name='SL513_1642_D_1_0_41'
-
-            m=a.character_name.match(
-              /\ASL513_(\d+)_([LHDB])_/
-            )
-
-            raise 'corpse group' unless
-              s.sl61_group_for(c,a,m,true)==0
-
-            raise 'second occupant still faded' unless
-              expected.all?{
-                |k|upper[k].opacity==135
-              }
-
-            b.transparent=true
-
-            raise 'hidden release' unless
-              s.sl61_group_for(d,b,nil,false)==0 &&
-              chunks.empty? &&
-              groups.empty?
-
-            raise 'restored opacity' unless
-              expected.all?{
-                |k|upper[k].opacity==255
-              }
-
-            b.transparent=false
-            b.x=2
-
-            raise 'no gid' unless
-              s.sl61_group_for(d,b,nil,false)==0
-
-            pair=all.keys.combination(2).find{
-              |x,y|!(all[x]&all[y]).empty?
-            }
-
-            if pair
-
-              x,y=pair
-              both=all[x]&all[y]
-
-              s.sl61_group_ref(x,1)
-              s.sl61_group_ref(y,1)
-              s.sl61_group_ref(x,-1)
-
-              raise 'overlap restored early' unless
-                both.all?{
-                  |k|upper[k].opacity==135
-                }
-
-              s.sl61_group_ref(y,-1)
-
-              raise 'overlap leak' unless
-                chunks.empty? &&
-                groups.empty?
-
-            end
-
-          end
-
-          raise "foreground group count #{count}" unless
-            count==32878
-
-          puts "PASS #{count} original foreground groups"
-          puts 'PASS maps 47,48,49,50'
-          puts 'PASS shared and overlapping groups'
-          puts 'PASS death and visibility transitions'
-          puts 'PASS 80000 stationary calls'
-          puts 'PASS zero repeated bitmap reads'
-          puts 'PASS zero repeated opacity writes'
-          RUBY
-
-          ruby "$w/test61.rb" \
-            "$w/source/ruby/original/Scripts.rxdata" \
-            site/knight/gameasync/Data/Scripts.rxdata
-
-      - name: Verify existing preload and bear cache
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          w=/tmp/sl61
-
-          cat > "$w/test61.js" <<'JS'
-          const fs=require('fs');
-          const vm=require('vm');
-          const assert=require('assert');
-
-          const s=fs.readFileSync(
-            process.argv[2],'utf8'
-          );
-
-          const a=s.indexOf(
-            '  function prepareLevelUp(){'
-          );
-
-          const b=s.indexOf(
-            '  function prepareMap(mid){',a
-          );
-
-          assert(a>=0&&b>a);
-
-          const level=[
-            'graphics/animations/레벨업이펙트',
-            'audio/se/레벨업'
-          ];
-
-          const bear=[2,4,6,8].map(
-            d=>'graphics/animations/sl513_1642_attack_'+d
-          );
-
-          const mapping={};
-          const staged={};
-
-          for(const k of level.concat(bear))
-            mapping[k]=k+'.png?h=x';
-
-          staged[bear[0]+'.png']=
-            new Uint8Array([1,2,3]);
-
-          let installs=0;
-          let fetches=0;
-          let fail=true;
-
-          const c={
-            ready:{},
-            jobs:{},
-            window:{
-              fileAsyncCache:{}
-            },
-            mapping,
-            staged,
-            Promise,
-            Uint8Array,
-
-            nativeAssetGet:(u,n,cb)=>{
-
-              fetches++;
-
-              cb(
-                fail&&u.includes('attack_8') ?
-                null :
-                new Uint8Array([1,2,3])
-              );
-
-            },
-
-            FS:{
-              createPreloadedFile:(
-                dir,name,bytes,r,w,ok
-              )=>{
-
-                installs++;
-                ok();
-
-              }
-            }
-          };
-
-          vm.createContext(c);
-
-          vm.runInContext(
-            s.slice(a,b),c
-          );
-
-          (async()=>{
-
-            assert.equal(
-              await c.prepareLevelUp(),2
-            );
-
-            assert.equal(installs,2);
-
-            const first=c.prepareEffect(
-              'bear1642',bear
-            );
-
-            assert.strictEqual(
-              first,
-              c.prepareEffect('bear1642',bear)
-            );
-
-            await assert.rejects(first);
-
-            assert.equal(installs,5);
-            assert.equal(fetches,5);
-
-            fail=false;
-
-            assert.equal(
-              await c.prepareEffect('bear1642',bear),
-              4
-            );
-
-            assert.equal(
-              await c.prepareEffect('bear1642',bear),
-              4
-            );
-
-            assert.equal(
-              await c.prepareLevelUp(),
-              2
-            );
-
-            assert.equal(installs,6);
-            assert.equal(fetches,6);
-
-            console.log('PASS existing level-up cache');
-            console.log('PASS bear staged asset reuse');
-            console.log('PASS bear resource retry');
-            console.log('PASS no duplicate resource installation');
-
-          })().catch(e=>{
-
-            console.error(e);
-            process.exit(1);
-
-          });
-          JS
-
-          node "$w/test61.js" \
-            site/knight/js/sl-assets-v229r115.js
-
-      - name: Rebuild and verify complete runtime
+      - name: Rebuild and verify every runtime and source file
         shell: bash
         run: |
           set -euo pipefail
@@ -1219,7 +2780,9 @@ jobs:
             "$org"
 
           python3 "$src/tools/web.py" \
-            organize site "$org"
+            organize \
+            site \
+            "$org"
 
           ruby "$src/tools/organize.rb" \
             rebuild \
@@ -1227,33 +2790,42 @@ jobs:
             "$reb/knight/gameasync/Data"
 
           python3 "$src/tools/web.py" \
-            rebuild "$org" "$reb"
+            rebuild \
+            "$org" \
+            "$reb"
 
           python3 - <<'PYTHON'
           import hashlib,json
           from pathlib import Path
 
           w=Path('/tmp/sl61')
+
           src=w/'source'
           org=w/'organized'
           site=Path('site')
           reb=w/'rebuilt'
 
           def sha(p):
+
               with p.open('rb') as f:
+
                   return hashlib.file_digest(
                       f,'sha256'
                   ).hexdigest()
 
-          def snap(root):
+          def snap(p):
+
               return {
-                  p.relative_to(root).as_posix():sha(p)
-                  for p in root.rglob('*')
-                  if p.is_file()
+                  f.relative_to(p).as_posix():sha(f)
+                  for f in p.rglob('*')
+                  if f.is_file()
               }
 
           def load(p):
-              return json.loads(p.read_text())
+
+              return json.loads(
+                  p.read_text()
+              )
 
           old=load(
               src/'inventory/runtime-v536.json'
@@ -1261,8 +2833,23 @@ jobs:
 
           new=snap(site)
 
-          assert set(old)==set(new)
-          assert len(new)==6553
+          added=set(
+              load(w/'atlas/added.json')
+          )
+
+          assert added
+
+          assert all(
+              k.startswith(
+                  'knight/gameasync/Graphics/Panoramas/SLTI_47_FG61_'
+              )
+              and k.endswith('.png')
+              for k in added
+          )
+
+          assert set(new)==set(old)|added
+
+          assert not set(old)&added
 
           changed={
               k for k in old
@@ -1274,7 +2861,8 @@ jobs:
               'knight/index.html',
               'knight/js/sl-assets-v229r115.js',
               'knight/gameasync/mapping.js',
-              'knight/gameasync/Data/Scripts.rxdata'
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/assets/map-047-v241.pack'
           },changed
 
           oldr=load(
@@ -1291,19 +2879,16 @@ jobs:
               a['slot']
               for a,b in zip(oldr,newr)
               if a['sha256']!=b['sha256']
-          ]==[28,97,135]
+          ]==[97,135]
 
-          for a,b in zip(oldr,newr):
-
-              assert (
-                  a['slot'],
-                  a['id'],
-                  a['name']
+          assert all(
+              (
+                  a['slot'],a['id'],a['name']
               )==(
-                  b['slot'],
-                  b['id'],
-                  b['name']
+                  b['slot'],b['id'],b['name']
               )
+              for a,b in zip(oldr,newr)
+          )
 
           olddata=load(
               src/'data/manifest.json'
@@ -1314,6 +2899,7 @@ jobs:
           )
 
           assert olddata==newdata
+
           assert len(newdata)==117
 
           assert sum(
@@ -1336,6 +2922,7 @@ jobs:
           rebuilt=snap(reb)
 
           assert set(rebuilt)==expected
+
           assert len(rebuilt)==138
 
           assert all(
@@ -1343,23 +2930,30 @@ jobs:
               for k,h in rebuilt.items()
           )
 
-          packs=[
-              k for k in old
-              if k.startswith('knight/assets/')
-              and k.endswith('.pack')
-          ]
-
-          assert len(packs)==50
-
-          assert all(
-              old[k]==new[k]
-              for k in packs
-          )
-
           assert snap(
               src/'library'
           )==load(
               w/'library.json'
+          )
+
+          meta=load(
+              w/'atlas/metadata.json'
+          )
+
+          report=meta['report']
+
+          report.update(
+              version='V6.1',
+              baseline_run=47959676241,
+              baseline_commit='f99fbcb707674338913bb6a5fca8dfd7c6fcb67f',
+              changed_runtime_files=sorted(changed),
+              added_map047_atlas_files=sorted(added),
+              changed_ruby_slots=[97,135],
+              native_data_unchanged=True,
+              other_maps_unchanged=True,
+              actual_gameplay_verified=False,
+              actual_fps_measured=False,
+              shadow_semantics_visually_verified=False
           )
 
           (src/'inventory/runtime-v61.json').write_text(
@@ -1373,59 +2967,22 @@ jobs:
 
           (src/'inventory/verification-v61.json').write_text(
               json.dumps(
-                  {
-                      'version':'V6.1',
-                      'baseline_run':47959676241,
-                      'baseline_commit':
-                          'f99fbcb707674338913bb6a5fca8dfd7c6fcb67f',
-                      'changed_runtime_files':sorted(changed),
-                      'changed_ruby_slots':[28,97,135],
-                      'runtime_file_count':6553,
-                      'native_data_count':117,
-                      'embedded_script_fields':20743,
-                      'foreground_groups_verified':32878,
-                      'foreground_piece_pool_removed':40,
-                      'foreground_layer_opacity':135,
-                      'foreground_layer_direct_opacity':True,
-                      'foreground_chunk_pixels':512,
-                      'character_opacity_changed':False,
-                      'player_foreground_tracking':True,
-                      'companion_foreground_tracking':True,
-                      'monster_foreground_tracking':True,
-                      'stationary_test_calls':80000,
-                      'stationary_bitmap_reads':0,
-                      'stationary_opacity_writes':0,
-                      'bear_spr_id':1642,
-                      'bear_animation_ids':[1092,1093,1094,1095],
-                      'bear_original_attack_frames':11,
-                      'bear_original_animation_timing_preserved':True,
-                      'bear_preloaded_attack_sheets':4,
-                      'new_per_frame_loop':False,
-                      'new_foreground_bitmaps':False,
-                      'new_foreground_sprite_pool':False,
-                      'resource_packs_changed':False,
-                      'combat_rules_changed':False,
-                      'levelup_rules_changed':False,
-                      'baked_shadow_separation_verified':False,
-                      'actual_gameplay_verified':False,
-                      'actual_fps_measured':False
-                  },
+                  report,
+                  ensure_ascii=False,
                   indent=2
               )
           )
 
-          print('PASS all 6553 runtime files')
-          print('PASS exactly five authorized file changes')
-          print('PASS all 137 Ruby records')
-          print('PASS 134 untouched Ruby records')
-          print('PASS all 117 original native records')
-          print('PASS all 20743 original embedded fields')
-          print('PASS all 138 reconstructed source files')
-          print('PASS all 50 original resource packs')
-          print('PASS original bear attack data')
-          print('PASS original level-up data')
+          print('PASS all 6553 original runtime files')
+          print('PASS exactly six authorized file changes')
+          print('PASS Map047-only atlas additions')
+          print('PASS 135 unchanged Ruby records')
+          print('PASS 117 unchanged native data records')
+          print('PASS 20743 unchanged embedded fields')
+          print('PASS all other map resources and packs')
+          print('PASS 138 reconstructed source files')
           print('PASS original monster library')
-          print('Actual gameplay and FPS remain unverified')
+          print('Actual gameplay, FPS and visual shadow semantics remain unverified')
           PYTHON
 
       - name: Package complete V6.1 source
@@ -1450,17 +3007,20 @@ jobs:
             "$org/web" \
             "$src/"
 
-          cp "$w/fix61.rb" \
-            "$src/tools/fix61.rb"
+          for f in \
+            build47.py \
+            runtime.rb \
+            fix.rb \
+            webfix.py \
+            test_build.py \
+            test_runtime.rb; do
 
-          cp "$w/web61.py" \
-            "$src/tools/webfix61.py"
+            cp "$w/$f" "$src/tools/v61-$f"
 
-          cp "$w/test61.rb" \
-            "$src/tools/test61.rb"
+          done
 
-          cp "$w/test61.js" \
-            "$src/tools/test61-preload.js"
+          cp "$w/atlas/metadata.json" \
+            "$src/inventory/map047-foreground-v61.json"
 
           tar -czf "$pkg/source-ruby.tar.gz" \
             -C "$src" \
