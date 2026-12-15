@@ -20,1387 +20,1716 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-
     env:
       LC_ALL: C.UTF-8
       PYTHONUNBUFFERED: "1"
       GH_TOKEN: ${{ github.token }}
-
     steps:
       - name: Restore exact V6.15 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 49435657065
+          run-id: 49463385027
           name: github-pages
           github-token: ${{ github.token }}
-          path: /tmp/sl615fix/base-pages
+          path: /tmp/sl615common/base-pages
 
-      - name: Restore V6.15 classified source
+      - name: Restore exact classified source
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 49435657065
+          run-id: 49463385027
           pattern: sl615-source-*
           merge-multiple: true
           github-token: ${{ github.token }}
-          path: /tmp/sl615fix/baseline
+          path: /tmp/sl615common/baseline
 
-      - name: Verify exact V6.15 baseline
+      - name: Restore original shared animation records
+        uses: actions/download-artifact@v4
+        with:
+          repository: gowellsik-hue/Game
+          run-id: 49304483573
+          name: sl613-source-data
+          github-token: ${{ github.token }}
+          path: /tmp/sl615common/prior-archive
+
+      - name: Verify baseline and build common monster assets
         shell: bash
         run: |
           set -euo pipefail
+          w=/tmp/sl615common
 
-          w=/tmp/sl615fix
-
-          mkdir -p \
-            "$w/site" \
-            "$w/source" \
-            "$w/baseline-runtime/knight/gameasync/Data" \
-            "$w/reorg" \
-            "$w/diagnostics" \
-            "$w/packages"
+          mkdir -p "$w/site" "$w/source" "$w/prior" \
+            "$w/archives" "$w/diagnostics" "$w/packages" \
+            "$w/baseline-runtime/knight/gameasync/Data"
 
           tar -xf "$w/base-pages/artifact.tar" -C "$w/site"
 
-          (
-            cd "$w/baseline"
-            sha256sum -c SHA256SUMS.txt
-          )
+          (cd "$w/baseline" && sha256sum -c SHA256SUMS.txt)
 
           for n in ruby data web index library; do
             tar -xzf "$w/baseline/source-$n.tar.gz" -C "$w/source"
           done
 
+          tar -xzf "$w/prior-archive/source-data.tar.gz" -C "$w/prior"
+
           ruby "$w/source/tools/organize.rb" rebuild \
-            "$w/source" \
-            "$w/baseline-runtime/knight/gameasync/Data"
+            "$w/source" "$w/baseline-runtime/knight/gameasync/Data"
 
           python3 "$w/source/tools/web.py" rebuild \
-            "$w/source" \
-            "$w/baseline-runtime"
+            "$w/source" "$w/baseline-runtime"
 
-          python3 - "$w" <<'PY_VERIFY'
+          cat > "$w/verify.py" <<'PY_VERIFY'
           from pathlib import Path
-          import hashlib,json,sys
+          import sys,hashlib,json
 
           w=Path(sys.argv[1])
+          mode=sys.argv[2]
           site=w/'site'
+          s=w/'source'
 
           def sha(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(f,'sha256').hexdigest()
+           with p.open('rb') as f:
+            return hashlib.file_digest(f,'sha256').hexdigest()
 
-          base=json.loads(
-              (w/'source/inventory/runtime-v615.json').read_text()
-          )
+          base=json.loads((s/'inventory/runtime-v615.json').read_text())
 
           actual={
-              p.relative_to(site).as_posix():sha(p)
-              for p in site.rglob('*')
-              if p.is_file()
+           p.relative_to(site).as_posix():sha(p)
+           for p in site.rglob('*') if p.is_file()
           }
 
-          assert actual==base
-          assert len(base)==6836
+          assert actual==base and len(base)==6836
 
-          rebuilt=w/'baseline-runtime'
-
-          files=[
-              p for p in rebuilt.rglob('*')
-              if p.is_file()
-          ]
+          root=w/('baseline-runtime' if mode=='base' else 'verify')
+          files=[p for p in root.rglob('*') if p.is_file()]
 
           assert len(files)==140
 
           for p in files:
-              k=p.relative_to(rebuilt).as_posix()
-              assert sha(p)==base[k]==sha(site/k)
+           k=p.relative_to(root).as_posix()
+           assert sha(p)==base[k]==sha(site/k),k
 
-          print('PASS exact deployed V6.15')
-          print('PASS all 6836 runtime files')
-          print('PASS all 140 classified runtime files')
+          if mode=='final':
+           old=json.loads(
+            (s/'inventory/runtime-v615-before-common-791.json').read_text()
+           )
+           report=json.loads((w/'report.json').read_text())
+
+           assert set(old)==set(base)
+           assert {k for k in old if old[k]!=base[k]}==set(report['changed_files'])
+           assert report['full_runtime_verified']
+
+           assert all(
+            old[k]==base[k]
+            for k in old
+            if '/Audio/' in k or ('/Data/' in k and 'Map' in k)
+           )
+
+           assert len([
+            k for k in report['changed_files'] if '/Graphics/' in k
+           ])==352
+
+          print('PASS',mode,6836,140)
           PY_VERIFY
 
-      - name: Restore original monster origins and correct death refresh
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          w=/tmp/sl615fix
-
-          cat > "$w/patch.rb" <<'RUBY_PATCH'
+          cat > "$w/native.rb" <<'RUBY_NATIVE'
           # encoding: UTF-8
-
           require 'json'
           require 'zlib'
           require 'digest'
           require 'set'
 
-          w=ARGV.fetch(0)
-          source=w+'/source'
-          root=w+'/site/knight/gameasync/Data'
+          w,site,mode=ARGV
+          src=w+'/source'
+          root=site+'/knight/gameasync/Data'
+          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
-          base=JSON.parse(
-            File.read(source+'/inventory/runtime-v615.json')
-          )
-
-          eval(
-            File.read(source+'/tools/organize.rb').split('def ck(')[0]
-          )
+          eval(File.read(src+'/tools/organize.rb').split('def ck(')[0])
 
           RPG.const_set(:Animation,Class.new)
           RPG::Animation.const_set(:Frame,Class.new)
           RPG::Animation.const_set(:Timing,Class.new)
 
-          def ck(x,msg)
-            raise msg.to_s unless x
+          def ck(x,m)
+           raise m.to_s unless x
           end
 
           def v(o,k)
-            o.instance_variable_get('@'+k.to_s)
+           o.instance_variable_get('@'+k.to_s)
           end
 
-          def one(s,a,b)
-            if s.include?("\r\n")
-              a=a.gsub("\n","\r\n")
-              b=b.gsub("\n","\r\n")
-            end
-
-            ck(
-              s.scan(a).size==1,
-              "anchor #{a[0,120].inspect}"
-            )
-
-            s.sub(a){b}
+          def put(o,k,x)
+           o.instance_variable_set('@'+k.to_s,x)
           end
 
           def table(s,n)
-            eval(
-              s.lines.find{|l|
-                l.start_with?('  '+n+'=')
-              }.split('=',2)[1]
-            )
+           eval(s.lines.find{|l|l.start_with?('  '+n+'=')}.split('=',2)[1])
           end
 
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+          def one(s,a,b)
+           ck(s.scan(a).size==1,"anchor #{a[0,100]}")
+           s.sub(a){b}
+          end
+
+          def rep(s,pat,b)
+           ck(s.scan(pat).size==1,"pattern #{pat}")
+           s.sub(pat){b}
+          end
+
+          base=JSON.parse(File.read(src+'/inventory/runtime-v615.json'))
 
           read=->(n){
-            f=n+'.rxdata'
-            raw=File.binread(root+'/'+f)
-
-            ck(
-              Digest::SHA256.hexdigest(raw)==
-                base.fetch('knight/gameasync/Data/'+f),
-              f
-            )
-
-            Marshal.load(raw)
+           raw=File.binread(root+'/'+n+'.rxdata')
+           ck(
+            Digest::SHA256.hexdigest(raw)==base['knight/gameasync/Data/'+n+'.rxdata'],
+            n
+           )
+           Marshal.load(raw)
           }
 
           rows=read.call('Scripts')
 
-          old=rows.map{|r|Marshal.dump(r)}
-
-          s=rows.map{|r|
-            Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')
+          raws=rows.map{|r|
+           Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')
           }
 
+          s=raws.map{|x|x.gsub("\r\n","\n")}
           original=s.dup
 
-          anim=read.call(pre+'Animations')
-          old_anim=anim.map{|x|Marshal.dump(x)}
+          align=table(s[26],'MONSTER_ALIGNMENT')
+          reaction=table(s[26],'MONSTER_REACTION')
+          centers=table(s[26],'SL613_BODY_X')
+
+          m=read.call(pre+'Map047')
+          an=read.call(pre+'Animations')
+          ev=v(m,:events)
+
+          e=ev.select{|i,o|i>=16}.map{|i,o|
+           [
+            i,
+            v(o,:name).dup.force_encoding('UTF-8'),
+            v(o,:pages).map{|p|
+             v(v(p,:graphic),:character_name).dup.force_encoding('UTF-8')
+            }
+           ]
+          }
+
+          anim=an.compact.select{|o|
+           v(o,:animation_name).match?(/\ASL(?:513|613)_\d+_attack_[2468]\z/i)
+          }.map{|o|
+           {
+            id:v(o,:id),
+            name:v(o,:animation_name),
+            frames:v(o,:frames).map{|f|
+             {
+              n:v(f,:cell_max),
+              data:v(v(f,:cell_data),:raw)[20..-1].unpack('s<*')
+             }
+            },
+            position:v(o,:position)
+           }
+          }
+
+          ck(e.size==42 && align.size==40 && anim.size==160,'scope')
+
+          ck(
+           e.flat_map{|x|x[2]}.map{|n|
+            n[/\ASL513_(\d+)_/,1].to_i
+           }.uniq.sort==align.keys.sort,
+           'map identities'
+          )
+
+          if mode=='export'
+           File.write(
+            w+'/native.json',
+            JSON.generate({
+             align:align,
+             reaction:reaction,
+             centers:centers,
+             events:e,
+             anim:anim
+            })
+           )
+           exit
+          end
+
+          p=JSON.parse(File.read(w+'/art-plan.json'))
+          g=p['geometry'].transform_keys(&:to_i)
+
+          ck(g.keys.sort==align.keys.sort,'geometry')
+          ck(centers.size==36,'old offsets')
+
+          ck(
+           centers.all?{|a,r|
+            r[3]==(0...reaction[a][4].size).to_a &&
+             r[4]==reaction[a][4]
+           },
+           'original death timing'
+          )
+
+          # Verify every shared animation against its original frame list.
+
+          raw_prior=File.binread(
+           w+'/prior/data/records/graphics/'+pre+'Animations.rxdata'
+          )
+
+          ck(
+           Digest::SHA256.hexdigest(raw_prior)==
+            'fc5b56eb6de56b83aa18ed18528ea7aba0929eb88e4ccf801a8b237e01d328ba',
+           'prior checksum'
+          )
+
+          prior=Marshal.load(raw_prior)
+          groups=anim.group_by{|a|a[:name].downcase}
+
+          ck(groups.size==152,'shared names')
+
+          groups.each_value{|a|
+           ck(
+            a.map{|x|Marshal.dump(v(prior[x[:id]],:frames))}.uniq.size==1,
+            'shared original frame sequence'
+           ) if a.size>1
+          }
+
+          oldan=an.map{|o|Marshal.dump(o)}
+          before=after=frames=0
+
+          p['attack'].each do |id,fs|
+           id=id.to_i
+           o=an[id]
+           old=Marshal.load(oldan[id])
+           ff=v(o,:frames)
+
+           ck(ff.size==fs.size,'frame count')
+
+           ff.zip(fs).each do |f,cells|
+            before+=v(f,:cell_max)
+            after+=cells.size
+            frames+=1
+
+            ck(cells.size==1,'one whole body per frame')
+
+            put(f,:cell_max,cells.size)
+
+            put(
+             f,:cell_data,
+             Table._load(
+              [2,cells.size,8,1,cells.size*8].pack('L<*')+
+              cells.transpose.flatten.pack('s<*')
+             )
+            )
+           end
+
+           ck(
+            o.instance_variables.reject{|k|k==:@frames}.all?{|k|
+             Marshal.dump(o.instance_variable_get(k))==
+             Marshal.dump(old.instance_variable_get(k))
+            },
+            'timings preserved'
+           )
+          end
+
+          ck([before,after,frames]==[9765,4496,4496],'attack counts')
+
+          ck(
+           (
+            an.each_index.select{|i|Marshal.dump(an[i])!=oldan[i]}-
+            anim.map{|x|x[:id]}
+           ).empty?,
+           'animation scope'
+          )
+
+          # Common geometry: walk count, idle count, head Y, fixed origin Y.
+          # Remove all per-monster and per-frame positional corrections.
+
+          s[26]=rep(
+           s[26],
+           /^  MONSTER_ALIGNMENT=.*?^  ACTOR_HIT=/m,
+           '  MONSTER_ALIGNMENT='+g.transform_values{|r|r[0,4]}.inspect+
+           ".freeze\n  ACTOR_HIT="
+          )
+
+          s[26]=rep(s[26],/^  SL613_BODY_X=.*\n/,'')
+
+          s[24]=one(
+           s[24],
+           'count=alignment && alignment[3] ? $3.to_i : $2.to_i',
+           'count=alignment ? alignment[0] : $2.to_i'
+          )
+
+          s[28]=one(s[28],<<'OLD'.chomp,<<'NEW'.chomp)
+                  if monster_alignment && monster_alignment[3]
+                    frame=moving ? walk+(walk_col || 0)%idle : @character.pattern%walk
+                  else
+                    frame=moving ? (walk_col || 0)%walk : walk+@character.pattern%idle
+                  end
+          OLD
+                  if monster_alignment
+                    walk,idle=monster_alignment[0],monster_alignment[1]
+                  end
+                  frame=moving ? (walk_col || 0)%walk : walk+@character.pattern%idle
+          NEW
+
+          s[28]=rep(
+           s[28],
+           /^          center=SL411::SL613_BODY_X\[spr\].*?^          col=[^\n]*\n/m,
+           <<'NEW'
+          )
+                    ticks=r[4]
+                    f=state=='B' && at && SL411.sl517_frame(ticks,Graphics.frame_count-at)
+                    col=r[3].size+(f || ticks.size-1)
+          NEW
+
+          s[28]=one(
+           s[28],
+           "            f=1 if f==0 && (spr==110 || spr==111)\n",
+           ''
+          )
+
+          s[28]=one(
+           s[28],
+           'self.oy = v ? @ch-v[3]+17 : @ch-(@sl68_desk_dy || 0)',
+           'self.oy = monster_alignment ? monster_alignment[3] : (v ? @ch-v[3]+17 : @ch-(@sl68_desk_dy || 0))'
+          )
+
+          s[28]=rep(
+           s[28],
+           /^      if monster_alignment\n        @sl528_head=.*?^      elsif actor_death_pose/m,
+           "      if monster_alignment\n        @sl528_head=monster_alignment[2]\n      elsif actor_death_pose"
+          )
+
+          # Verify the complete death and respawn command structure.
 
           ce=read.call(pre+'CommonEvents')
-
-          rewards=table(s[134],'DATA')
+          resp=table(s[21],'SL527_RESPAWN')
+          fast=table(s[21],'SL518_FAST_SWITCHES')
           hp=table(s[71],'HP_BINDINGS')
-          reaction=table(s[26],'MONSTER_REACTION')
-          alignment=table(s[26],'MONSTER_ALIGNMENT')
 
-          plan=JSON.parse(
-            File.read(
-              source+
-              '/tools/v615-shadow/restored-center-death/repair-plan.json'
-            )
-          )
+          sids={}
+          deathids=[]
+          vars=Set.new
+          depends=Hash.new{|h,k|h[k]=[]}
 
-          # Restore original SPR origins of the four added monsters.
-          # The original sheets already have their correct origins.
-          # Do not introduce new pixel offsets.
-
-          actors=[52,30,144,146]
-
-          centers=table(s[26],'SL613_BODY_X').dup
-
-          actors.each do |id|
-
-            q=plan['monsters'].fetch(id.to_s)
-            r=centers.fetch(id)
-
-            ck(
-              r==[
-                q['live'],
-                q['hit'],
-                q['death_x'],
-                q['death_order'],
-                q['death_ticks']
-              ],
-              "prior offsets #{id}"
-            )
-
-            ck(
-              alignment.fetch(id)[4].nil?,
-              "original origin #{id}"
-            )
-
-            ck(
-              r[4].sum==reaction.fetch(id)[4].sum,
-              "original duration #{id}"
-            )
-
-            ck(
-              reaction[id][1]==
-                reaction[id][3].size+reaction[id][4].size,
-              "original reaction #{id}"
-            )
-
-            centers.delete(id)
-
-          end
-
-          line=s[26].lines.find{|l|
-            l.start_with?('  SL613_BODY_X=')
+          ev.each{|i,o|
+           v(o,:pages).each{|pg|
+            c=v(pg,:condition)
+            depends[v(c,:variable_id)]<<i if v(c,:variable_valid)
+           }
           }
 
-          ending=line.end_with?("\r\n") ? "\r\n" : "\n"
+          (16..57).each do |i|
+           ps=v(ev[i],:pages)
+           death=v(ps[2],:list)
+           corpse=v(ps[3],:list)
 
-          s[26]=s[26].sub(line){
-            '  SL613_BODY_X='+centers.inspect+'.freeze'+ending
-          }
+           ck(death.map{|c|v(c,:code)}==[106,117,0],'death list')
 
-          # Reverse only the previously added attack-cell X shifts.
-          # Original patterns, Y coordinates, timings, and audio remain unchanged.
+           id=v(death[1],:parameters)[0]
+           deathids<<id
+           l=v(ce[id],:list)
 
-          changed_anim=[]
-          frames_count=0
-          cells_count=0
+           ck(
+            l[-2,2].map{|c|v(c,:code)}==[123,0] &&
+             v(l[-2],:parameters)==[resp[i][2],0],
+            'death tail'
+           )
 
-          plan['attack'].each do |id,q|
+           ck(
+            corpse[-1] &&
+             v(corpse[-1],:code)==0 &&
+             v(corpse[-2],:code)==123 &&
+             v(corpse[-2],:parameters)[1]==1,
+            'respawn tail'
+           )
 
-            next unless q['name'] =~
-              /\ASL613_(52|30|144|146)_attack_[2468]\z/
+           ck(
+            depends[resp[i][0]].uniq==[i] &&
+             hp[47][resp[i][0]][0]==i &&
+             hp[47][resp[i][0]][3].empty?,
+            'local HP variable'
+           )
 
-            id=id.to_i
-            o=anim[id]
-            frames=v(o,:frames)
+           commands=v(ps[1],:list).select{|c|v(c,:code)==121}
+
+           ck(commands.size<=1,'native attack switch')
+
+           if q=commands.first
+            a=v(q,:parameters)
 
             ck(
-              v(o,:animation_name)==q['name'] &&
-                frames.size==q['shift'].size,
-              "attack #{id}"
+             a[0]==a[1] &&
+              a[2]==0 &&
+              fast[a[0]] &&
+              v(ce[fast[a[0]]],:switch_id)==a[0],
+             'attack switch binding'
             )
 
-            frames.each_with_index do |f,j|
-
-              n=v(f,:cell_max)
-              t=v(f,:cell_data)
-              raw=v(t,:raw)
-              dims=raw.unpack('L<5')
-
-              a=raw[20..-1].unpack('s<*')
-              before=a.dup
-
-              ck(
-                dims==[2,n,8,1,n*8],
-                "table #{id}/#{j}"
-              )
-
-              n.times do |i|
-
-                next if a[i]<0
-
-                a[n+i]+=q['shift'][j]
-
-                cells_count+=1
-
-                ck(
-                  (-32768..32767).include?(a[n+i]),
-                  'cell x'
-                )
-
-              end
-
-              ck(
-                a.each_index.all?{|i|
-                  i>=n && i<2*n || a[i]==before[i]
-                },
-                'only original x restored'
-              )
-
-              t.instance_variable_set(
-                :@raw,
-                raw[0,20]+a.pack('s<*')
-              )
-
-              frames_count+=1
-
-            end
-
-            changed_anim<<id
-
+            sids[i]=a[0]
+           end
           end
 
-          ck(
-            changed_anim.sort==(1120..1135).to_a,
-            'all four attack directions'
+          ck(sids.size==40 && sids.values.uniq.size==40,'attack bindings')
+
+          # Traverse reachable common events at build time only.
+
+          seen=Set.new
+          queue=deathids.dup
+
+          until queue.empty?
+           id=queue.shift
+           next if seen.include?(id)
+           seen<<id
+
+           v(ce[id],:list).each do |c|
+            a=v(c,:parameters)
+            code=v(c,:code)
+
+            queue<<a[0] if code==117
+
+            vars<<a[0] if code==122 &&
+             a[0]==a[1] &&
+             !depends.key?(a[0]) &&
+             !hp[47].key?(a[0])
+           end
+          end
+
+          ck(seen.size==58,'death list scope')
+
+          # Play the original death sound exactly once on death-page entry.
+
+          sounds=table(s[71],'SL69SOUND_REACTION_SE')
+
+          ck(sounds.keys==[47] && sounds[47].size==42,'audio table')
+
+          {
+           26=>'오전사망',
+           27=>'흑기사죽음',
+           28=>'커츠죽음'
+          }.each{|i,n|
+           ck(sounds[47][i][1].nil?,'legacy audio')
+           sounds[47][i][1]='Audio/SE/'+n
+          }
+
+          s[71]=rep(
+           s[71],
+           /^  SL69SOUND_REACTION_SE=.*\n/,
+           '  SL69SOUND_REACTION_SE='+sounds.inspect+"\n"
           )
 
-          ck(
-            Digest::SHA256.hexdigest(
-              (1120..1135).map{|id|Marshal.dump(anim[id])}.join
-            )=='84a5751a0e7a537f1400bc3cac74a4cf816489f5eebe534d5888bd652335ab5c',
-            'exact V6.13 original attack records'
+          s[71]=one(
+           s[71],
+           "    after>=row[1] ? 1 : 0\n  ]",
+           "    0\n  ] if after<row[1]"
           )
 
-          ck(
-            anim.each_index.select{|i|
-              Marshal.dump(anim[i])!=old_anim[i]
-            }==changed_anim.sort,
-            'animation scope'
-          )
-
-          ck(frames_count==352,'original attack frames')
-          ck(cells_count==891,'original attack cells')
-
-          # Audit every native map and its actual event-page conditions.
-          # Scratch variables may omit a full refresh only when none of
-          # the native event pages or HP bindings depend on them.
-
-          scratch=[
-            26,219,259,310,333,483,
-            817,818,843,1926,1927
-          ]
-
-          ck(
-            rewards.values.none?{|es|
-              es.values.any?{|r|scratch.include?(r[6])}
-            },
-            'reward HP variables excluded'
-          )
-
-          ck(
-            hp.values.none?{|es|
-              es.keys.any?{|id|scratch.include?(id)}
-            },
-            'HP bindings excluded'
-          )
-
-          assets={}
-          page_count=0
-          death_count=0
-          map_count=0
-          ce_count=0
-
-          Dir.glob(
-            root+'/'+pre+'Map[0-9][0-9][0-9].rxdata'
-          ).sort.each do |path|
-
-            mid=path[/Map(\d{3})\.rxdata$/,1].to_i
-
-            map=read.call(
-              pre+format('Map%03d',mid)
-            )
-
-            events=v(map,:events)
-            map_count+=1
-
-            events.each_value do |e|
-
-              v(e,:pages).each do |pg|
-
-                c=v(pg,:condition)
-                page_count+=1
-
-                ck(
-                  !v(c,:variable_valid) ||
-                    !scratch.include?(v(c,:variable_id)),
-                  "scratch dependency map #{mid}"
-                )
-
-              end
-
-            end
-
-            next unless rewards[mid]
-
-            audio=Set.new
-            graphics=Set.new
-            seen=Set.new
-            queue=[]
-
-            rewards[mid].each do |eid,r|
-
-              pages=v(events.fetch(eid),:pages)
-
-              ck(
-                pages[r[5]],
-                "death page #{mid}/#{eid}"
-              )
-
-              death_count+=1
-
-              pages[r[5]..-1].each do |pg|
-
-                queue<<v(pg,:list) if pg.equal?(pages[r[5]])
-
-                name=v(
-                  v(pg,:graphic),
-                  :character_name
-                ).to_s.dup.force_encoding('UTF-8')
-
-                graphics<<(
-                  'graphics/characters/'+name.downcase
-                ) unless name.empty?
-
-              end
-
-            end
-
-            until queue.empty?
-
-              queue.shift.each do |c|
-
-                a=v(c,:parameters)
-
-                case v(c,:code)
-
-                when 117
-
-                  id=a[0]
-
-                  next if seen.include?(id)
-
-                  ck(ce[id],"CE #{id}")
-
-                  seen<<id
-                  queue<<v(ce[id],:list)
-
-                when 250
-
-                  name=v(
-                    a[0],
-                    :name
-                  ).to_s.dup.force_encoding('UTF-8')
-
-                  audio<<(
-                    'audio/se/'+name.downcase
-                  ) unless name.empty?
-
-                when 207
-
-                  o=anim[a[1]]
-
-                  ck(o,"animation #{a[1]}")
-
-                  name=v(
-                    o,
-                    :animation_name
-                  ).to_s.dup.force_encoding('UTF-8')
-
-                  graphics<<(
-                    'graphics/animations/'+name.downcase
-                  ) unless name.empty?
-
-                  v(o,:timings).each do |t|
-
-                    name=v(
-                      v(t,:se),
-                      :name
-                    ).to_s.dup.force_encoding('UTF-8')
-
-                    audio<<(
-                      'audio/se/'+name.downcase
-                    ) unless name.empty?
-
+          s[26]=one(s[26],"        @sl516_hit_fx=nil\n        @animation_id=0",<<'NEW'.chomp)
+                  @sl516_hit_fx=nil
+                  @animation_id=0
+                  if @map_id==47 && @character_name =~ /\ASL513_\d+_L_/ && new_page.graphic.character_name =~ /\ASL513_\d+_B_/
+                    if sid=SLMonsterAttackContext::MAP47_SWITCH[@id]
+                      SLMonsterAttackContext.instance_variable_get(:@pending).delete(sid)
+                      if $game_switches[sid]
+                        $game_switches[sid]=false
+                        ce=$game_map.sl518_fast_event(sid)
+                        $game_map.sl518_refresh_fast_event(ce) if ce
+                      end
+                    end
+                    sound=SL49::SL69SOUND_REACTION_SE[47][@id][1]
+                    Audio.se_play(sound,80,100) if sound
                   end
+          NEW
 
-                end
+          s[28]=rep(
+           s[28],
+           /^      if @sl517_death\n        if @character.is_a\?\(Game_Event\).*?^      @character.animation_id = 0/m,
+           "      animation(animation, true) unless @sl517_death\n      @character.animation_id = 0"
+          )
 
-              end
+          s[131]=one(
+           s[131],
+           "  @pending={}\n",
+           "  MAP47_SWITCH=#{sids.inspect}.freeze\n  @pending={}\n"
+          )
 
-            end
+          reset=s[21][/^      \[5017, .*?\.each\{\|sid\|\$game_switches\[sid\]=false\}/]
 
-            ce_count+=seen.size
+          ck(reset,'setup reset')
 
-            # Map047 reaction sheets are already installed by V6.15.
-            # The previous legacy death visuals remain suppressed.
+          all=(eval(reset.strip.split('.each')[0])+sids.values).uniq.sort
 
-            graphics.clear if mid==47
+          s[21]=one(
+           s[21],
+           reset,
+           "      #{all.inspect}.each do |sid|\n        $game_switches[sid]=false\n        SLMonsterAttackContext.instance_variable_get(:@pending).delete(sid)\n      end"
+          )
 
-            assets[mid]=(audio|graphics).to_a.sort
+          # Guards on existing attack calls only.
 
+          [
+           ['npc_hit(ctx)','false'],
+           ['npc_damage(ctx,effects=true)','0']
+          ].each do |name,result|
+
+           old="  def self.#{name}\n"
+
+           s[71]=one(
+            s[71],
+            old,
+            old+
+            "    if ctx[0]==47\n"+
+            "      info=SLV541.stat(ctx[0],ctx[1])\n"+
+            "      return #{result} if $game_map.map_id!=47 || !info || !$game_map.events[ctx[1]] || $game_variables[info[6]]>=info[4]\n"+
+            "    end\n"
+           )
           end
 
-          ck(
-            [map_count,page_count,death_count,assets.size]==
-              [46,3048,467,36],
-            'all native maps and death records'
+          # Map047 local refresh. Preserve other maps' prior behavior.
+
+          s[72]=one(
+           s[72],
+           '  SL615_DEATH_SCRATCH=',
+           "  SL615_MAP47_LOCAL_VARS=#{vars.to_a.sort.inspect}.freeze\n  SL615_DEATH_SCRATCH="
           )
 
-          ck(
-            assets[47].include?(
-              'audio/se/'+[0xc90d,0xae30].pack('U*')
-            ),
-            'pickup sound'
-          )
-
-          # Reuse the existing refresh flag.
-          #
-          # false: no pending refresh
-          # true: original full-map refresh
-          # Integer: refresh one dead event only
-          #
-          # Multiple different requests retain the original full refresh.
-          # No new per-frame loop or timer.
-
-          s[21]=one(
-            s[21],
-            '    return if @need_refresh || ce.trigger!=2',
-            '    return if @need_refresh==true || ce.trigger!=2'
-          )
-
-          s[21]=one(
-            s[21],
-            "  def refresh\n",
-            <<~'NEW'.lines.map{|l|'  '+l}.join
-            def refresh(request=true)
-              if request.is_a?(Integer) && @need_refresh==request
-                event=@events[request]
-                event.refresh if event
-                @need_refresh=false
-                return
+          s[72]=one(s[72],"    $game_map.need_refresh = true unless scratch\n",<<'NEW')
+              if @map_id==47 && $game_map.map_id==47 && @parameters[0]==@parameters[1] && SLV541.rewarded?(@map_id,@event_id)
+                row=Game_Map::SL527_RESPAWN[@event_id]
+                event=$game_map.events[@event_id]
+                native=event.instance_variable_get(:@event)
+                scratch ||= SL615_MAP47_LOCAL_VARS.include?(@parameters[0])
+                scratch ||= row && @parameters[0]==row[0] && @parameters[2]==0 && $game_variables[row[0]]==0 && @list.equal?(native.pages[3].list)
               end
+              $game_map.need_refresh = true unless scratch
           NEW
-          )
 
-          s[21]=one(
-            s[21],
-            "    if $game_map.need_refresh\n      refresh\n",
-            "    if $game_map.need_refresh\n      refresh(@need_refresh)\n"
-          )
-
-          s[69]=one(
-            s[69],
-            "      $game_map.refresh\n",
-            "      $game_map.refresh($game_map.need_refresh)\n"
-          )
-
-          # Preserve existing combat scratch handling.
-          # Extend the exception only to verified death scratch variables.
-
-          s[72]=one(
-            s[72],
-            '  SL518_SCRATCH=',
-            "  SL615_DEATH_SCRATCH=#{scratch.inspect}.freeze\n  SL518_SCRATCH="
-          )
-
-          s[72]=one(
-            s[72],
-            "    $game_map.need_refresh = true unless scratch",
-            <<~'NEW'.chomp.lines.map{|l|'    '+l}.join
-            scratch ||= @parameters[0]==@parameters[1] &&
-              SL615_DEATH_SCRATCH.include?(@parameters[0]) &&
-              SLV541.rewarded?(@map_id,@event_id)
-            $game_map.need_refresh = true unless scratch
+          s[72]=one(s[72],"      if SLV541.rewarded?(@map_id,@event_id)\n        changed=",<<'NEW'.chomp)
+                if @map_id==47 && $game_map.map_id==47 && SLV541.rewarded?(@map_id,@event_id)
+                  row=Game_Map::SL527_RESPAWN[@event_id]
+                  event=$game_map.events[@event_id]
+                  native=event.instance_variable_get(:@event)
+                  last=@list[@index+1] && @list[@index+1].code==0
+                  if row && ((value && last && @parameters[0]==row[2] && @list.equal?($data_common_events[native.pages[2].list[1].parameters[0]].list)) || (!value && @list.equal?(native.pages[3].list)))
+                    $game_self_switches[key]=value
+                    event.refresh if last && !$game_map.need_refresh
+                    return true
+                  end
+                end
+                if @map_id!=47 && SLV541.rewarded?(@map_id,@event_id)
+                  changed=
           NEW
-          )
-
-          # Death/corpse self-switches affect their own event.
-          # Never overwrite an already pending full-map refresh.
-          # Ordinary event commands keep their original behavior.
 
           s[72]=one(
-            s[72],
-            "      $game_self_switches[key] = (@parameters[1] == 0)",
-            <<~'NEW'.chomp.lines.map{|l|'      '+l}.join
-            value=(@parameters[1]==0)
-            if SLV541.rewarded?(@map_id,@event_id)
-              changed=$game_self_switches[key]!=value
-              $game_self_switches[key]=value
-              if changed
-                pending=$game_map.need_refresh
-                $game_map.need_refresh=(!pending || pending==@event_id) ? @event_id : true
+           s[72],
+           "        changed=\n$game_self_switches",
+           "        changed=$game_self_switches"
+          ) if s[72].include?("changed=\n$game_self_switches")
+
+          s[72]=one(
+           s[72],
+           "    changed=false\n",
+           "    changed=false\n    local_death=@map_id==47 && $game_map.map_id==47 && SLV541.rewarded?(@map_id,@event_id)\n"
+          )
+
+          s[72]=one(
+           s[72],
+           'previous=$game_switches[i] if fast',
+           'previous=$game_switches[i] if fast || local_death'
+          )
+
+          s[72]=one(
+           s[72],
+           'changed=true if fast && previous!=$game_switches[i]',
+           'changed=true if (fast || local_death) && previous!=$game_switches[i]'
+          )
+
+          s[72]=one(
+           s[72],
+           '@list.equal?($data_common_events[964].list))',
+           '@list.equal?($data_common_events[964].list)) && (!local_death || changed)'
+          )
+
+          # Remove the level-up visual only. Retain experience and sound.
+
+          s[97]=rep(
+           s[97],
+           /^    @sl536_levelup=Sprite.new.*?^    @sl536_levelup_frame=nil\n/m,
+           ''
+          )
+
+          s[97]=rep(
+           s[97],
+           /^    if @sl536_levelup\n.*?^    end\n/m,
+           ''
+          )
+
+          s[97]=rep(s[97],/^    if \$game_temp.instance_variable_get\(:@sl536_levelup_pending\).*?^    sl515_target=/m,<<'NEW'.chomp)
+              if $game_temp.instance_variable_get(:@sl536_levelup_pending)
+                $game_temp.instance_variable_set(:@sl536_levelup_pending,false)
+                $game_system.se_play($data_animations[262].timings[0].se)
               end
-              return true
-            end
-            $game_self_switches[key]=value
+              sl515_target=
           NEW
-          )
 
-          slots=[21,26,69,72]
+          slots=[21,24,26,28,71,72,97,131]
 
           ck(
-            s.each_index.select{|i|
-              s[i]!=original[i]
-            }==slots,
-            'script change scope'
+           s.each_index.select{|i|s[i]!=original[i]}==slots,
+           'script scope'
+          )
+
+          ck(
+           s.none?{|x|x.include?('SL613_BODY_X')},
+           'removed per-frame table'
           )
 
           slots.each do |i|
+           RubyVM::InstructionSequence.compile(s[i])
+           text=s[i]
 
-            RubyVM::InstructionSequence.compile(s[i])
+           if raws[i].include?("\r\n")
+            text=text.gsub("\n","\r\n")
 
-            rows[i][2]=Zlib::Deflate.deflate(s[i].b,9)
+            raws[i].lines.select{|l|
+             l.end_with?("\n") && !l.end_with?("\r\n")
+            }.each{|l|
+             text=one(text,l.gsub("\n","\r\n"),l)
+            }
+           end
 
+           rows[i][2]=Zlib::Deflate.deflate(text.b,9)
           end
 
-          ck(
-            rows.each_index.select{|i|
-              Marshal.dump(rows[i])!=old[i]
-            }==slots,
-            'archive scope'
-          )
-
-          File.binwrite(
-            root+'/Scripts.rxdata',
-            Marshal.dump(rows)
-          )
-
-          File.binwrite(
-            root+'/'+pre+'Animations.rxdata',
-            Marshal.dump(anim)
-          )
+          File.binwrite(root+'/Scripts.rxdata',Marshal.dump(rows))
+          File.binwrite(root+'/'+pre+'Animations.rxdata',Marshal.dump(an))
 
           File.write(
-            w+'/death-assets.json',
-            JSON.pretty_generate(assets)
+           w+'/native-report.json',
+           JSON.pretty_generate({
+            slots:slots,
+            monsters:42,
+            graphics:40,
+            attack_ids:160,
+            frames:frames,
+            cells:[before,after],
+            death_lists:seen.size,
+            local_vars:vars.to_a.sort,
+            shared:groups.values.count{|a|a.size>1},
+            gameplay_verified:false,
+            fps_verified:false
+           })
           )
 
-          File.write(
-            w+'/native-report.json',
-            JSON.pretty_generate({
-              maps:map_count,
-              pages:page_count,
-              deaths:death_count,
-              death_maps:assets.size,
-              common_list_visits:ce_count,
-              center_ids:actors,
-              attack_ids:changed_anim.sort,
-              attack_frames:frames_count,
-              attack_cells:cells_count,
-              slots:slots,
-              scratch:scratch
-            })
+          puts 'PASS 42 death/respawn tails, 40 switch bindings, 160 animations, 4496 frames, 8 changed slots'
+          RUBY_NATIVE
+
+          cat > "$w/art.py" <<'PY_ART'
+          from pathlib import Path
+          import zipfile,json,io,hashlib,re,collections,sys
+          import base64
+          from PIL import Image
+          import numpy as np
+
+          w=Path(sys.argv[1])
+          src=w/'source'
+          site=Path(sys.argv[2])
+          archives=Path(sys.argv[3])
+
+          data=json.loads((w/'native.json').read_text())
+          ids=list(map(int,data['align']))
+
+          raw=(src/'tools/v69-monster-sound/original/TW13032701.txt').read_bytes()
+
+          assert hashlib.sha256(raw).hexdigest()==(
+           'b967a88cd95f00034b7ca3237b470cba37341e6ecdf261f32d9be780df6b2dc6'
           )
 
-          puts "PASS #{map_count} maps"
-          puts "PASS #{page_count} page conditions"
-          puts "PASS #{death_count} death events"
-          puts "PASS #{frames_count} exact original attack frames"
-          puts "PASS #{cells_count} original attack cells"
-          RUBY_PATCH
+          tw=raw.decode('cp949','replace')
 
-          ruby -c "$w/patch.rb"
+          blocks={
+           a:re.search(
+            r'(?m)^#'+str(a)+r'\s.*?(?=\n#\d+\s|\Z)',
+            tw,re.S
+           ).group()
+           for a in ids
+          }
 
-          ruby "$w/patch.rb" "$w" \
-            | tee "$w/diagnostics/native.txt"
+          sources={
+           a:int(re.match(r'#\d+\s+\d+=(\d+)',s)[1])
+           if re.match(r'#\d+\s+\d+=(\d+)',s) else a
+           for a,s in blocks.items()
+          }
 
-      - name: Verify original motion and all death refresh scenarios
-        shell: bash
-        run: |
-          set -euo pipefail
+          shadows={
+           a:int(m[1])
+           for a,s in blocks.items()
+           if (m:=re.search(r'101\.shadow\((\d+)\)',s))
+          }
 
-          w=/tmp/sl615fix
+          shadowbase={sources[a]:sh for a,sh in shadows.items()}
+          needed=set(sources.values())|set(shadows.values())
+
+          sha=lambda x:hashlib.sha256(x).hexdigest()
+
+          def norm(im):
+           b=im.getbbox()
+           if not b:return None
+           a=np.array(im.crop(b))
+           a[a[:,:,3]==0]=0
+           return (a.shape,sha(a.tobytes()))
+
+          def variant(r):
+           return len(r['filename'].split('.')[0].split('-')[-1])>len(str(r['sub']))
+
+          frames={}
+          banks=collections.defaultdict(list)
+          index=collections.defaultdict(list)
+
+          print('needed',sorted(needed),flush=True)
+
+          with zipfile.ZipFile(archives/'sanctuary-v53-complete-coverage.zip') as z:
+           for n in z.namelist():
+            if not re.match(r'parts/part-\d+\.json$',n):continue
+            if int(n[-9:-5]) not in (1,4,5,6,8,9):continue
+
+            part=int(n[-9:-5])
+            rs=json.loads(z.read(n))
+            rs=rs['rows'] if isinstance(rs,dict) else rs
+
+            rs=[
+             r for r in rs
+             if r['actor'] in needed and r['status']=='decoded'
+            ]
+
+            if not rs:continue
+
+            with zipfile.ZipFile(
+             archives/f'sanctuary-shadow-part-{part}.zip'
+            ) as outer,zipfile.ZipFile(io.BytesIO(outer.read('current.zip'))) as zz:
+
+             for r in rs:
+              assert sha(zz.read(r['raw']))==r['sha256']
+
+              b=zz.read(r['gif'])
+              assert sha(b)==r['gif_sha256']
+
+              im=Image.open(io.BytesIO(b))
+              fs=[]
+
+              for j in range(im.n_frames):
+               im.seek(j)
+               fs.append(im.convert('RGBA'))
+
+              assert r['key'] not in frames
+
+              frames[r['key']]=fs
+              banks[r['actor'],r['sub']].append(r)
+
+          print('raw records',len(frames),flush=True)
+
+          # Native origin, common to every actor and every motion.
+          # No calculation based on body width, color or visual centroid.
+
+          def layer(r,j):
+           return frames[r['key']][j],-r['origin'][0]-12,-r['origin'][1]-24
+
+          def combo(r,j,shadow=True):
+           layers=[layer(r,j)]
+
+           if shadow and r['actor'] in shadowbase:
+            ss=banks[shadowbase[r['actor']],r['sub']]
+
+            if len(ss)>1:
+             ss=[q for q in ss if variant(q)==variant(r)]
+
+            if len(ss)==1 and j<len(frames[ss[0]['key']]):
+             layers.insert(0,layer(ss[0],j))
+
+           bb=[
+            (x+b[0],y+b[1],x+b[2],y+b[3])
+            for f,x,y in layers if (b:=f.getbbox())
+           ]
+
+           if not bb:return None
+
+           x0=min(b[0] for b in bb)
+           y0=min(b[1] for b in bb)
+           x1=max(b[2] for b in bb)
+           y1=max(b[3] for b in bb)
+
+           im=Image.new('RGBA',(x1-x0,y1-y0))
+
+           for f,x,y in layers:
+            im.alpha_composite(f,(x-x0,y-y0))
+
+           return im,x0,y0
+
+          for (a,sub),rs in banks.items():
+           if a not in sources.values():continue
+
+           for r in rs:
+            for j,f in enumerate(frames[r['key']]):
+             for sh in (False,True):
+              q=combo(r,j,sh)
+
+              if q:
+               index[a,norm(q[0])].append((r,j,sh,q[1],q[2]))
+
+          print('index',len(index),flush=True)
+
+          imgs={}
+          paths={}
+
+          for l in (site/'knight/gameasync/bitmap-map.js').open():
+           m=re.match(r'^"([^"]+)":\s*(\[.*\]),?\s*$',l)
+
+           if m and re.match(
+            r'graphics/(characters|animations)/sl(?:513|517|525|613)_',
+            m[1]
+           ):
+            v=json.loads(m[2])
+            b=base64.b64decode(v[2].split(',')[1])
+            imgs[m[1]]=Image.open(io.BytesIO(b)).convert('RGBA')
+
+          def lookup(a,im,d):
+           actors={sources[a]}
+
+           if (m:=re.search(r'(?<!\d)8=(\d+)',blocks[a])):
+            actors.add(int(m[1]))
+
+           out=[]
+
+           for b in actors:
+            out+=index[b,norm(im)]
+
+           direct=[q for q in out if q[0]['sub']%8==d]
+
+           return direct or out
+
+          assert len(ids)==40 and len(frames)==2919
+
+          base=json.loads((src/'inventory/runtime-v615.json').read_text())
+
+          lookup_path=dict(
+           json.loads(l.rstrip(',\n\r'))
+           for l in (site/'knight/gameasync/mapping.js').open()
+           if l.startswith('["')
+          )
+
+          old_data={}
+          changes={}
+          geom={}
+          newframes={}
+          count=collections.Counter()
+          ambiguous=0
+
+          out=w/'art'
+          out.mkdir(exist_ok=True)
+
+          def place(a,im,d,tag,j):
+           global ambiguous
+
+           hits=lookup(a,im,d)
+
+           assert hits,(a,tag,j,d)
+
+           if len({(q[3],q[4]) for q in hits})>1:
+            ambiguous+=1
+            i=j if tag=='walk' else 0
+            hits=[q for q in hits if q[1]==i]
+
+            assert hits and len({(q[3],q[4]) for q in hits})==1,(
+             a,d,tag,j,
+             [(q[0]['sub'],q[1],q[3],q[4]) for q in hits]
+            )
+
+           q=hits[0]
+           f=im.crop(im.getbbox())
+
+           assert norm(f)==norm(combo(q[0],q[1],q[2])[0])
+
+           count[tag]+=1
+
+           return f,q[3],q[4]
+
+          def save(k,img):
+           p='knight/gameasync/'+lookup_path[k].split('?')[0]
+
+           assert p in base
+
+           b=old_data[k]
+
+           assert sha(b)==base[p],p
+
+           if (site/p).exists():
+            assert (site/p).read_bytes()==b,p
+
+           buf=io.BytesIO()
+           img.save(buf,format='PNG',compress_level=6)
+           raw=buf.getvalue()
+
+           if raw==b:return
+
+           name=f'{len(changes)}.png'
+           (out/name).write_bytes(raw)
+
+           changes[k]={
+            'path':p,
+            'file':name,
+            'old':sha(b),
+            'new':sha(raw)
+           }
+
+          for l in (site/'knight/gameasync/bitmap-map.js').open():
+           m=re.match(r'^"([^"]+)":\s*(\[.*\]),?\s*$',l)
+
+           if m and m[1] in imgs:
+            old_data[m[1]]=base64.b64decode(
+             json.loads(m[2])[2].split(',')[1]
+            )
+
+          # Generate a single fixed origin for all sheets of each actor.
+
+          for a in ids:
+           al=data['align'][str(a)]
+           r=data['reaction'][str(a)]
+
+           keys=[
+            k for k in imgs
+            if k.startswith(f'graphics/characters/sl513_{a}_')
+           ]+['graphics/characters/'+r[0].lower()]
+
+           assert len(keys)==5
+
+           nw,ni=(al[1],al[0]) if al[3] else (al[0],al[1])
+
+           sheets={}
+           bounds=[]
+           head=[]
+
+           for k in keys:
+            im=imgs[k]
+            m=re.search(r'_([lhdb])_(\d+)_(\d+)_\d+$',k)
+
+            kind=m[1] if m else 'r'
+            cols=int(m[2])+int(m[3]) if m else r[1]
+
+            cw,ch=im.width//cols,im.height//4
+
+            assert im.size==(cw*cols,ch*4)
+
+            rows=[]
+
+            for row,d in enumerate((5,7,3,1)):
+             cells=[]
+
+             for j in range(cols):
+              oldj=(j+ni)%cols if kind=='l' and al[3] else j
+
+              f=im.crop((
+               oldj*cw,row*ch,
+               (oldj+1)*cw,(row+1)*ch
+              ))
+
+              if kind=='b':
+               assert not f.getbbox()
+               cells.append(None)
+               continue
+
+              tag=(
+               ('walk' if j<nw else 'idle')
+               if kind=='l'
+               else (
+                'hit'
+                if kind=='h' or kind=='r' and j<len(r[3])
+                else 'death'
+               )
+              )
+
+              f,x,y=place(a,f,d,tag,j)
+
+              # Separate native tile translation from game-world movement.
+
+              if tag=='walk':
+               dx,dy=((0,24),(-48,0),(48,0),(0,-24))[row]
+               x-=round(dx*j/nw)
+               y-=round(dy*j/nw)
+
+              if tag=='idle':
+               head.append(-y)
+
+              cells.append((f,x,y))
+              bounds.append((x,y,x+f.width,y+f.height))
+
+             rows.append(cells)
+
+            sheets[k]=(cols,rows)
+
+           ox=max(max(-b[0],b[2]) for b in bounds)+2
+           oy=max(-b[1] for b in bounds)+2
+           ch=oy+max(0,max(b[3] for b in bounds))+2
+           ch+=ch%2
+           cw=2*ox
+
+           geom[str(a)]=[nw,ni,max(head),oy,cw,ch]
+
+           for k,(cols,rows) in sheets.items():
+            im=Image.new('RGBA',(cw*cols,ch*4))
+
+            for row,cells in enumerate(rows):
+             for j,q in enumerate(cells):
+              if q is None:continue
+
+              f,x,y=q
+              xx,yy=ox+x,oy+y
+
+              assert 0<=xx<=cw-f.width
+              assert 0<=yy<=ch-f.height
+
+              im.paste(f,(j*cw+xx,row*ch+yy))
+
+              assert norm(
+               im.crop((j*cw,row*ch,(j+1)*cw,(row+1)*ch))
+              )==norm(f)
+
+            save(k,im)
+
+           print('actor',a,geom[str(a)],flush=True)
+
+          # All shared animation names and IDs are processed together.
+
+          plan=json.loads(
+           (src/'tools/v615-shadow/shadow-plan.json').read_text()
+          )
+
+          groups=collections.defaultdict(list)
+
+          for q in data['anim']:
+           groups[q['name'].lower()].append(q)
+
+          assert len(groups)==152
+          assert sum(map(len,groups.values()))==160
+
+          for name,g in groups.items():
+           chosen=[q for q in g if str(q['id']) in plan['attack']]
+           q=chosen[0] if chosen else g[0]
+
+           assert all(
+            len(x['frames'])==len(q['frames']) and x['position']==1
+            for x in g
+           )
+
+           k='graphics/animations/'+name
+           atlas=imgs[k]
+
+           a,di=map(
+            int,re.search(r'_(\d+)_attack_(\d+)$',k).groups()
+           )
+
+           d={2:5,4:7,6:3,8:1}[di]
+           nw,ni,head,oy,cw,ch=geom[str(a)]
+
+           tiles=[]
+           seen={}
+           rows=[]
+           cache={}
+
+           for j,f in enumerate(q['frames']):
+            key=(f['n'],tuple(f['data']))
+
+            if key in cache:
+             rows.append(cache[key])
+             count['attack']+=1
+             continue
+
+            im=Image.new('RGBA',(768,768))
+
+            for pat,x,y,z,an,mir,op,bl in np.array(
+             f['data']
+            ).reshape(8,f['n']).T:
+
+             if pat<0:continue
+
+             assert (z,an,mir,op,bl)==(100,0,0,255,0)
+             assert pat//5*192<atlas.height
+
+             im.alpha_composite(
+              atlas.crop((
+               (pat%5)*192,(pat//5)*192,
+               (pat%5+1)*192,(pat//5+1)*192
+              )),
+              (int(384+x-96),int(384+y-96))
+             )
+
+            f,x,y=place(a,im,d,'attack',j)
+
+            cells=[]
+            check=Image.new('RGBA',f.size)
+
+            for ty in range(0,f.height,192):
+             for tx in range(0,f.width,192):
+
+              tile=f.crop((tx,ty,tx+192,ty+192))
+
+              if not tile.getbbox():continue
+
+              h=sha(tile.tobytes())
+              p=seen.get(h)
+
+              if p is None:
+               p=len(tiles)
+               tiles.append(tile)
+               seen[h]=p
+
+              cells.append([
+               p,
+               x+tx+96,
+               y+ty+96+oy-ch//2,
+               100,0,0,255,0
+              ])
+
+              check.paste(tile,(tx,ty))
+
+            assert norm(check)==norm(f) and cells
+
+            rows.append(cells)
+            cache[key]=cells
+
+           dest=Image.new(
+            'RGBA',(960,192*((len(tiles)+4)//5))
+           )
+
+           for p,t in enumerate(tiles):
+            dest.paste(t,((p%5)*192,(p//5)*192))
+
+           save(k,dest)
+
+           for q in g:
+            newframes[str(q['id'])]=rows
+
+          assert len(newframes)==160
+          assert sum(map(len,newframes.values()))==4496
+
+          report={
+           'geometry':geom,
+           'attack':newframes,
+           'png':changes,
+           'matches':dict(count),
+           'ambiguous':ambiguous,
+           'attack_cells_before':sum(
+            f['n'] for q in data['anim'] for f in q['frames']
+           ),
+           'attack_cells_after':sum(
+            len(c) for fs in newframes.values() for c in fs
+           )
+          }
+
+          (w/'art-plan.json').write_text(json.dumps(report))
+
+          print(
+           'PASS',
+           report['matches'],
+           ambiguous,
+           len(changes),
+           report['attack_cells_before'],
+           report['attack_cells_after']
+          )
+          PY_ART
 
           cat > "$w/test.rb" <<'RUBY_TEST'
           require 'json'
           require 'zlib'
-          require 'digest'
 
-          w=ARGV.fetch(0)
+          w,site=ARGV
+          src=w+'/source'
+          root=site+'/knight/gameasync/Data/'
+          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
-          def scripts(path)
-            Marshal.load(
-              File.binread(path)
-            ).map{|r|
-              Zlib::Inflate.inflate(
-                r[2]
-              ).force_encoding('UTF-8').gsub("\r\n","\n")
-            }
+          eval(File.read(src+'/tools/organize.rb').split('def ck(')[0])
+
+          def v(o,k)
+           o.instance_variable_get('@'+k.to_s)
           end
 
-          a=scripts(
-            w+'/baseline-runtime/knight/gameasync/Data/Scripts.rxdata'
+          def ck(x,m)
+           raise m unless x
+          end
+
+          def table(s,n)
+           eval(s.lines.find{|l|l.start_with?('  '+n+'=')}.split('=',2)[1])
+          end
+
+          def meth(s,n)
+           q=s[/^  def #{Regexp.escape(n)}(?:\([^\n]*\))?\n.*?^  end\n/m]
+           ck(q,n)
+           q
+          end
+
+          s=Marshal.load(File.binread(root+'Scripts.rxdata')).map{|r|
+           Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8').gsub("\r\n","\n")
+          }
+
+          m=Marshal.load(File.binread(root+pre+'Map047.rxdata'))
+
+          $data_common_events=Marshal.load(
+           File.binread(root+pre+'CommonEvents.rxdata')
           )
 
-          b=scripts(
-            w+'/site/knight/gameasync/Data/Scripts.rxdata'
-          )
-
-          def method(s,name)
-            q=s[
-              /^  def #{Regexp.escape(name)}(?:\([^\n]*\))?\n.*?^  end\n/m
-            ]
-
-            raise name unless q
-
-            q
+          class RPG::Event
+           attr_reader :pages
           end
 
-          def table(s,name)
-            eval(
-              s.lines.find{|l|
-                l.start_with?('  '+name+'=')
-              }.split('=',2)[1]
-            )
+          class RPG::Event::Page
+           attr_reader :list
           end
 
-          def ck(x,msg)
-            raise msg unless x
+          class RPG::CommonEvent
+           attr_reader :list
+          end
+
+          class RPG::EventCommand
+           attr_reader :code,:parameters
+          end
+
+          class Game_Map
+           attr_accessor :need_refresh,:map_id
+           attr_reader :events
+
+           def initialize(e)
+            @map_id=47
+            @events=e
+            @need_refresh=false
+           end
+          end
+
+          Game_Map.const_set(:SL527_RESPAWN,table(s[21],'SL527_RESPAWN'))
+
+          class Probe
+           attr_reader :calls
+
+           def initialize(o)
+            @event=o
+            @calls=0
+           end
+
+           def refresh
+            @calls+=1
+           end
           end
 
           module SLV541
+           def self.rewarded?(mid,eid)
+            mid==47 && $game_map.events.key?(eid)
+           end
 
-            def self.rewarded?(mid,eid)
-              mid==$game_map.map_id &&
-                $game_map.events[eid] &&
-                $game_map.events[eid].instance_variable_get(
-                  :@slv541_rewarded
-                )==true
-            end
+           def self.hp_event(mid,var)
+            Game_Map::SL527_RESPAWN.values.any?{|r|r[0]==var}
+           end
 
-            def self.hp_event(mid,var)
-              nil
-            end
-
+           def self.reset_damage(*)
+           end
           end
-
-          module SLV229
-            module Speed
-              def self.fps
-                50
-              end
-            end
-          end
-
-          module Timing
-          end
-
-          Timing.module_eval(
-            method(b[26],'self.sl517_frame')
-          )
-
-          centers=table(b[26],'SL613_BODY_X')
-          original=table(a[26],'SL613_BODY_X')
-          reactions=table(b[26],'MONSTER_REACTION')
-
-          ids=[52,30,144,146]
-
-          ck(
-            centers==original.reject{|k,_|ids.include?(k)},
-            'only four centers'
-          )
-
-          ck(
-            reactions==table(a[26],'MONSTER_REACTION'),
-            'reaction unchanged'
-          )
-
-          ids.each do |id|
-
-            ticks=reactions[id][4]
-
-            expected=ticks.each_with_index.flat_map{|n,j|
-              [j]*(n*2)
-            }
-
-            ck(
-              expected.each_index.all?{|i|
-                Timing.sl517_frame(ticks,i)==expected[i]
-              },
-              'original sequence'
-            )
-
-            ck(
-              Timing.sl517_frame(
-                ticks,
-                expected.size
-              ).nil?,
-              'terminal'
-            )
-
-          end
-
-          class EventProbe
-
-            attr_reader :count
-
-            def initialize(dead)
-              @slv541_rewarded=dead
-              @count=0
-            end
-
-            def refresh
-              @count+=1
-            end
-
-          end
-
-          class MapProbe
-
-            attr_accessor :need_refresh,:map_id
-            attr_reader :events
-
-            def initialize(mid,eid)
-
-              @map_id=mid
-
-              @events={
-                eid=>EventProbe.new(true),
-                eid+10000=>EventProbe.new(false)
-              }
-
-              @need_refresh=false
-
-            end
-
-            def sl518_parallel_events
-              []
-            end
-
-          end
-
-          MapProbe.class_eval(
-            method(b[21],'refresh')
-          )
 
           class Interpreter
-
-            def self.sl518_combat_list?(list)
-              false
-            end
-
+           def self.sl518_combat_list?(l)
+            false
+           end
           end
 
-          class CommandProbe
-
-            def initialize(mid,eid,args)
-              @map_id=mid
-              @event_id=eid
-              @parameters=args
-              @list=[]
-            end
-
+          class Cmd
+           def initialize(id,list,j,params=nil)
+            @map_id=47
+            @event_id=id
+            @list=list
+            @index=j
+            @parameters=params || list[j].parameters
+           end
           end
 
-          [a,b].each_with_index do |s,j|
-
-            c=Class.new(CommandProbe)
-
-            c.const_set(
-              :SL518_SCRATCH,
-              table(s[72],'SL518_SCRATCH')
-            )
-
-            if j==1
-
-              c.const_set(
-                :SL615_DEATH_SCRATCH,
-                table(s[72],'SL615_DEATH_SCRATCH')
-              )
-
-            end
-
-            c.class_eval(
-              method(s[72],'command_122')
-            )
-
-            c.class_eval(
-              method(s[72],'command_123')
-            )
-
-            Object.const_set(
-              j==0 ? :OldCommands : :NewCommands,
-              c
-            )
-
-          end
-
-          $data_common_events=Array.new(1000){
-            Struct.new(:list).new([])
+          %w[
+           SL518_SCRATCH
+           SL615_DEATH_SCRATCH
+           SL615_MAP47_LOCAL_VARS
+          ].each{|n|
+           Cmd.const_set(n,table(s[72],n))
           }
 
-          $game_switches=Hash.new(false)
-          $game_variables=Hash.new(0)
+          %w[command_122 command_123].each{|n|
+           Cmd.class_eval(meth(s[72],n))
+          }
+
           $game_self_switches=Hash.new(false)
-
-          rewards=table(b[134],'DATA')
-
-          maps=JSON.parse(
-            File.read(w+'/death-assets.json')
-          ).keys.map(&:to_i)
-
+          $game_variables=Hash.new(0)
           n=0
 
-          maps.each do |mid|
+          (16..57).each do |id|
+           o=v(m,:events)[id]
+           row=Game_Map::SL527_RESPAWN[id]
 
-            rewards[mid].each_key do |eid|
+           l=$data_common_events[o.pages[2].list[1].parameters[0]].list
 
-              $game_map=MapProbe.new(mid,eid)
+           e=Probe.new(o)
+           other=Probe.new(o)
 
-              [26,219,259,310,483,817,818,843,1927].each do |var|
+           $game_map=Game_Map.new({id=>e,1000=>other})
 
-                $game_map.need_refresh=false
+           Cmd.new(id,l,l.size-2).command_123
 
-                OldCommands.new(
-                  mid,eid,[var,var,0,0,123]
-                ).command_122
+           ck(
+            $game_self_switches[[47,id,row[2]]] &&
+             e.calls==1 &&
+             other.calls==0 &&
+             !$game_map.need_refresh,
+            'death local'
+           )
 
-                ck(
-                  $game_variables[var]==123 &&
-                    $game_map.need_refresh==true,
-                  'old scratch'
-                )
+           $game_map.need_refresh=true
 
-                $game_map.need_refresh=false
+           Cmd.new(id,l,l.size-2).command_123
 
-                NewCommands.new(
-                  mid,eid,[var,var,0,0,123]
-                ).command_122
+           ck(
+            $game_map.need_refresh==true && e.calls==1,
+            'global preserved'
+           )
 
-                ck(
-                  $game_variables[var]==123 &&
-                    $game_map.need_refresh==false,
-                  'new scratch'
-                )
+           $game_map.need_refresh=false
 
-                n+=1
+           l=o.pages[3].list
 
-              end
+           j=l.index{|c|
+            c.code==122 && c.parameters[0]==row[0]
+           }
 
-              $game_map.need_refresh=true
+           $game_variables[row[0]]=row[1]
 
-              NewCommands.new(
-                mid,eid,[483,483,0,0,124]
-              ).command_122
+           Cmd.new(id,l,j).command_122
 
-              ck(
-                $game_map.need_refresh==true,
-                'pending full retained'
-              )
+           ck(
+            $game_variables[row[0]]==0 && !$game_map.need_refresh,
+            'local hp reset'
+           )
 
-              $game_map.need_refresh=false
+           l.each_with_index{|c,k|
+            Cmd.new(id,l,k).command_123 if c.code==123
+           }
 
-              NewCommands.new(
-                mid,eid,[1,1,0,0,5]
-              ).command_122
+           ck(
+            e.calls==2 &&
+             other.calls==0 &&
+             !$game_map.need_refresh &&
+             !$game_self_switches[[47,id,row[2]]],
+            'respawn local'
+           )
 
-              ck(
-                $game_map.need_refresh==true,
-                'ordinary variable refresh'
-              )
+           Cmd.new(id,l,0,[483,483,0,0,1]).command_122
 
-              $game_map.need_refresh=false
+           ck(
+            !$game_map.need_refresh && $game_variables[483]==1,
+            'scratch'
+           )
 
-              key=[mid,eid,'B']
-
-              $game_self_switches[key]=false
-
-              NewCommands.new(
-                mid,eid,['B',0]
-              ).command_123
-
-              ck(
-                $game_self_switches[key] &&
-                  $game_map.need_refresh==eid,
-                'targeted self switch'
-              )
-
-              NewCommands.new(
-                mid,eid,['B',0]
-              ).command_123
-
-              ck(
-                $game_map.need_refresh==eid,
-                'same pending request'
-              )
-
-              $game_map.refresh(
-                $game_map.need_refresh
-              )
-
-              ck(
-                $game_map.events[eid].count==1 &&
-                  $game_map.events[eid+10000].count==0 &&
-                  !$game_map.need_refresh,
-                'only dead event refreshed'
-              )
-
-              NewCommands.new(
-                mid,eid,['B',0]
-              ).command_123
-
-              ck(
-                !$game_map.need_refresh,
-                'unchanged switch'
-              )
-
-              $game_map.need_refresh=true
-
-              NewCommands.new(
-                mid,eid,['B',1]
-              ).command_123
-
-              ck(
-                $game_map.need_refresh==true,
-                'retain unrelated refresh'
-              )
-
-              $game_map.refresh(
-                $game_map.need_refresh
-              )
-
-              ck(
-                $game_map.events[eid].count==2 &&
-                  $game_map.events[eid+10000].count==1,
-                'full refresh retained'
-              )
-
-              NewCommands.new(
-                mid,eid+10000,['B',0]
-              ).command_123
-
-              ck(
-                $game_map.need_refresh==true,
-                'live event unchanged'
-              )
-
+           v(m,:events).values.flat_map{|o|o.pages}.map{|p|
+            v(p,:condition)
+           }.find{|c|
+            v(c,:variable_valid) &&
+             !Game_Map::SL527_RESPAWN.values.any?{|r|
+              r[0]==v(c,:variable_id)
+             }
+           }.then{|c|
+            if c
+             var=v(c,:variable_id)
+             Cmd.new(id,[],0,[var,var,0,0,1]).command_122
+             ck($game_map.need_refresh==true,'page refresh')
             end
+           }
 
+           n+=1
           end
 
-          ck(n==467*9,'complete tests')
+          ck(n==42,'all monsters')
 
-          puts "PASS #{n} death scratch comparisons"
-          puts 'PASS 467 self-switch/local/full refresh scenarios'
-          puts 'PASS original death sequence of all four monsters'
+          puts 'PASS 42 death, respawn, HP reset, scratch and pending full refresh scenarios'
           RUBY_TEST
-
-          ruby -c "$w/test.rb"
-
-          ruby "$w/test.rb" "$w" \
-            | tee "$w/diagnostics/refresh-test.txt"
-
-      - name: Update existing map-entry death resource preparation
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          w=/tmp/sl615fix
 
           cat > "$w/install.py" <<'PY_INSTALL'
           from pathlib import Path
-          import sys,re,json,hashlib,struct
+          import sys,re,json,hashlib,struct,base64,io
+          from PIL import Image
 
           w=Path(sys.argv[1])
-          site=w/'site'
-          source=w/'source'
-          orig=w/'baseline-runtime'
+          site=Path(sys.argv[2])
+          orig=Path(sys.argv[3])
+          partial='--partial' in sys.argv
 
-          base=json.loads(
-              (source/'inventory/runtime-v615.json').read_text()
-          )
+          s=w/'source'
+          base=json.loads((s/'inventory/runtime-v615.json').read_text())
+          plan=json.loads((w/'art-plan.json').read_text())
+          report=json.loads((w/'native-report.json').read_text())
+
+          h=lambda b:hashlib.sha256(b).hexdigest()
+          md=lambda b:hashlib.md5(b).hexdigest()
 
           def sha(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(f,'sha256').hexdigest()
+           with p.open('rb') as f:
+            return hashlib.file_digest(f,'sha256').hexdigest()
 
-          def one(s,a,b):
-              assert s.count(a)==1,(a[:80],s.count(a))
-              return s.replace(a,b)
-
-          def write(p,text):
-              tmp=p.with_suffix(p.suffix+'.tmp')
-              tmp.write_text(text,encoding='utf-8')
-              tmp.replace(p)
-
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+          def one(s,a,b,n=1):
+           assert s.count(a)==n,(a[:120],s.count(a),n)
+           return s.replace(a,b)
 
           mp='knight/gameasync/mapping.js'
+          bp='knight/gameasync/bitmap-map.js'
           lp='knight/js/sl-assets-v229r115.js'
           hp='knight/index.html'
 
-          for k in (mp,lp,hp):
-              assert sha(site/k)==base[k]
+          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+
+          for k in (mp,bp,lp,hp):
+           assert sha(site/k)==base[k],k
 
           mapping=(site/mp).read_text()
           loader=(site/lp).read_text()
           html=(site/hp).read_text()
 
           lookup=dict(
-              json.loads(l.rstrip(',\r\n'))
-              for l in mapping.splitlines()
-              if l.startswith('["')
+           json.loads(l.rstrip(',\n\r'))
+           for l in mapping.splitlines()
+           if l.startswith('["')
           )
 
-          native=[
-              'Scripts.rxdata',
-              pre+'Animations.rxdata'
-          ]
+          updates={}
+          changed={mp,bp,lp,hp}
 
-          changed={
-              'knight/gameasync/Data/'+n
-              for n in native
-          }|{mp,lp,hp}
+          for n in ['Scripts.rxdata',pre+'Animations.rxdata']:
+           p='knight/gameasync/Data/'+n
+           k='data/'+n[:-7].lower()
 
-          keys={
-              'data/'+n.rsplit('.',1)[0].lower()
-              for n in native
-          }
+           a=(orig/p).read_bytes()
+           b=(site/p).read_bytes()
 
-          for n in native:
+           assert h(a)==base[p] and a!=b
 
-              p='knight/gameasync/Data/'+n
-              k='data/'+n.rsplit('.',1)[0].lower()
+           updates[k]=(a,b)
+           changed.add(p)
 
-              a=(orig/p).read_bytes()
-              b=(site/p).read_bytes()
+          lines=[]
+          done=set()
 
-              assert hashlib.sha256(a).hexdigest()==base[p]
-              assert a!=b
+          for l in (site/bp).read_text().splitlines(keepends=True):
+           m=re.match(r'^"([^"\n]+)":',l)
+           k=m[1] if m else None
 
-              old=lookup[k]
-              path=old.split('?')[0]
+           if k not in plan['png']:
+            lines.append(l)
+            continue
 
-              assert old==(
-                  path+'?h='+hashlib.md5(a).hexdigest()
-              )
+           q=plan['png'][k]
+           p=q['path']
+           v=json.loads(l.split(':',1)[1].strip().rstrip(','))
 
-              mapping=one(
-                  mapping,
-                  old,
-                  path+'?h='+hashlib.md5(b).hexdigest()
-              )
+           a=base64.b64decode(v[2].split(',')[1])
+           b=(w/'art'/q['file']).read_bytes()
 
-          # Check every actual pack header.
-          # Native script/animation records must not have stale packed copies.
-          # Do not rebuild or modify resource packs.
+           assert h(a)==q['old']==base[p]
+           assert h(b)==q['new'] and a!=b
 
-          pack_count=0
+           if not partial:
+            assert (site/p).read_bytes()==a,p
 
-          for p in sorted(
-              (site/'knight/assets').glob('*.pack')
-          ):
+           (site/p).parent.mkdir(parents=True,exist_ok=True)
+           (site/p).write_bytes(b)
 
-              with p.open('rb') as f:
+           updates[k]=(a,b)
+           changed.add(p)
+           done.add(k)
 
-                  n=struct.unpack('<I',f.read(4))[0]
+           with Image.open(io.BytesIO(b)) as im:
+            width,height=im.size
 
-                  assert 0<n<=p.stat().st_size-4
+           lines.append(
+            json.dumps(k)+': '+
+            json.dumps([
+             width,
+             height,
+             'data:image/png;base64,'+base64.b64encode(b).decode()
+            ])+',\n'
+           )
 
-                  head=json.loads(f.read(n))
+          assert len(done)==352
+          assert done==set(plan['png'])
 
-              assert not keys&{
-                  r[0].lower()
-                  for r in head['files']
-              },p
+          for k,(a,b) in updates.items():
+           old=lookup[k]
+           path=old.split('?')[0]
 
-              pack_count+=1
+           assert old==path+'?h='+md(a),k
 
-          assert pack_count==sum(
-              k.startswith('knight/assets/') and
-              k.endswith('.pack')
-              for k in base
-          )
+           mapping=one(mapping,old,path+'?h='+md(b))
 
-          assert pack_count==50
+          (site/mp).write_text(mapping)
+          (site/bp).write_text(''.join(lines))
 
-          assets=json.loads(
-              (w/'death-assets.json').read_text()
-          )
+          packs={}
 
-          legacy=json.loads(
-              re.search(
-                  r'var legacyFiles=(\[.*?\]);',
-                  loader
-              ).group(1)
-          )
+          # Update only the changed entries of existing resource packs.
 
-          legacy_keys={
-              r[2].split('?')[0]
-              .removeprefix('gameasync/')
-              .rsplit('.',1)[0]
-              .lower()
-              for r in legacy
-          }
+          if not partial:
+           paths=sorted(
+            k for k in base
+            if k.startswith('knight/assets/') and k.endswith('.pack')
+           )
 
-          existing47=json.loads(
-              re.search(
-                  r"prepareExtraFiles\('sl69soundmonster-se',(\[[^\]]*\])\)",
-                  loader
-              ).group(1)
-          )
+           assert len(paths)==50
 
-          assert set().union(
-              *(set(v) for v in assets.values())
-          )<=lookup.keys()
+           for rel in paths:
+            p=site/rel
+            raw=p.read_bytes()
 
-          for v in assets.values():
+            assert h(raw)==base[rel]
 
-              for k in v:
+            n=struct.unpack_from('<I',raw)[0]
+            head=json.loads(raw[4:4+n])
+            body=raw[4+n:]
 
-                  p=(
-                      'knight/gameasync/'+
-                      lookup[k].split('?')[0]
-                  )
+            rows=head['files']
+            keys=[r[0] for r in rows]
 
-                  assert p in base
-                  assert (site/p).is_file(),k
+            assert len(keys)==len(set(keys))
 
-          # Exclude resources already covered by the legacy preparation
-          # and the existing Map047 monster preload group.
+            targets=set(keys)&updates.keys()
 
-          extra={
-              mid:sorted(
-                  set(v)-
-                  legacy_keys-
-                  (set(existing47) if mid=='47' else set())
-              )
-              for mid,v in assets.items()
-          }
+            if not targets:continue
 
-          extra={
-              mid:v
-              for mid,v in extra.items()
-              if v
-          }
+            dest=bytearray()
+            newrows=[list(r) for r in rows]
+            pos=0
 
-          assert extra['47']==[
-              'audio/se/\uc90d\uae30'
-          ]
+            for i in sorted(range(len(rows)),key=lambda i:rows[i][1]):
+             k,off,length=rows[i]
 
-          assert len(extra)==35
-          assert sum(map(len,extra.values()))==532
+             assert pos<=off and off+length<=len(body)
 
-          # Reuse the existing map-entry preparation and cache.
-          # Only the current map's missing death resources are requested.
-          # No new gameplay update loop or bitmap allocations.
+             dest+=body[pos:off]
+             payload=body[off:off+length]
+
+             if k in targets:
+              assert payload==updates[k][0],(rel,k)
+              payload=updates[k][1]
+
+             newrows[i]=[k,len(dest),len(payload)]
+             dest+=payload
+             pos=off+length
+
+            dest+=body[pos:]
+            head['files']=newrows
+
+            for a,b in zip(rows,newrows):
+             assert a[0]==b[0]
+
+             assert dest[b[1]:b[1]+b[2]]==(
+              updates[a[0]][1]
+              if a[0] in targets
+              else body[a[1]:a[1]+a[2]]
+             )
+
+            nh=json.dumps(
+             head,ensure_ascii=False,separators=(',',':')
+            ).encode()
+
+            p.write_bytes(struct.pack('<I',len(nh))+nh+dest)
+
+            changed.add(rel)
+            packs[rel]=len(targets)
+
+            pattern=(
+             re.escape(p.name)+
+             r'(\?v=[^\x27\x22&]+&h=)'+
+             base[rel][:16]
+            )
+
+            loader,n=re.subn(
+             pattern,
+             lambda m:p.name+m[1]+sha(p)[:16],
+             loader
+            )
+
+            if not n:
+             mid=re.fullmatch(r'map-(\d{3})-v229r115\.pack',p.name)
+
+             assert mid,rel
+
+             loader=one(
+              loader,
+              "mid===47?'",
+              f"mid==={int(mid[1])}?'{p.name}?v=V6.15&h={sha(p)[:16]}':mid===47?'"
+             )
+
+            else:
+             assert n==1
+
+          # Remove visual-only level-up resource preparation.
 
           loader=one(
-              loader,
-              "  var version='V6.15';",
-              "  var version='V6.15';\n"
-              "  var deathAssets="+
-              json.dumps(
-                  extra,
-                  ensure_ascii=False,
-                  separators=(',',':')
-              )+";"
+           loader,
+           "      'graphics/animations/\ub808\ubca8\uc5c5\uc774\ud399\ud2b8',\n",
+           ''
           )
 
-          loader=one(
-              loader,
-              ']).then(function(){return result;});',
-              ''']).then(function(){
-                  var keys=deathAssets[mid];
-                  return keys&&keys.length?prepareExtraFiles('death'+mid,keys).then(function(){return result;}):result;
-                });'''
-          )
+          (site/lp).write_text(loader)
 
-          write(site/mp,mapping)
-          write(site/lp,loader)
-
-          for k,v in [
-              (mp,'v6.15'),
-              (lp,'V6.15')
+          for k,v,n in [
+           (mp,'v6.15',1),
+           (bp,'v6.15',2),
+           (lp,'V6.15',1)
           ]:
+           rel=k.removeprefix('knight/')
 
-              rel=k.removeprefix('knight/')
+           html=one(
+            html,
+            rel+'?v='+v+'&h='+base[k][:16],
+            rel+'?v='+v+'&h='+sha(site/k)[:16],
+            n
+           )
 
-              html=one(
-                  html,
-                  rel+'?v='+v+'&h='+base[k][:16],
-                  rel+'?v='+v+'&h='+sha(site/k)[:16]
-              )
-
-          write(site/hp,html)
+          (site/hp).write_text(html)
 
           new=dict(base)
 
           for k in changed:
+           new[k]=sha(site/k)
+           assert new[k]!=base[k],k
 
-              new[k]=sha(site/k)
+          assert {k for k in base if base[k]!=new[k]}==changed
 
-              assert new[k]!=base[k],k
+          if not partial:
+           assert {
+            p.relative_to(site).as_posix():sha(p)
+            for p in site.rglob('*') if p.is_file()
+           }==new and len(new)==6836
 
-          actual={
-              p.relative_to(site).as_posix():sha(p)
-              for p in site.rglob('*')
-              if p.is_file()
-          }
-
-          assert actual==new
-          assert len(new)==6836
-
-          assert {
-              k for k in base
-              if base[k]!=new[k]
-          }==changed
-
-          (w/'runtime-v615-fixed.json').write_text(
-              json.dumps(
-                  new,
-                  ensure_ascii=False,
-                  indent=2
-              ),
-              encoding='utf-8'
-          )
-
-          report=json.loads(
-              (w/'native-report.json').read_text()
+          (w/'runtime-v615-common.json').write_text(
+           json.dumps(new,ensure_ascii=False,indent=2)
           )
 
           report.update(
-              changed_files=sorted(changed),
-              preload_maps=len(extra),
-              preload_refs=sum(map(len,extra.values())),
-              new_runtime_update_methods=0,
-              full_pack_headers_checked=pack_count,
-              gameplay_verified=False,
-              fps_verified=False
+           png=len(done),
+           matches=plan['matches'],
+           pack_changes=packs,
+           changed_files=sorted(changed),
+           full_runtime_verified=not partial,
+           new_update_methods=0
           )
 
           (w/'report.json').write_text(
-              json.dumps(
-                  report,
-                  ensure_ascii=False,
-                  indent=2
-              ),
-              encoding='utf-8'
+           json.dumps(report,ensure_ascii=False,indent=2)
           )
 
-          print('PASS all 50 original pack headers')
-          print('PASS existing map-entry preparation')
-          print('PASS five changed runtime files')
-          print('PASS all other runtime files unchanged')
+          print(
+           'PASS',len(done),
+           'images, mapping, bitmap and HTML references; full runtime:',
+           not partial
+          )
           PY_INSTALL
-
-          python3 -m py_compile "$w/install.py"
-
-          python3 "$w/install.py" "$w" \
-            | tee "$w/diagnostics/install.txt"
-
-          node --check "$w/site/knight/gameasync/mapping.js"
-
-          node --check "$w/site/knight/js/sl-assets-v229r115.js"
-
-      - name: Verify and reclassify complete source
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          w=/tmp/sl615fix
 
           cat > "$w/reindex.py" <<'PY_REINDEX'
           from pathlib import Path
@@ -1413,26 +1742,20 @@ jobs:
           lib=s/'library'
 
           def get(p):
-              return json.loads(
-                  p.read_text(encoding='utf-8')
-              )
+           return json.loads(p.read_text(encoding='utf-8'))
 
           def put(p,o):
-              p.write_text(
-                  json.dumps(
-                      o,
-                      ensure_ascii=False,
-                      indent=2
-                  ),
-                  encoding='utf-8'
-              )
+           p.write_text(
+            json.dumps(o,ensure_ascii=False,indent=2),
+            encoding='utf-8'
+           )
 
           def sha(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(f,'sha256').hexdigest()
+           with p.open('rb') as f:
+            return hashlib.file_digest(f,'sha256').hexdigest()
 
           old=get(s/'inventory/runtime-v615.json')
-          new=get(w/'runtime-v615-fixed.json')
+          new=get(w/'runtime-v615-common.json')
           report=get(w/'report.json')
 
           a=get(s/'ruby/manifest.json')['scripts']
@@ -1441,351 +1764,265 @@ jobs:
           assert len(a)==len(b)==137
 
           assert [
-              i for i,(x,y) in enumerate(zip(a,b))
-              if x!=y
-          ]==[21,26,69,72]
+           i for i,(x,y) in enumerate(zip(a,b)) if x!=y
+          ]==report['slots']
 
           funcs=defaultdict(list)
           methods=[]
 
           for x,y in zip(a,b):
 
-              assert [
-                  (
-                      m['owner'],
-                      m['name'],
-                      m['category']
-                  )
-                  for m in x['methods']
-              ]==[
-                  (
-                      m['owner'],
-                      m['name'],
-                      m['category']
-                  )
-                  for m in y['methods']
-              ]
+           assert [
+            (m['owner'],m['name'],m['category'])
+            for m in x['methods']
+           ]==[
+            (m['owner'],m['name'],m['category'])
+            for m in y['methods']
+           ]
 
-              u=b''.join(
-                  (s/q['file']).read_bytes()
-                  for q in x['parts']
-              ).split(b'\n')
+           u=b''.join(
+            (s/q['file']).read_bytes()
+            for q in x['parts']
+           ).split(b'\n')
 
-              v=b''.join(
-                  (r/q['file']).read_bytes()
-                  for q in y['parts']
-              ).split(b'\n')
+           v=b''.join(
+            (r/q['file']).read_bytes()
+            for q in y['parts']
+           ).split(b'\n')
 
-              for m,n in zip(
-                  x['methods'],
-                  y['methods']
-              ):
+           for m,n in zip(x['methods'],y['methods']):
 
-                  if u[
-                      m['first_line']-1:m['last_line']
-                  ]!=v[
-                      n['first_line']-1:n['last_line']
-                  ]:
+            if u[m['first_line']-1:m['last_line']]!=v[
+             n['first_line']-1:n['last_line']
+            ]:
+             methods.append([x['slot'],m['owner'],m['name']])
 
-                      methods.append([
-                          x['slot'],
-                          m['owner'],
-                          m['name']
-                      ])
-
-                  funcs[n['category']].append(dict(
-                      slot=y['slot'],
-                      owner=n['owner'],
-                      name=n['name'],
-                      first_line=n['first_line'],
-                      last_line=n['last_line']
-                  ))
+            funcs[n['category']].append(dict(
+             slot=y['slot'],
+             owner=n['owner'],
+             name=n['name'],
+             first_line=n['first_line'],
+             last_line=n['last_line']
+            ))
 
           assert sum(map(len,funcs.values()))==1419
-
-          assert methods==[
-              [21,'Game_Map','sl518_refresh_fast_event'],
-              [21,'Game_Map','refresh'],
-              [21,'Game_Map','update'],
-              [69,'Interpreter','setup_starting_event'],
-              [72,'Interpreter','command_122'],
-              [72,'Interpreter','command_123']
-          ]
 
           d=get(s/'data/manifest.json')
           e=get(r/'data/manifest.json')
 
-          assert len(d)==len(e)==119
-
           pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
 
+          assert len(d)==len(e)==119
+
           assert [
-              x['name']
-              for x,y in zip(d,e)
-              if x!=y
-          ]==[
-              pre+'Animations.rxdata'
-          ]
+           x['name'] for x,y in zip(d,e) if x!=y
+          ]==[pre+'Animations.rxdata']
 
           for x,y in zip(d,e):
-
-              assert x['name']==y['name']
-
-              assert x.get('fields',[])==y.get('fields',[])
-
-              assert sha(
-                  r/y['file']
-              )==new[
-                  'knight/gameasync/Data/'+y['name']
-              ]
+           assert x['name']==y['name']
+           assert x.get('fields',[])==y.get('fields',[])
+           assert sha(r/y['file'])==new['knight/gameasync/Data/'+y['name']]
 
           wa={
-              x['path']:x
-              for x in get(s/'web/manifest.json')
+           x['path']:x
+           for x in get(s/'web/manifest.json')
           }
 
           wb={
-              x['path']:x
-              for x in get(r/'web/manifest.json')
+           x['path']:x
+           for x in get(r/'web/manifest.json')
           }
 
-          assert set(wa)==set(wb)
-          assert len(wb)==20
+          assert set(wa)==set(wb) and len(wb)==20
 
           assert {
-              k for k in wa
-              if wa[k]!=wb[k]
+           k for k in wa if wa[k]!=wb[k]
           }=={
-              'knight/gameasync/mapping.js',
-              'knight/index.html',
-              'knight/js/sl-assets-v229r115.js'
+           'knight/gameasync/mapping.js',
+           'knight/gameasync/bitmap-map.js',
+           'knight/index.html',
+           'knight/js/sl-assets-v229r115.js'
           }
 
           for k,q in wb.items():
+           assert sha(r/q['file'])==q['sha256']==new[k]
 
-              assert sha(
-                  r/q['file']
-              )==q['sha256']==new[k]
+          history=lib/'history/v615-before-common-791'
 
-          history=lib/'history/v615-before-center-death-fix'
+          history.mkdir(parents=True,exist_ok=False)
 
-          history.mkdir(
-              parents=True,
-              exist_ok=False
-          )
+          for n in (
+           'function-index.json',
+           'graphics-identities.json',
+           'monster-sound-index.json'
+          ):
+           shutil.copyfile(lib/n,history/n)
 
-          shutil.copyfile(
-              lib/'function-index.json',
-              history/'function-index.json'
-          )
+          put(lib/'function-index.json',dict(funcs))
 
-          put(
-              lib/'function-index.json',
-              dict(funcs)
-          )
+          gfx=get(lib/'graphics-identities.json')
+          groups=defaultdict(list)
+
+          for k,h in new.items():
+           if '/Graphics/' in k:
+            groups[h].append(k)
+
+          gfx['duplicate_content']={
+           h:sorted(v) for h,v in groups.items() if len(v)>1
+          }
+
+          put(lib/'graphics-identities.json',gfx)
+
+          sound=get(lib/'monster-sound-index.json')
+
+          sound['v615_common_death']={
+           'map':47,
+           'trigger':'first live-to-death page transition',
+           'legacy_death_audio':{
+            '26':'Audio/SE/\uc624\uc804\uc0ac\ub9dd',
+            '27':'Audio/SE/\ud751\uae30\uc0ac\uc8fd\uc74c',
+            '28':'Audio/SE/\ucee4\uce20\uc8fd\uc74c'
+           }
+          }
+
+          put(lib/'monster-sound-index.json',sound)
 
           for n in ('ruby','data','web'):
-
-              shutil.rmtree(s/n)
-
-              shutil.move(r/n,s/n)
+           shutil.rmtree(s/n)
+           shutil.move(r/n,s/n)
 
           shutil.copyfile(
-              s/'inventory/runtime-v615.json',
-              s/'inventory/runtime-v615-before-death-fix.json'
+           s/'inventory/runtime-v615.json',
+           s/'inventory/runtime-v615-before-common-791.json'
           )
 
-          put(
-              s/'inventory/runtime-v615.json',
-              new
-          )
+          put(s/'inventory/runtime-v615.json',new)
 
           report.update(
-              changed_methods=methods,
-              baseline_run=49435657065,
-              version='V6.15',
-              scratch_comparisons=4203,
-              death_refresh_scenarios=467
+           changed_methods=methods,
+           baseline_run=49463385027,
+           version='V6.15'
           )
 
           put(w/'report.json',report)
 
           put(
-              s/'inventory/verification-v615-death-fix.json',
-              report
+           s/'inventory/verification-v615-common.json',
+           report
           )
 
-          dest=s/'tools/v615-death-fix'
-
+          dest=s/'tools/v615-common'
           dest.mkdir()
 
           for n in (
-              'patch.rb',
-              'test.rb',
-              'install.py',
-              'reindex.py',
-              'death-assets.json'
+           'native.rb',
+           'art.py',
+           'test.rb',
+           'install.py',
+           'reindex.py',
+           'native.json',
+           'art-plan.json'
           ):
+           shutil.copyfile(w/n,dest/n)
 
-              shutil.copyfile(w/n,dest/n)
+          with (s/'README.md').open('a',encoding='utf-8') as f:
+           f.write(
+            '\n## V6.15 Map047 common origin\n'
+            'Baseline 49463385027. Original SPR origins and all shared '
+            'attack references; local death/respawn refresh and '
+            'level-up visual removal. Browser gameplay/FPS pending.\n'
+           )
 
-          with (s/'README.md').open(
-              'a',
-              encoding='utf-8'
-          ) as f:
-
-              f.write(
-                  '\n## V6.15 center/death correction\n'
-                  'Baseline 49435657065. '
-                  'Restore original four SPR origins and attack cells; '
-                  'scope death scratch/self-switch refresh and map-entry death assets. '
-                  'No added game files or update methods. '
-                  'Browser FPS/gameplay pending.\n'
-              )
-
-          print('PASS 137 script slots')
-          print('PASS 1419 existing methods')
-          print('PASS only six existing methods changed')
-          print('PASS 119 native data files')
-          print('PASS 20 web source files')
+          print(
+           'PASS 137 slots / 1419 methods / 119 data / 20 web',
+           methods
+          )
           PY_REINDEX
 
-          python3 -m py_compile "$w/reindex.py"
+          python3 "$w/verify.py" "$w" base
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pil python3-numpy
+
+          gh api repos/gowellsik-hue/Game/actions/artifacts/15444431459/zip \
+            > "$w/archives/sanctuary-v53-complete-coverage.zip"
+
+          for pair in \
+            1:15441797360 \
+            4:15441527745 \
+            5:15441309516 \
+            6:15442836053 \
+            8:15441834177 \
+            9:15442463096
+          do
+            gh api "repos/gowellsik-hue/Game/actions/artifacts/${pair#*:}/zip" \
+              > "$w/archives/sanctuary-shadow-part-${pair%:*}.zip"
+          done
+
+          ruby -c "$w/native.rb"
+          ruby -c "$w/test.rb"
+
+          /usr/bin/python3 -m py_compile \
+            "$w/art.py" \
+            "$w/install.py" \
+            "$w/reindex.py" \
+            "$w/verify.py"
+
+          ruby "$w/native.rb" "$w" "$w/site" export
+
+          /usr/bin/python3 "$w/art.py" "$w" "$w/site" "$w/archives" \
+            | tee "$w/diagnostics/art.txt"
+
+          ruby "$w/native.rb" "$w" "$w/site" patch \
+            | tee "$w/diagnostics/native.txt"
+
+          ruby "$w/test.rb" "$w" "$w/site" \
+            | tee "$w/diagnostics/test.txt"
+
+          /usr/bin/python3 "$w/install.py" "$w" "$w/site" "$w/baseline-runtime" \
+            | tee "$w/diagnostics/install.txt"
+
+          for p in \
+            knight/gameasync/mapping.js \
+            knight/gameasync/bitmap-map.js \
+            knight/js/sl-assets-v229r115.js
+          do
+            node --check "$w/site/$p"
+          done
+
+      - name: Reclassify and verify complete runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          w=/tmp/sl615common
 
           ruby "$w/source/tools/organize.rb" organize \
-            "$w/site/knight/gameasync/Data" \
-            "$w/reorg"
+            "$w/site/knight/gameasync/Data" "$w/reorg"
 
           python3 "$w/source/tools/web.py" organize \
-            "$w/site" \
-            "$w/reorg"
+            "$w/site" "$w/reorg"
 
           python3 "$w/reindex.py" "$w" \
             | tee "$w/diagnostics/classification.txt"
 
-          cp "$w/report.json" "$w/diagnostics/report.json"
-          cp "$w/death-assets.json" "$w/diagnostics/death-assets.json"
-
-      - name: Verify complete V6.15 reconstruction and change scope
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          w=/tmp/sl615fix
-
           mkdir -p "$w/verify/knight/gameasync/Data"
 
           ruby "$w/source/tools/organize.rb" rebuild \
-            "$w/source" \
-            "$w/verify/knight/gameasync/Data"
+            "$w/source" "$w/verify/knight/gameasync/Data"
 
           python3 "$w/source/tools/web.py" rebuild \
-            "$w/source" \
-            "$w/verify"
+            "$w/source" "$w/verify"
 
-          python3 - "$w" <<'PY_FINAL'
-          from pathlib import Path
-          import hashlib,json,sys
+          python3 "$w/verify.py" "$w" final \
+            | tee "$w/diagnostics/verification.txt"
 
-          w=Path(sys.argv[1])
-          site=w/'site'
-          verify=w/'verify'
+          cp "$w/report.json" "$w/diagnostics/report.json"
 
-          old=json.loads(
-              (
-                  w/'source/inventory/runtime-v615-before-death-fix.json'
-              ).read_text()
-          )
-
-          new=json.loads(
-              (
-                  w/'source/inventory/runtime-v615.json'
-              ).read_text()
-          )
-
-          def sha(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(
-                      f,'sha256'
-                  ).hexdigest()
-
-          assert set(old)==set(new)
-          assert len(old)==len(new)==6836
-
-          assert {
-              p.relative_to(site).as_posix():sha(p)
-              for p in site.rglob('*')
-              if p.is_file()
-          }==new
-
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-
-          expected={
-              'knight/gameasync/Data/Scripts.rxdata',
-              'knight/gameasync/Data/'+pre+'Animations.rxdata',
-              'knight/gameasync/mapping.js',
-              'knight/js/sl-assets-v229r115.js',
-              'knight/index.html'
-          }
-
-          assert {
-              k for k in old
-              if old[k]!=new[k]
-          }==expected
-
-          files=[
-              p for p in verify.rglob('*')
-              if p.is_file()
-          ]
-
-          assert len(files)==140
-
-          for p in files:
-
-              k=p.relative_to(verify).as_posix()
-
-              assert sha(p)==new[k]==sha(site/k)
-
-          assert all(
-              old[k]==new[k]
-              for k in old
-              if '/Graphics/' in k
-          )
-
-          assert all(
-              old[k]==new[k]
-              for k in old
-              if '/Audio/' in k
-          )
-
-          assert all(
-              old[k]==new[k]
-              for k in old
-              if k.endswith('.pack')
-          )
-
-          assert all(
-              old[k]==new[k]
-              for k in old
-              if '/Data/' in k and 'Map' in k
-          )
-
-          print('PASS complete V6.15 reconstruction')
-          print('PASS all 140 classified runtime files')
-          print('PASS all 6836 runtime files')
-          print('PASS exact five-file change scope')
-          print('PASS all graphics unchanged')
-          print('PASS all audio unchanged')
-          print('PASS all packs unchanged')
-          print('PASS all map data unchanged')
-          PY_FINAL
-
-      - name: Package classified V6.15 sources
+      - name: Package complete classified source
         shell: bash
         run: |
           set -euo pipefail
-
-          w=/tmp/sl615fix
+          w=/tmp/sl615common
           s="$w/source"
 
           tar -czf "$w/packages/source-ruby.tar.gz" \
@@ -1795,8 +2032,7 @@ jobs:
             -C "$s" data
 
           tar -czf "$w/packages/source-web.tar.gz" \
-            --exclude='web/resource-index' \
-            -C "$s" web
+            --exclude='web/resource-index' -C "$s" web
 
           tar -czf "$w/packages/source-index.tar.gz" \
             -C "$s" web/resource-index
@@ -1806,9 +2042,7 @@ jobs:
 
           (
             cd "$w/packages"
-
             sha256sum source-*.tar.gz > SHA256SUMS.txt
-
             sha256sum -c SHA256SUMS.txt
           )
 
@@ -1817,10 +2051,8 @@ jobs:
             "$w/package-test/runtime/knight/gameasync/Data"
 
           for n in ruby data web index library; do
-
             tar -xzf "$w/packages/source-$n.tar.gz" \
               -C "$w/package-test/source"
-
           done
 
           ruby "$w/package-test/source/tools/organize.rb" rebuild \
@@ -1831,20 +2063,15 @@ jobs:
             "$w/package-test/source" \
             "$w/package-test/runtime"
 
-          diff -qr \
-            "$w/verify" \
-            "$w/package-test/runtime"
-
-          diff -qr \
-            "$s" \
-            "$w/package-test/source"
+          diff -qr "$w/verify" "$w/package-test/runtime"
+          diff -qr "$s" "$w/package-test/source"
 
       - name: Upload V6.15 diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sl615-shadow-death-diagnostics
-          path: /tmp/sl615fix/diagnostics/
+          path: /tmp/sl615common/diagnostics/
           if-no-files-found: warn
           retention-days: 90
 
@@ -1852,7 +2079,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sl615-source-ruby
-          path: /tmp/sl615fix/packages/source-ruby.tar.gz
+          path: /tmp/sl615common/packages/source-ruby.tar.gz
           if-no-files-found: error
           retention-days: 90
 
@@ -1860,7 +2087,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sl615-source-data
-          path: /tmp/sl615fix/packages/source-data.tar.gz
+          path: /tmp/sl615common/packages/source-data.tar.gz
           if-no-files-found: error
           retention-days: 90
 
@@ -1868,7 +2095,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sl615-source-web
-          path: /tmp/sl615fix/packages/source-web.tar.gz
+          path: /tmp/sl615common/packages/source-web.tar.gz
           if-no-files-found: error
           retention-days: 90
 
@@ -1876,7 +2103,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sl615-source-index
-          path: /tmp/sl615fix/packages/source-index.tar.gz
+          path: /tmp/sl615common/packages/source-index.tar.gz
           if-no-files-found: error
           retention-days: 90
 
@@ -1884,7 +2111,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sl615-source-library
-          path: /tmp/sl615fix/packages/source-library.tar.gz
+          path: /tmp/sl615common/packages/source-library.tar.gz
           if-no-files-found: error
           retention-days: 90
 
@@ -1892,24 +2119,22 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sl615-source-checksums
-          path: /tmp/sl615fix/packages/SHA256SUMS.txt
+          path: /tmp/sl615common/packages/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 90
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: /tmp/sl615fix/site
+          path: /tmp/sl615common/site
           retention-days: 90
 
   deploy:
     needs: build
     runs-on: ubuntu-24.04
-
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
       - name: Deploy GitHub Pages
         id: deployment
