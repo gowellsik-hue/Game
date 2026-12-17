@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V6.18 | Deduplicate Items and Inn Save
+name: build-slknight-web.yml | V6.19 | Companion Recovery and Monster Navigation
 "on":
   workflow_dispatch:
   push:
@@ -14,28 +14,28 @@ jobs:
       LC_ALL: C.UTF-8
       PYTHONUNBUFFERED: "1"
     steps:
-      - name: Restore exact V6.17 deployment
+      - name: Restore exact V6.18 deployment
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 49964121750
+          run-id: 49971597061
           name: github-pages
           github-token: ${{ github.token }}
-          path: /tmp/sl618dedup/base-pages
+          path: /tmp/sl619nav/base-pages
       - name: Restore exact classified source
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 49964121750
-          pattern: sl617-source-*
+          run-id: 49971597061
+          pattern: sl618-source-*
           merge-multiple: true
           github-token: ${{ github.token }}
-          path: /tmp/sl618dedup/baseline
-      - name: Consolidate item IDs and correct inn saves
+          path: /tmp/sl619nav/baseline
+      - name: Repair shared navigation
         shell: bash
         run: |
           set -euo pipefail
-          w=/tmp/sl618dedup
+          w=/tmp/sl619nav
           mkdir -p "$w/site" "$w/source" "$w/packages" "$w/diagnostics" "$w/baseline-runtime/knight/gameasync/Data"
           tar -xf "$w/base-pages/artifact.tar" -C "$w/site"
           (cd "$w/baseline" && sha256sum -c SHA256SUMS.txt)
@@ -44,282 +44,594 @@ jobs:
           done
           ruby "$w/source/tools/organize.rb" rebuild "$w/source" "$w/baseline-runtime/knight/gameasync/Data"
           python3 "$w/source/tools/web.py" rebuild "$w/source" "$w/baseline-runtime"
-          cat > "$w/dedup.rb" <<'SL618_DEDUP_RB'
-          module SL618Items
-            IDS=[{7=>1088},{26=>1049},{158=>1079,169=>1083}]
-            INNS={47=>[4,372,138],48=>[17,409,402]}
-            def self.id(kind,id)
-              IDS[kind][id] || id
-            end
-            def self.goods(rows)
-              seen={}
-              rows.map do |g|
-                next g unless IDS[g[0]]
-                n=g.dup
-                n[1]=id(g[0],g[1])
-                # Only collapse offers involving an old alias or an identical canonical offer.
-                key=n
-                next nil if seen[key] && IDS[g[0]].values.include?(n[1])
-                seen[key]=true
-                n
-              end.compact
-            end
-            def self.merge_counts(h,kind)
-              return unless h
-              IDS[kind].each do |old,newid|
-                n=h[old].to_i
-                if n>0
-                  h[newid]=h[newid].to_i+n
-                end
-                if h.is_a?(Hash)
-                  h.delete(old)
-                elsif old<h.size
-                  h[old]=nil
-                end
-              end
-            end
-            def self.migrate(party,actors,hotbar)
-              [:@items,:@weapons,:@armors,:@deposit_item,:@deposit_weapon,:@deposit_armor].each_with_index do |f,i|
-                merge_counts(party.instance_variable_get(f),i%3)
-              end
-              (actors.instance_variable_get(:@data)||[]).each do |a|
-                next unless a && a!=0
-                [:@weapon_id,:@armor1_id,:@armor2_id,:@armor3_id,:@armor4_id].each_with_index do |f,i|
-                  v=a.instance_variable_get(f)
-                  a.instance_variable_set(f,id(i==0 ? 1 : 2,v)) if v
-                end
-                [:@weapon_ids,:@armor_ids].each_with_index do |f,i|
-                  v=a.instance_variable_get(f)
-                  v.map!{|n|id(i+1,n)} if v.is_a?(Array)
-                end
-              end
-              hotbar.map!{|n|id(0,n)} if hotbar.is_a?(Array)
-            end
-            def self.save_location(mapid,eventid)
-              row=INNS[mapid]
-              row && row[0]==eventid ? row[1,2] : nil
-            end
-          end
-          SL618_DEDUP_RB
-          cat > "$w/fix.rb" <<'SL618_FIX_RB'
+          cat > "$w/fix.rb" <<'SL619_FIX_RB'
           require 'zlib'
           require 'json'
-          require 'digest'
-          s,root,helper=ARGV
-          eval(File.read(s+'/tools/organize.rb').split(/^mode,source,dest=ARGV/)[0])
-          %w[Actor Class Enemy Item Weapon Armor Skill State MapInfo System].each{|n|RPG.const_set(n, ::Class.new) unless RPG.const_defined?(n,false)}
-          RPG::Enemy.const_set(:Action,Class.new)
-          def v(o,k);o.instance_variable_get("@"+k.to_s);end
-          def set(o,k,x);o.instance_variable_set("@"+k.to_s,x);end
+          sp=ARGV.fetch(0)
+          rows=Marshal.load(File.binread(sp))
+          old=rows.map{|r|Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')}
+          ss=old.map{|r|r.gsub("\r\n","\n")}
+          t=ss[25]
           def one(t,a,b)
-           raise "bad anchor #{a.inspect}: #{t.scan(a).size}" unless t.scan(a).size==1
+           raise "anchor #{a[0,90].inspect}: #{t.scan(a).size}" unless t.scan(a).size==1
            t.sub(a){b}
           end
-          eval(File.read(helper))
-          MAP=SL618Items::IDS
-          report={}
-          # All nonempty item databases, preserve indices and leave only blank legacy placeholders.
-          %w[Items Weapons Armors].each_with_index do |k,kind|
-           p=Dir[root+"/*#{k}.rxdata"].find{|f|File.size(f)>10}
-           a=Marshal.load(File.binread(p))
-           MAP[kind].each do |old,newid|
-            x,y=a[old],a[newid]
-            raise 'unexpected name' unless text(v(x,:name)).gsub(/\s+/,'')==text(v(y,:name)).gsub(/\s+/,'')
-            set(x,:name,'')
-           end
-           File.binwrite(p,Marshal.dump(a))
-           report[k]=MAP[kind]
-          end
-          # Remap only typed inventory references; event text replacements are restricted to typed calls/DB lookups.
-          def remap_script(t)
-           t.gsub(/(\$game_party\.(?:gain|lose)_(item|weapon|armor)\(\s*)(\d+)(?=\s*[,\)])/) do
-            a=$1;k=%w[item weapon armor].index($2);n=$3.to_i
-            a+SL618Items.id(k,n).to_s
-           end.gsub(/(\$data_(items|weapons|armors)\[\s*)(\d+)(?=\s*\])/) do
-            a=$1;k=%w[items weapons armors].index($2);n=$3.to_i
-            a+SL618Items.id(k,n).to_s
-           end.gsub(/SL65Scroll\.use\(7\)/,'SL65Scroll.use(1088)')
-          end
-          def walk(x,seen,counts)
-           return if x.nil? || x.is_a?(Numeric)||x.is_a?(String)||x.is_a?(Symbol)||x==true||x==false||seen[x.object_id]
-           seen[x.object_id]=true
-           if x.is_a?(RPG::EventCommand)
-            c=v(x,:code);p=v(x,:parameters);k={126=>0,127=>1,128=>2}[c];idx=0
-            if [302,605].include?(c);k=p[0];idx=1
-            elsif c==111;k={8=>0,9=>1,10=>2}[p[0]];idx=1
-            elsif c==319;k=p[1]==0 ? 1 : 2;idx=2
+          t=one(t,"  RETRY=8\n","  RETRY=8\n  FOLLOW_JOB_LIMIT=4096\n  FOLLOW_FAIL_SECONDS=3\n")
+          t=one(t,"      @routes={}\n","      @routes={}\n      @follow_fail={}\n      @monster_wait=[]\n      @monster_seen={}\n      @follow_wait=nil\n")
+          # Existing shared budget, fair grants when both actor groups are waiting.
+          t=one(t,"      @searches=2\n",<<'CODE')
+                @searches=2
+                @monster_grants=0
+                @follow_grants=0
+                2.times do
+                  e=@monster_wait[0]
+                  break unless e && n-@monster_seen[e].to_i>4
+                  @monster_wait.shift
+                  @monster_seen.delete(e)
+                end
+                @follow_wait=nil if @follow_wait && n-@follow_wait>4
+          CODE
+          t=one(t,"  def self.xy(e)\n",<<'CODE')
+            def self.monster_waiting?
+              !@monster_wait.empty?
             end
-            if k && MAP[k] && MAP[k].key?(p[idx])
-             p[idx]=MAP[k][p[idx]];counts[:typed]+=1
+
+            def self.monster_turn(e)
+              n=clock
+              if !@monster_seen.key?(e)
+                @monster_wait<<e
+              end
+              @monster_seen[e]=n
+              return false if @searches<=0 || @nodes<=0 ||
+                (@searches==1 && @follow_wait && @follow_grants==0)
+              return false unless @monster_wait[0].equal?(e)
+              @monster_wait.shift
+              @monster_seen.delete(e)
+              @monster_grants+=1
+              true
             end
-            if [355,655].include?(c) && p[0].is_a?(String)
-             n=remap_script(p[0]);if n!=p[0];p[0]=n;counts[:script]+=1;end
+
+            def self.xy(e)
+          CODE
+          # Static obstruction probe excludes temporary combatants, but retains fixed NPCs and terrain.
+          t=one(t,"    def sight?(e,t,x,y)\n",<<'CODE')
+              def terrain_open?(e,x,y,d,nx,ny)
+                return false unless @map.valid?(nx,ny)
+                return false if (@blocked[[nx,ny]]||EMPTY).any?{|b|
+                  !b.equal?(e) && !b.sl46_slot &&
+                  !b.instance_variable_get(:@sl_combat_event) && !b.moving?
+                }
+                tile(x,y,d,e) && tile(nx,ny,10-d)
+              end
+
+              def sight?(e,t,x,y)
+          CODE
+          # Preserve the A* heap across frames only for a stalled follow/probe.
+          a=t.index("  def self.search(e,area,heuristic,goal)\n")
+          b=t.index("  # Transient routes:",a)
+          raise 'search bounds' unless a && b
+          t[a...b]=<<'CODE'
+            def self.search(e,area,heuristic,goal,mode=nil,job=nil)
+              clock
+              @search_status=:budget
+              if @searches<=0 || @nodes<=0 ||
+                 (mode && mode!=:monster && @searches==1 && monster_waiting? && @monster_grants==0)
+                @follow_wait=@frame if mode && mode!=:monster
+                return nil
+              end
+              if mode && mode!=:monster
+                @follow_wait=nil
+                @follow_grants+=1
+              end
+              @searches-=1
+              w=world
+              start=xy(e)
+              h=heuristic.call(*start)
+              dirs=([e.direction]+DIRS).uniq & DIRS
+              if job && job[:start]==start && job[:heap]
+                heap,cost,parent,serial,best,best_score=
+                  job.values_at(:heap,:cost,:parent,:serial,:best,:best_score)
+              else
+                if mode!=:probe
+                  direct=sl535_direct(e,w,area,heuristic,goal,dirs,h)
+                  if direct
+                    @search_status=:found
+                    job.clear if job
+                    return direct
+                  end
+                end
+                heap=[[h,h,0,start[0],start[1],0]]
+                cost={start=>0}
+                parent={}
+                serial=0
+                best=start
+                best_score=[h,0]
+              end
+              limit=[SEARCH_LIMIT,@nodes].min
+              used=0
+              while !heap.empty? && used<limit
+                _,hv,_,x,y,g=pop(heap)
+                p=[x,y]
+                used+=1
+                next unless cost[p]==g
+                if goal.call(w,x,y)
+                  @nodes-=used
+                  @search_status=:found
+                  job.clear if job
+                  return path(parent,p)
+                end
+                if ([hv,g]<=>best_score)<0
+                  best=p
+                  best_score=[hv,g]
+                end
+                dirs.each do |d|
+                  nx,ny=next_xy(x,y,d)
+                  next unless area.call(nx,ny)
+                  np=[nx,ny]
+                  ng=g+1
+                  next if cost.key?(np) && cost[np]<=ng
+                  open=mode==:probe ? w.terrain_open?(e,x,y,d,nx,ny) : w.open?(e,x,y,d,nx,ny)
+                  next unless open
+                  cost[np]=ng
+                  parent[np]=[p,d]
+                  serial+=1
+                  nh=heuristic.call(nx,ny)
+                  push(heap,[ng+nh,nh,serial,nx,ny,ng])
+                end
+                if job && cost.size>=FOLLOW_JOB_LIMIT
+                  @nodes-=used
+                  @search_status=:limited
+                  job.clear
+                  return nil
+                end
+              end
+              @nodes-=used
+              if heap.empty?
+                job.clear if job
+                @search_status=:unreachable
+                return []
+              end
+              if mode!=:probe && best!=start
+                job.clear if job
+                @search_status=:partial
+                return path(parent,best)
+              end
+              if job
+                job.replace({:start=>start,:heap=>heap,:cost=>cost,:parent=>parent,
+                  :serial=>serial,:best=>best,:best_score=>best_score})
+                @search_status=:pending
+                return nil
+              end
+              @search_status=:limited
+              nil
             end
-           elsif x.is_a?(RPG::Actor) || x.is_a?(RPG::Enemy)
-            fields=x.is_a?(RPG::Actor) ? [[:weapon_id,1],[:armor1_id,2],[:armor2_id,2],[:armor3_id,2],[:armor4_id,2]] : [[:item_id,0],[:weapon_id,1],[:armor_id,2]]
-            fields.each{|f,k|a=v(x,f);if MAP[k].key?(a);set(x,f,MAP[k][a]);counts[:typed]+=1;end}
-           elsif x.is_a?(RPG::Class)
-            [[:weapon_set,1],[:armor_set,2]].each{|f,k|a=v(x,f);next unless a;z=a.map{|i|SL618Items.id(k,i)}.uniq;if z!=a;set(x,f,z);counts[:typed]+=1;end}
-           end
-           case x;when Array;x.each{|e|walk(e,seen,counts)};when Hash;x.each_value{|e|walk(e,seen,counts)};else;x.instance_variables.each{|f|walk(x.instance_variable_get(f),seen,counts)};end
-          end
-          Dir[root+'/*.rxdata'].each do |p|
-           next unless File.basename(p)=~/(?:Map\d+|CommonEvents|Actors|Classes|Enemies|Troops)\.rxdata$/ && File.size(p)>10
-           a=Marshal.load(File.binread(p));count={typed:0,script:0};walk(a,{},count)
-           if count.values.sum>0
-            File.binwrite(p,Marshal.dump(a));report[File.basename(p)]=count
-           end
-          end
-          sp=root+'/Scripts.rxdata';rows=Marshal.load(File.binread(sp));old=rows.map{|r|Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')};ss=old.map{|r|r.gsub("\r\n","\n")}
-          ss[86]=File.read(helper)+"\n"+ss[86]
-          ss[86]=one(ss[86],'Marshal.dump([$game_player.x, $game_player.y], file)','Marshal.dump($game_temp.instance_variable_get(:@sl618_inn_save) || [$game_player.x, $game_player.y], file)')
-          ss[86]=ss[86].gsub('$game_temp.save_calling = false',"$game_temp.save_calling = false\n      $game_temp.instance_variable_set(:@sl618_inn_save,nil)")
-          ss[75]=one(ss[75],'$game_temp.save_calling = true',"$game_temp.save_calling = true\n    $game_temp.instance_variable_set(:@sl618_inn_save,SL618Items.save_location($game_map.map_id,@event_id))")
-          ss[87]=one(ss[87],'$game_party = Marshal.load(file)',"$game_party = Marshal.load(file)\n    SL618Items.migrate($game_party,$game_actors,sl_hotbar_slots)")
-          ss[53]=one(ss[53],'@shop_goods = shop_goods','@shop_goods = SL618Items.goods(shop_goods)')
-          %w[item weapon armor].each_with_index do |k,i|
-           ss[115]=one(ss[115],"def gain_#{k}(#{k}_id, n)","def gain_#{k}(#{k}_id, n)\n    #{k}_id=SL618Items.id(#{i},#{k}_id)")
-           # Over-cap merged inventory must not shrink on the next incoming reward.
-           ss[115]=one(ss[115],"[[#{k}_number(#{k}_id)+n,0].max,Weight::MAX_AMOUNT].min","[#{k}_number(#{k}_id),[[#{k}_number(#{k}_id)+n,0].max,Weight::MAX_AMOUNT].min].max")
-          end
-          ss[78]=one(ss[78],"def self.use(id)\n","def self.use(id)\n    id=SL618Items.id(0,id)\n")
-          # Native typed conditions are remapped above; dynamic reward calls are normalized at gain.
-          # Compile every slot, not just changed slots.
+
+            def self.clear_follow(e)
+              clock
+              @follow_fail.delete(e)
+            end
+
+            # Only a completed static obstruction search may start/extend the failure timer.
+            # No proof is recorded for budget exhaustion, temporary blockers or progress.
+            def self.follow_result(e,key,result,area,h,goal)
+              n=clock
+              if result==:moved || result==:arrived
+                clear_follow(e)
+                return result
+              end
+              st=@follow_fail[e]
+              if !st && result==:unreachable
+                st=@follow_fail[e]={:retry=>0,:count=>0}
+              end
+              return result unless st
+              if st[:key]!=key || st[:start]!=xy(e)
+                st[:job]=nil
+                st[:key]=key
+                st[:start]=xy(e)
+              end
+              if result==:unreachable && n>=st[:retry]
+                st[:job]||={}
+              end
+              return result unless st[:job]
+              p=search(e,area,h,goal,:probe,st[:job])
+              if p.nil?
+                if @search_status==:limited
+                  st[:job]=nil
+                  st[:retry]=n+RETRY
+                end
+                return result
+              end
+              st[:job]=nil
+              st[:retry]=n+[Graphics.frame_rate/2,RETRY].max
+              if @search_status!=:unreachable
+                st[:since]=nil
+                st[:count]=0
+                return result
+              end
+              st[:since] ||= n
+              st[:count]+=1
+              if st[:count]>=2 && n-st[:since]>=Graphics.frame_rate*FOLLOW_FAIL_SECONDS
+                return :teleport
+              end
+              result
+            end
+
+            # Keep a maximum of two still-safe steps when a monster's *same* target
+            # shifts slightly. The next normal replan uses the new actual tile.
+            def self.monster_prefix(e,r,key,area)
+              return nil unless r[0][0]==:monster && key[0]==:monster &&
+                r[0][1].equal?(key[1]) &&
+                dist(r[0][2],r[0][3],key[2],key[3])<=2 &&
+                !r[2].empty? && @nodes>0
+              d=r[2][0]
+              nx,ny=next_xy(e.x,e.y,d)
+              return nil unless area.call(nx,ny)
+              return nil if dist(nx,ny,key[2],key[3])>dist(e.x,e.y,key[2],key[3])
+              @nodes-=1
+              world.open?(e,e.x,e.y,d,nx,ny) ? r[2].first(2) : nil
+            end
+
+          CODE
+          # In cached_step, use bounded reuse for monsters and old exact-prefix logic for followers.
+          t=one(t,<<'OLD',<<'NEW')
+                  keep=sl535_shortest_prefix(
+                    e,r[2],area,heuristic,goal
+                  )
+          OLD
+                  keep=monster_prefix(e,r,key,area) if key[0]==:monster
+                  keep||=sl535_shortest_prefix(
+                    e,r[2],area,heuristic,goal
+                  )
+          NEW
+          # Keep blocked-monster cooldown on small changes to the same target.
+          t=one(t,<<'OLD',<<'NEW')
+                r=@routes[e]=[
+                  key,xy(e),keep || [],0
+                ]
+          OLD
+                retry_at=0
+                if r && key[0]==:monster && r[0][0]==:monster &&
+                   r[0][1].equal?(key[1]) && r[1]==xy(e) &&
+                   r[2].empty? && dist(r[0][2],r[0][3],key[2],key[3])<=2
+                  retry_at=r[3]
+                end
+                r=@routes[e]=[
+                  key,xy(e),keep || [],retry_at
+                ]
+          NEW
+          # Do not immediately recycle a confirmed empty search into a new search.
+          t=one(t,<<'OLD',<<'NEW')
+                p=search(
+                  e,area,heuristic,goal
+                )
+
+                return :budget unless p
+
+                r[2]=p
+                r[3]=n+RETRY
+
+                return :waiting if p.empty?
+          OLD
+                return :budget if key[0]==:monster && !monster_turn(e)
+                job=key[0]==:follow ? (r[4]||={}) : nil
+                p=search(e,area,heuristic,goal,key[0],job)
+                unless p
+                  r[3]=n+RETRY if @search_status==:limited
+                  return @search_status==:pending ? :pending : :budget
+                end
+                r[2]=p
+                r[3]=n+RETRY
+                return @search_status==:unreachable ? :unreachable : :waiting if p.empty?
+          NEW
+          t=one(t,<<'OLD',<<'NEW')
+              return nil if
+                @searches<=0 ||
+                @nodes<members.length*64
+
+              limit=[
+                FORM_LIMIT,
+                @nodes/[members.length,1].max
+              ].min
+
+              @searches-=1
+          OLD
+              available=@nodes-(monster_waiting? && @monster_grants==0 ? SEARCH_LIMIT : 0)
+              if @searches<=0 || available<members.length*64 ||
+                 (@searches==1 && monster_waiting? && @monster_grants==0)
+                @follow_wait=n unless members.empty?
+                return nil
+              end
+              limit=[
+                FORM_LIMIT,
+                available/[members.length,1].max
+              ].min
+              @follow_wait=nil
+              @follow_grants+=1
+              @searches-=1
+          NEW
+          # Nearby formation still uses the original bounded assignment.
+          t=one(t,"    start=xy(e)\n    queue=[start]\n","    return [] if cheb(e.x,e.y,px,py)>9\n    start=xy(e)\n    queue=[start]\n")
+          t=one(t,"      f=formation\n","      f=formation if cheb(e.x,e.y,px,py)<=8\n")
+          t=one(t,"        return if xy(e)==dest\n","        if xy(e)==dest\n          clear_follow(e)\n          return :arrived\n        end\n")
+          t=one(t,"        if result==:blocked ||\n","        clear_follow(e) if result==:moved\n        if result==:blocked || result==:unreachable ||\n")
+          t=one(t,"        return\n\n      end\n    end\n\n    # Travelling:","        return result\n\n      end\n    end\n\n    # Travelling:")
+          t=one(t,<<'OLD',<<'NEW')
+              return if !overlap &&
+                cheb(e.x,e.y,px,py)<=2
+          OLD
+              if !overlap && cheb(e.x,e.y,px,py)<=2
+                clear_follow(e)
+                return :arrived
+              end
+          NEW
+          t=one(t,"      dist(e.x,e.y,px,py)+6\n","      dist(e.x,e.y,px,py)+16\n")
+          t=one(t,<<'OLD',<<'NEW')
+              cached_step(
+                e,
+                [:follow,px,py,p.direction],
+                area,h,goal
+              )
+          OLD
+              key=[:follow,px,py,p.direction]
+              result=cached_step(e,key,area,h,goal)
+              follow_result(e,key,result,area,h,goal)
+          NEW
+          # Hired followers no longer reach the old distance-based warp branch.
+          # Preserve the native overlap correction ahead of pathfinding and the existing landing effect.
+          a=t.index("      # Original RGSS1 game viewport:")
+          b=t.index("      if d == 0 || SL411.sl529_cell_events",a)
+          c=t.index("      return SL534.follow(self,sl46_slot) if sl46_slot && !@move_route_forcing",b)
+          d=t.index("      return if d <= 5",c)
+          raise 'warp block bounds' unless [a,b,c,d].all?
+          warp=t[a...b]
+          overlap=t[b...c]
+          warp=one(warp,"      if d >= 12\n","      if warp_ready\n")
+          warp=one(warp,"            @sl_healer_teleport = [tx, ty, Graphics.frame_count]\n","            SL534.clear_follow(self) if sl46_slot\n            @sl_healer_teleport = [tx, ty, Graphics.frame_count]\n")
+          overlap=one(overlap,"        dirs=[10-$game_player.direction,2,4,6,8].uniq\n","        SL534.clear_follow(self) if sl46_slot\n        dirs=[10-$game_player.direction,2,4,6,8].uniq\n")
+          t[a...d]=overlap+<<'CODE'+warp+"      return if sl46_slot && !@move_route_forcing\n"
+                if sl46_slot && !@move_route_forcing
+                  warp_ready=SL534.follow(self,sl46_slot)==:teleport
+                  return unless warp_ready
+                else
+                  warp_ready=!sl46_slot && d>=12
+                end
+          CODE
+          # Death, attack and explicit forced movement cannot inherit a stale failure timer.
+          t=one(t,<<'OLD',<<'NEW')
+                return if a.hp<=0 ||
+                  @sl_healer_teleport ||
+                  @sl411_attack
+          OLD
+                if a.hp<=0 || @sl_healer_teleport || @sl411_attack
+                  SL534.clear_follow(self)
+                  return
+                end
+                SL534.clear_follow(self) if @move_route_forcing
+          NEW
+          t=one(t,"        return SL534.companion_attack(self,companion_target,w[6]=='bow')\n","        SL534.clear_follow(self)\n        return SL534.companion_attack(self,companion_target,w[6]=='bow')\n")
+          ss[25]=t
           slots=[]
-          ss.each_with_index do |t,i|
-           RubyVM::InstructionSequence.compile(t)
-           next if t==old[i].gsub("\r\n","\n")
-           slots<<i;t=t.gsub("\n","\r\n") if old[i].include?("\r\n")
-           rows[i][2]=Zlib::Deflate.deflate(t.b,9)
+          ss.each_with_index do |s,i|
+           RubyVM::InstructionSequence.compile(s)
+           next if s==old[i].gsub("\r\n","\n")
+           slots<<i
+           s=s.gsub("\n","\r\n") if old[i].include?("\r\n")
+           rows[i][2]=Zlib::Deflate.deflate(s.b,9)
           end
+          raise slots.inspect unless slots==[25]
           File.binwrite(sp,Marshal.dump(rows))
-          report[:slots]=slots
-          puts JSON.pretty_generate(report)
-          SL618_FIX_RB
-          cat > "$w/test.rb" <<'SL618_TEST_RB'
-          require 'zlib'
-          require 'stringio'
-          require 'ostruct'
-          root=ARGV[0]
-          rows=Marshal.load(File.binread(root+'/Scripts.rxdata')).map{|r|Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')}
-          def ck(v,s);raise s unless v;end
-          eval(rows[86].split(/^class Scene_Save/)[0])
-          # Use actual modified gain functions, plus minimal dependencies.
-          module Weight; MAX_AMOUNT=2000000000;end
-          class Game_Party
-           attr_accessor :actors
-           def initialize
-            @items={7=>5,1088=>3,87=>9};@weapons={26=>2,1049=>1};@armors={158=>4,1079=>3,169=>6,1083=>2}
-            @deposit_item=Array.new(1090);@deposit_item[7]=11;@deposit_item[1088]=12
-            @deposit_weapon=Array.new(1050);@deposit_weapon[26]=4;@deposit_weapon[1049]=5
-            @deposit_armor=Array.new(1084);@deposit_armor[158]=2;@deposit_armor[1079]=3;@deposit_armor[169]=4;@deposit_armor[1083]=5
-           end
-           def item_number(i);@items[i].to_i;end
-           def weapon_number(i);@weapons[i].to_i;end
-           def armor_number(i);@armors[i].to_i;end
-          end
-          # Extract the three actual method definitions from slot 115 (Ruby 3 parser compiled entire slot earlier).
-          src=rows[115].gsub("\r\n","\n")
-          %w[item weapon armor].each do |k|
-           start=src.index("def gain_#{k}(")
-           t=src[start..-1]
-           d=t.lines.take_while.with_index{|l,i| i==0 || !l.match?(/^\s*def /)}
-           body=d.join.lines.take_while{|l| !l.match?(/^\s*class /)}.join
-           # Exact body via matching the existing two block ends.
-           m=t.match(/\Adef gain_#{k}\([^\n]+\n.*?\n\s*end\n\s*end/m)
-           Game_Party.class_eval(m[0])
-          end
-          party=Game_Party.new
-          actor=Object.new;actor.instance_variable_set(:@weapon_id,26);actor.instance_variable_set(:@armor1_id,158);actor.instance_variable_set(:@armor2_id,169);actor.instance_variable_set(:@weapon_ids,[26,0]);actor.instance_variable_set(:@armor_ids,[158,169,0])
-          actors=Object.new;actors.instance_variable_set(:@data,[nil,actor])
-          hot=[7,87,1088,0]
-          SL618Items.migrate(party,actors,hot);SL618Items.migrate(party,actors,hot)
-          ck(party.item_number(1088)==8 && party.item_number(7)==0 && party.item_number(87)==9,'item migration')
-          ck(party.weapon_number(1049)==3 && party.weapon_number(26)==0,'weapon migration')
-          ck(party.armor_number(1079)==7 && party.armor_number(1083)==8,'armor migration')
-          ck(party.instance_variable_get(:@deposit_item)[1088]==23,'deposit item')
-          ck(party.instance_variable_get(:@deposit_weapon)[1049]==9,'deposit weapon')
-          ck(party.instance_variable_get(:@deposit_armor)[1079]==5 && party.instance_variable_get(:@deposit_armor)[1083]==9,'deposit armor')
-          ck(actor.instance_variable_get(:@weapon_id)==1049 && actor.instance_variable_get(:@armor_ids)==[1079,1083,0],'equipment')
-          ck(hot==[1088,87,1088,0],'hotbar')
-          party.gain_item(7,5);party.gain_weapon(26,2);party.gain_armor(169,3)
-          ck(party.item_number(1088)==13 && party.weapon_number(1049)==5 && party.armor_number(1083)==11,'old loot IDs')
-          party.gain_item(1088,-1);ck(party.item_number(1088)==12,'scroll consumption')
-          party.instance_variable_get(:@items)[1088]=Weight::MAX_AMOUNT+1;party.gain_item(7,1);ck(party.item_number(1088)==Weight::MAX_AMOUNT+1,'overflow preserves prior')
-          ck(SL618Items.goods([[0,7],[0,1088],[1,26],[1,1049],[2,158],[2,1079],[0,87]])==[[0,1088],[1,1049],[2,1079],[0,87]],'shop alias')
-          ck(SL618Items.save_location(47,4)==[372,138] && SL618Items.save_location(48,17)==[409,402] && SL618Items.save_location(47,3).nil? && SL618Items.save_location(29,4).nil?,'inn coordinates')
-          puts 'PASS migration idempotence, quantities, warehouse, equipped IDs, hotbar, old drops, consumption, cap, unique shop, inn coordinates'
-          class Scene_File;end
-          class Game_System
-           attr_accessor :save_count,:magic_number
-           def initialize;@save_count=0;end
-          end
-          class Game_Screen;end
-          class Game_Troop;end
-          class Game_SelfSwitches;end
+          puts JSON.generate({slots:slots,frame_nodes:384,frame_searches:2,follow_job_limit:4096,fail_seconds:3})
+          SL619_FIX_RB
+          cat > "$w/test.rb" <<'SL619_TEST_RB'
+          # Reuse the existing source regression harness, then exercise new real hooks.
+          base,sp=ARGV
+          ARGV.replace([sp])
+          load base
           module Graphics
-           def self.frame_count;33;end
-           def self.frame_count=(v);end
+            def self.frame_rate;40;end
           end
-          class ActorsTest
-           def initialize(a);@data=[nil,a];end
-           def [](i);@data[i];end
-           def order_items;end
+          def budget_ok
+            assert(SL534.instance_variable_get(:@nodes).between?(0,384),'node budget')
+            assert(SL534.instance_variable_get(:@searches).between?(0,2),'search budget')
           end
-          actor=Struct.new(:id,:name).new(1,'TEST')
-          # Named struct required by Marshal.
-          ActorTest=actor.class
-          $game_system=Game_System.new;$data_system=OpenStruct.new(:magic_number=>10)
-          $game_switches={};$game_variables={};$game_actors=ActorsTest.new(actor)
-          $game_party=Game_Party.new;$game_party.actors=[actor]
-          $game_player=OpenStruct.new(:x=>376,:y=>125)
-          $game_temp=Object.new
-          # Actual save and load bodies
-          eval(rows[86].split(/^class Scene_Save/)[1].prepend("class Scene_Save"))
-          eval(rows[87])
-          [ [47,4,[372,138]],[48,17,[409,402]],[47,3,[376,125]],[29,4,[376,125]] ].each do |m,e,expected|
-           $game_map=OpenStruct.new(:map_id=>m)
-           $game_temp.instance_variable_set(:@sl618_inn_save,SL618Items.save_location(m,e))
-           $game_party.actors=[actor]
-           io=StringIO.new;Scene_Save.allocate.write_save_data(io);io.rewind
-           load=Scene_Load.allocate;load.read_save_data(io)
-           ck(load.instance_variable_get(:@sl56_map_id)==m && load.instance_variable_get(:@sl56_position)==expected,'real save/load')
-           ck($game_party.actors[0].id==1,'actor preserved')
+          class Unit
+            def sl517_hit_active?;false;end
+            def character_name;'unit';end
+            def moving?;!!@moving;end
+            def mock_hire
+              @event=Struct.new(:name).new('동료 test')
+              self
+            end
           end
-          puts 'PASS actual save/load Marshal layouts; inn and non-inn locations'
-          SL618_TEST_RB
-          cat > "$w/library.rb" <<'SL618_LIBRARY_RB'
-          require 'json';require 'digest';require 'fileutils'
-          s,root=ARGV
-          eval(File.read(s+'/tools/organize.rb').split(/^mode,source,dest=ARGV/)[0])
-          def v(o,k);o.instance_variable_get("@"+k.to_s);end
-          lib=s+'/library';j=JSON.parse(File.read(lib+'/monsters.json'))
-          cache={}
-          count=0
-          j['records'].each do |key,row|
-           mid=row['map'];eid=row['event']
-           next unless [18,29,41,42,47].include?(mid)
-           m=cache[mid]||=Marshal.load(File.binread(Dir[root+"/**/*Map%03d.rxdata"%mid].find{|p|File.size(p)>10}))
-           e=v(m,:events)[eid];next unless e
-           pages=v(e,:pages);raise 'page count' unless pages.size==row['pages'].size
-           row['pages'].zip(pages).each do |r,p|
-            raw=Marshal.dump(v(p,:list));h=Digest::SHA256.hexdigest(raw)
-            next if r['commands']==h
-            # Only replace stale command hashes after verified native changes.
-            r['commands']=h
-            f=lib+'/commands/'+h+'.rxdata'
-            File.binwrite(f,raw) unless File.exist?(f)
-            raise unless Digest::SHA256.file(f).hexdigest==h
-            count+=1
-           end
+          Game_Event=Unit unless defined?(Game_Event)
+          class Symbol
+            def hp;100;end
           end
-          j['template_count']=Dir[lib+'/commands/*.rxdata'].size
-          File.write(lib+'/monsters.json',JSON.pretty_generate(j))
-          puts "PASS updated #{count} monster page reference(s)"
-          SL618_LIBRARY_RB
-          cat > "$w/finish.py" <<'SL618_FINISH_PY'
+          module SL49
+            def self.weapon(a);nil;end
+          end
+          module SL411
+            def self.sl529_cell_events(map,x,y)
+              map.events.values.select{|e|e.x==x && e.y==y}
+            end
+          end
+          module RPG
+            class AudioFile
+              def initialize(*a);end
+            end
+          end
+          class SoundProbe
+            attr_reader :count
+            def initialize;@count=0;end
+            def se_play(a);@count+=1;end
+          end
+          $game_system=SoundProbe.new
+          $game_switches={}
+          rows=Marshal.load(File.binread(sp))
+          src=Zlib::Inflate.inflate(rows[25][2]).force_encoding('UTF-8').gsub("\r\n","\n")
+          Unit.class_eval(src[/^  def move_toward_player\n.*?^  end$/m])
+          def follow_setup(x,y)
+            setup(:elf,[:knight],8)
+            e=$units[4].mock_hire
+            e.x=x;e.y=y
+            Input.dir4=8
+            e
+          end
+          # Real movement entry point: more than the old 12-tile threshold, open route.
+          e=follow_setup(2,20)
+          35.times do
+            e.move_toward_player
+            budget_ok
+            assert(!e.instance_variable_get(:@sl_healer_teleport),'open route warp')
+            Graphics.advance
+          end
+          assert(SL534.cheb(e.x,e.y,20,20)<=2,'distant hire did not catch up')
+          puts 'PASS distant hire walks through actual move_toward_player hook'
+          # Completely closed terrain: no warp before repeated proved failure for 3 seconds.
+          e=follow_setup(5,20)
+          $game_map.walls.concat([[4,20],[6,20],[5,19],[5,21]])
+          first=nil
+          170.times do |i|
+            e.move_toward_player
+            budget_ok
+            if e.instance_variable_get(:@sl_healer_teleport)
+              first=i;break
+            end
+            Graphics.advance
+          end
+          assert(first && first>=120 && first<=150,"closed route warp timing #{first.inspect}")
+          assert($game_system.count==1,'warp sound count')
+          puts "PASS enclosed hire warps after #{first} frames, not on distance"
+          # Dynamic combatants temporarily enclose the same starting tile.
+          e=follow_setup(5,20)
+          [[4,20],[6,20],[5,19],[5,21]].each_with_index do |(x,y),i|
+            m=Unit.new(80+i,x,y)
+            m.instance_variable_set(:@sl_combat_event,true)
+            $game_map.events[m.id]=m
+          end
+          180.times do
+            e.move_toward_player
+            budget_ok
+            assert(!e.instance_variable_get(:@sl_healer_teleport),'temporary blockers caused warp')
+            Graphics.advance
+          end
+          (80..83).each{|i|$game_map.events.delete(i)}
+          40.times do
+            e.move_toward_player
+            budget_ok
+            Graphics.advance
+          end
+          assert(SL534.cheb(e.x,e.y,20,20)<=2,'no catch up after transient blockers')
+          puts 'PASS temporary combatant obstruction, then walk after reopening'
+          # No search grant is not genuine failure.
+          e=follow_setup(5,20)
+          $game_map.walls.concat([[4,20],[6,20],[5,19],[5,21]])
+          200.times do
+            SL534.clock
+            SL534.instance_variable_set(:@searches,0)
+            e.move_toward_player
+            assert(!e.instance_variable_get(:@sl_healer_teleport),'budget starvation caused warp')
+            Graphics.advance
+          end
+          puts 'PASS zero search grants do not permit warp'
+          # Long route requires walking away from the target to pass the end of a wall.
+          e=follow_setup(12,20)
+          (0..32).each{|y|$game_map.walls<<[16,y]}
+          400.times do
+            e.move_toward_player
+            budget_ok
+            assert(!e.instance_variable_get(:@sl_healer_teleport),'long valid detour warped')
+            break if SL534.cheb(e.x,e.y,20,20)<=2
+            Graphics.advance
+          end
+          assert(SL534.cheb(e.x,e.y,20,20)<=2,"long detour did not arrive #{[e.x,e.y]}")
+          puts 'PASS long detour can resume across frames without warping'
+          # A resumable search with an exhausted per-call slice must not report absence.
+          setup(:elf,[],8)
+          m=Unit.new(90,5,5,4)
+          $game_map.events[90]=m
+          j={}
+          p=SL534.search(m,->(x,y){true},->(x,y){0},->(w,x,y){false},:probe,j)
+          assert(p.nil? && SL534.instance_variable_get(:@search_status)==:pending && j[:heap],'slice is not exhaustion')
+          budget_ok
+          puts 'PASS incomplete search distinguished from exhausted route'
+          # Moving target uses two safe cached steps, preserving the search budget.
+          setup(:elf,[],8)
+          m=Unit.new(90,5,20)
+          $game_map.events[90]=m
+          SL534.monster(m,$game_player)
+          assert(m.x==6,'initial pursuit')
+          Graphics.advance
+          $game_player.x=21
+          SL534.monster(m,$game_player)
+          assert(m.x==7 && SL534.instance_variable_get(:@searches)==2,'moving target cache reuse')
+          Graphics.advance
+          $game_player.x=22
+          SL534.monster(m,$game_player)
+          assert(m.x==8 && SL534.instance_variable_get(:@searches)==2,'second safe reuse')
+          Graphics.advance
+          $game_player.x=23
+          SL534.monster(m,$game_player)
+          assert(m.x==9 && SL534.instance_variable_get(:@searches)==1,'replan after bounded reuse')
+          budget_ok
+          puts 'PASS moving target prefix reuse then replan'
+          puts 'PASS V6.19 navigation simulations'
+          # Collective load: 42 pursuing monsters plus three companions, same shared limits.
+          setup(:elf,[:knight,:elf,:knight],8)
+          Input.dir4=6
+          mons=[]
+          (0...42).each do |i|
+            m=Unit.new(200+i,2+i%7*3,2+i/7*2)
+            $game_map.events[m.id]=m
+            mons<<m
+          end
+          initial=mons.map{|m|[m.x,m.y]}
+          90.times do |frame|
+            $game_player.x=20+(frame/10)%5
+            $units.each{|id,e|SL534.follow(e,id) if id!=1}
+            mons.each{|m|SL534.monster(m,$game_player)}
+            budget_ok
+            Graphics.advance
+          end
+          count=mons.each_with_index.count{|m,i|[m.x,m.y]!=initial[i]}
+          assert(count>=38,"collective pursuit starvation #{count}/42")
+          puts "PASS 42 monsters + 3 hires, #{count} moved, unchanged 384 nodes / 2 searches"
+          # Coast constraints themselves and map reset of transient state remain intact.
+          $game_map.instance_variable_set(:@map_id,48)
+          e=Unit.new(116,315,365)
+          assert(SL534.coast_tile?(e,295,349) && !SL534.coast_tile?(e,294,349),'coast west')
+          e.id=157
+          assert(SL534.coast_tile?(e,348,414) && !SL534.coast_tile?(e,349,414),'coast east')
+          setup(:elf,[:knight],8)
+          assert(SL534.instance_variable_get(:@follow_fail).empty?,'map reset')
+          puts 'PASS coast boundaries and map-local failure state'
+          # Reverse event order: monsters first cannot permanently consume the hire's turn.
+          setup(:elf,[:knight,:elf,:knight],8)
+          Input.dir4=6
+          mons=[]
+          (0...42).each do |i|
+            m=Unit.new(200+i,2+i%7*3,2+i/7*2)
+            $game_map.events[m.id]=m
+            mons<<m
+          end
+          $units[4].x=2;$units[4].y=37
+          $units[5].x=8;$units[5].y=37
+          $units[6].x=14;$units[6].y=37
+          start=$units.reject{|id,e|id==1}.values.map{|e|[e.x,e.y]}
+          120.times do |frame|
+            $game_player.x=20+(frame/10)%5
+            mons.each{|m|SL534.monster(m,$game_player)}
+            $units.each{|id,e|SL534.follow(e,id) if id!=1}
+            budget_ok
+            Graphics.advance
+          end
+          got=$units.reject{|id,e|id==1}.values.each_with_index.count{|e,i|[e.x,e.y]!=start[i]}
+          assert(got==3,"reverse-order hire starvation #{got}")
+          puts 'PASS reverse event order, all three hires receive progress'
+          SL619_TEST_RB
+          cat > "$w/finish.py" <<'SL619_FINISH_PY'
           from pathlib import Path
-          import sys,json,hashlib,re,shutil,subprocess,struct
+          import sys,json,hashlib,re,shutil,subprocess
           w=Path(sys.argv[1]);s=w/'source';site=w/'site';r=w/'reorg';lib=s/'library'
           partial='--partial' in sys.argv
           get=lambda p:json.loads(p.read_text())
@@ -327,84 +639,62 @@ jobs:
           def sha(p):
            with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
           def snap(p):return {x.relative_to(p).as_posix():sha(x) for x in p.rglob('*') if x.is_file()}
-          old=get(s/'inventory/runtime-v617.json');assert len(old)==6836
+          old=get(s/'inventory/runtime-v618.json');assert len(old)==6836
+          a=snap(site)
           if '--base' in sys.argv:
-           a=snap(site);assert a==({k:old[k] for k in a} if partial else old)
-           print('PASS baseline deployment hashes',len(a));sys.exit()
-          data=site/'knight/gameasync/Data'
-          mapping='knight/gameasync/mapping.js';html='knight/index.html'
-          actual=snap(site)
-          changed={k for k,h in actual.items() if old[k]!=h}
-          assert len(changed)==11 and all(k.startswith('knight/gameasync/Data/') for k in changed)
-          for p in (site/'knight/assets').glob('*.pack'):
-           with p.open('rb') as f:h=json.loads(f.read(struct.unpack('<I',f.read(4))[0]))
-           keys={x[0] for x in h['files']}
-           assert not any('data/'+Path(k).stem.lower() in keys for k in changed)
+           assert a==({k:old[k] for k in a} if partial else old)
+           print('PASS baseline runtime hashes',len(a));sys.exit()
+          script='knight/gameasync/Data/Scripts.rxdata';mapping='knight/gameasync/mapping.js';html='knight/index.html'
+          assert {k for k,h in a.items() if old[k]!=h}=={script}
           t=(site/mapping).read_text()
-          for k in changed:
-           rel=k.split('/gameasync/')[1]
-           pattern=r'('+re.escape('"'+rel+'?h=')+r')[0-9a-f]{32}(")'
-           t,n=re.subn(pattern,lambda m:m[1]+hashlib.md5((site/k).read_bytes()).hexdigest()+m[2],t);assert n==1,k
+          pattern=r'("Data/Scripts\.rxdata\?h=)[0-9a-f]{32}(")'
+          t,n=re.subn(pattern,lambda m:m[1]+hashlib.md5((site/script).read_bytes()).hexdigest()+m[2],t);assert n==1
           (site/mapping).write_text(t)
           t=(site/html).read_text()
-          pattern=r'(gameasync/mapping\.js\?v=)[vV]6\.17(&(?:amp;)?h=)'+old[mapping][:16]
-          t,n=re.subn(pattern,lambda m:m[1]+'V6.18'+m[2]+sha(site/mapping)[:16],t);assert n==1
-          t=t.replace('V6.17','V6.18')
-          (site/html).write_text(t)
+          pattern=r'(gameasync/mapping\.js\?v=)[vV]6\.18(&(?:amp;)?h=)'+old[mapping][:16]
+          t,n=re.subn(pattern,lambda m:m[1]+'V6.19'+m[2]+sha(site/mapping)[:16],t);assert n==1
+          (site/html).write_text(t.replace('V6.18','V6.19'))
           subprocess.run(['node','--check',str(site/mapping)],check=True)
-          changed|={mapping,html}
+          changed={script,mapping,html}
           new=dict(old)
           for k in changed:new[k]=sha(site/k)
           a=snap(site);assert a==({k:new[k] for k in a} if partial else new)
-          subprocess.run(['ruby',str(s/'tools/organize.rb'),'organize',str(data),str(r)],check=True)
+          subprocess.run(['ruby',str(s/'tools/organize.rb'),'organize',str(site/'knight/gameasync/Data'),str(r)],check=True)
           subprocess.run(['python3',str(s/'tools/web.py'),'organize',str(site),str(r)],check=True)
           x=get(s/'ruby/manifest.json')['scripts'];y=get(r/'ruby/manifest.json')['scripts']
           assert len(x)==len(y)==137
-          assert [i for i,(a,b) in enumerate(zip(x,y)) if a!=b]==[53,75,78,86,87,115]
-          aa={a['name']:a for a in get(s/'data/manifest.json')};bb={a['name']:a for a in get(r/'data/manifest.json')}
-          assert aa.keys()==bb.keys() and len(aa)==119
-          assert {k for k in aa if aa[k]!=bb[k]}=={Path(k).name for k in changed if k.startswith('knight/gameasync/Data/') and not k.endswith('Scripts.rxdata')}
-          hist=lib/'history/v618-before-dedup';hist.mkdir()
-          for n in ['function-index.json','event-script-index.json','monsters.json']:shutil.copyfile(lib/n,hist/n)
+          assert [i for i,(a,b) in enumerate(zip(x,y)) if a!=b]==[25]
+          assert get(s/'data/manifest.json')==get(r/'data/manifest.json')
+          a={x['path']:x for x in get(s/'web/manifest.json')};b={x['path']:x for x in get(r/'web/manifest.json')}
+          assert a.keys()==b.keys() and len(a)==20
+          assert {k for k in a if a[k]!=b[k]}=={mapping,html}
+          hist=lib/'history/v619-before-navigation';hist.mkdir()
+          shutil.copyfile(lib/'function-index.json',hist/'function-index.json')
           funcs={}
           for z in y:
            for m in z['methods']:
             funcs.setdefault(m['category'],[]).append(dict(slot=z['slot'],owner=m['owner'],name=m['name'],first_line=m['first_line'],last_line=m['last_line']))
           put(lib/'function-index.json',funcs)
-          fields={};templates={}
-          for z in bb.values():
-           for f in z.get('fields',[]):
-            p=r/f['file'];h=sha(p);assert h==f['sha256']
-            fields[f['file']]=dict(native_file=z['name'],object_path=f['path'],template=h)
-            templates[h]=p.stat().st_size
-            q=lib/'event-scripts'/(h+'.rbpart')
-            if not q.exists():shutil.copyfile(p,q)
-            assert sha(q)==h
-          retired=hist/'retired-event-scripts';retired.mkdir()
-          for q in (lib/'event-scripts').glob('*.rbpart'):
-           if q.stem not in templates:shutil.move(q,retired/q.name)
-          put(lib/'event-script-index.json',dict(fields=fields,templates=templates))
-          subprocess.run(['ruby',str(w/'library.rb'),str(s),str(data)],check=True)
           for n in ('ruby','data','web'):
            shutil.rmtree(s/n);shutil.move(r/n,s/n)
-          put(s/'inventory/runtime-v618.json',new)
-          report=dict(version='V6.18',baseline=49964121750,changed_files=sorted(changed),local_full_data_verified=True,full_runtime_verified=not partial,gameplay_verified=False,new_update_loops=0,details=get(w/'diagnostics/fix.json'))
-          put(s/'inventory/verification-v618-dedup.json',report)
-          dst=s/'tools/v618-dedup';dst.mkdir()
-          for n in ['fix.rb','dedup.rb','test.rb','library.rb','finish.py']:shutil.copyfile(w/n,dst/n)
-          with (s/'README.md').open('a') as f:f.write('\n## V6.18 candidate: duplicate item IDs and inn save location\nFour confirmed name duplicates consolidated; saved inventories and equipment migrate. Inn save uses village plaza. Gameplay pending.\n')
+          put(s/'inventory/runtime-v619.json',new)
+          report=dict(version='V6.19',baseline=49971597061,changed_files=sorted(changed),full_runtime_verified=not partial,gameplay_verified=False,details=get(w/'diagnostics/fix.json'))
+          put(s/'inventory/verification-v619-navigation.json',report)
+          dst=s/'tools/v619-navigation';dst.mkdir()
+          for n in ['fix.rb','test.rb','finish.py']:shutil.copyfile(w/n,dst/n)
+          with (s/'README.md').open('a') as f:f.write('\n## V6.19 navigation\nHired NPC warp recovery only after repeated completed local obstruction proofs; no warp on distance or search budget. Monster route reuse and fair shared search grants. Gameplay pending.\n')
           v=w/'verify';(v/'knight/gameasync/Data').mkdir(parents=True)
           subprocess.run(['ruby',str(s/'tools/organize.rb'),'rebuild',str(s),str(v/'knight/gameasync/Data')],check=True)
           subprocess.run(['python3',str(s/'tools/web.py'),'rebuild',str(s),str(v)],check=True)
           a=snap(v);assert len(a)==140 and all(h==new[k]==sha(site/k) for k,h in a.items())
-          print('PASS 137 slots, 119 data, 140 reassembled, 13 changed runtime files')
-          SL618_FINISH_PY
+          print('PASS 137 script slots / 119 unchanged data / 140 runtime files reassembled / 3 changed files')
+          SL619_FINISH_PY
           python3 "$w/finish.py" "$w" --base
           diff -qr "$w/baseline-runtime/knight/gameasync/Data" "$w/site/knight/gameasync/Data"
-          ruby "$w/fix.rb" "$w/source" "$w/site/knight/gameasync/Data" "$w/dedup.rb" | tee "$w/diagnostics/fix.json"
-          ruby "$w/test.rb" "$w/site/knight/gameasync/Data" | tee "$w/diagnostics/test.txt"
+          ruby "$w/fix.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" | tee "$w/diagnostics/fix.json"
+          ruby "$w/test.rb" "$w/source/tools/test535.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" | tee "$w/diagnostics/test.txt"
           python3 "$w/finish.py" "$w" | tee "$w/diagnostics/finish.txt"
-          cp "$w/source/inventory/verification-v618-dedup.json" "$w/diagnostics/"
+          cp "$w/source/inventory/verification-v619-navigation.json" "$w/diagnostics/"
           s="$w/source"
           tar -czf "$w/packages/source-ruby.tar.gz" -C "$s" ruby tools inventory README.md
           tar -czf "$w/packages/source-data.tar.gz" -C "$s" data
@@ -424,56 +714,56 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-dedup-diagnostics
-          path: /tmp/sl618dedup/diagnostics/
+          name: sl619-nav-diagnostics
+          path: /tmp/sl619nav/diagnostics/
           if-no-files-found: warn
           retention-days: 90
       - name: Upload source ruby
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-source-ruby
-          path: /tmp/sl618dedup/packages/source-ruby.tar.gz
+          name: sl619-source-ruby
+          path: /tmp/sl619nav/packages/source-ruby.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source data
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-source-data
-          path: /tmp/sl618dedup/packages/source-data.tar.gz
+          name: sl619-source-data
+          path: /tmp/sl619nav/packages/source-data.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source web
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-source-web
-          path: /tmp/sl618dedup/packages/source-web.tar.gz
+          name: sl619-source-web
+          path: /tmp/sl619nav/packages/source-web.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source index
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-source-index
-          path: /tmp/sl618dedup/packages/source-index.tar.gz
+          name: sl619-source-index
+          path: /tmp/sl619nav/packages/source-index.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source library
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-source-library
-          path: /tmp/sl618dedup/packages/source-library.tar.gz
+          name: sl619-source-library
+          path: /tmp/sl619nav/packages/source-library.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source checksums
         uses: actions/upload-artifact@v4
         with:
-          name: sl618-source-checksums
-          path: /tmp/sl618dedup/packages/SHA256SUMS.txt
+          name: sl619-source-checksums
+          path: /tmp/sl619nav/packages/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 90
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: /tmp/sl618dedup/site
+          path: /tmp/sl619nav/site
           retention-days: 90
   deploy:
     needs: build
