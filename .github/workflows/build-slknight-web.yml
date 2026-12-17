@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V6.17 | Gludin Coast Boundary NPC Fix
+name: build-slknight-web.yml | V6.18 | Deduplicate Items and Inn Save
 "on":
   workflow_dispatch:
   push:
@@ -18,24 +18,24 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 49753990571
+          run-id: 49964121750
           name: github-pages
           github-token: ${{ github.token }}
-          path: /tmp/sl617boundary/base-pages
+          path: /tmp/sl618dedup/base-pages
       - name: Restore exact classified source
         uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 49753990571
+          run-id: 49964121750
           pattern: sl617-source-*
           merge-multiple: true
           github-token: ${{ github.token }}
-          path: /tmp/sl617boundary/baseline
-      - name: Repair NPC placement and coast boundary
+          path: /tmp/sl618dedup/baseline
+      - name: Consolidate item IDs and correct inn saves
         shell: bash
         run: |
           set -euo pipefail
-          w=/tmp/sl617boundary
+          w=/tmp/sl618dedup
           mkdir -p "$w/site" "$w/source" "$w/packages" "$w/diagnostics" "$w/baseline-runtime/knight/gameasync/Data"
           tar -xf "$w/base-pages/artifact.tar" -C "$w/site"
           (cd "$w/baseline" && sha256sum -c SHA256SUMS.txt)
@@ -44,317 +44,367 @@ jobs:
           done
           ruby "$w/source/tools/organize.rb" rebuild "$w/source" "$w/baseline-runtime/knight/gameasync/Data"
           python3 "$w/source/tools/web.py" rebuild "$w/source" "$w/baseline-runtime"
-          cat > "$w/fix.rb" <<'FIX_RB'
-          # encoding: UTF-8
-          require 'json'
+          cat > "$w/dedup.rb" <<'SL618_DEDUP_RB'
+          module SL618Items
+            IDS=[{7=>1088},{26=>1049},{158=>1079,169=>1083}]
+            INNS={47=>[4,372,138],48=>[17,409,402]}
+            def self.id(kind,id)
+              IDS[kind][id] || id
+            end
+            def self.goods(rows)
+              seen={}
+              rows.map do |g|
+                next g unless IDS[g[0]]
+                n=g.dup
+                n[1]=id(g[0],g[1])
+                # Only collapse offers involving an old alias or an identical canonical offer.
+                key=n
+                next nil if seen[key] && IDS[g[0]].values.include?(n[1])
+                seen[key]=true
+                n
+              end.compact
+            end
+            def self.merge_counts(h,kind)
+              return unless h
+              IDS[kind].each do |old,newid|
+                n=h[old].to_i
+                if n>0
+                  h[newid]=h[newid].to_i+n
+                end
+                if h.is_a?(Hash)
+                  h.delete(old)
+                elsif old<h.size
+                  h[old]=nil
+                end
+              end
+            end
+            def self.migrate(party,actors,hotbar)
+              [:@items,:@weapons,:@armors,:@deposit_item,:@deposit_weapon,:@deposit_armor].each_with_index do |f,i|
+                merge_counts(party.instance_variable_get(f),i%3)
+              end
+              (actors.instance_variable_get(:@data)||[]).each do |a|
+                next unless a && a!=0
+                [:@weapon_id,:@armor1_id,:@armor2_id,:@armor3_id,:@armor4_id].each_with_index do |f,i|
+                  v=a.instance_variable_get(f)
+                  a.instance_variable_set(f,id(i==0 ? 1 : 2,v)) if v
+                end
+                [:@weapon_ids,:@armor_ids].each_with_index do |f,i|
+                  v=a.instance_variable_get(f)
+                  v.map!{|n|id(i+1,n)} if v.is_a?(Array)
+                end
+              end
+              hotbar.map!{|n|id(0,n)} if hotbar.is_a?(Array)
+            end
+            def self.save_location(mapid,eventid)
+              row=INNS[mapid]
+              row && row[0]==eventid ? row[1,2] : nil
+            end
+          end
+          SL618_DEDUP_RB
+          cat > "$w/fix.rb" <<'SL618_FIX_RB'
           require 'zlib'
+          require 'json'
           require 'digest'
-          w=ARGV.fetch(0)
-          s=w+'/source'
-          root=w+'/site/knight/gameasync/Data'
+          s,root,helper=ARGV
           eval(File.read(s+'/tools/organize.rb').split(/^mode,source,dest=ARGV/)[0])
-          def v(o,k);o.instance_variable_get('@'+k.to_s);end
-          def set(o,k,x);o.instance_variable_set('@'+k.to_s,x);end
+          %w[Actor Class Enemy Item Weapon Armor Skill State MapInfo System].each{|n|RPG.const_set(n, ::Class.new) unless RPG.const_defined?(n,false)}
+          RPG::Enemy.const_set(:Action,Class.new)
+          def v(o,k);o.instance_variable_get("@"+k.to_s);end
+          def set(o,k,x);o.instance_variable_set("@"+k.to_s,x);end
           def one(t,a,b)
-           raise "nonunique #{a.inspect}: #{t.scan(a).size}" unless t.scan(a).size==1
+           raise "bad anchor #{a.inspect}: #{t.scan(a).size}" unless t.scan(a).size==1
            t.sub(a){b}
           end
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-          path=root+'/'+pre+'Map048.rxdata'
-          m=Marshal.load(File.binread(path));e=v(m,:events)
-          raise unless e.keys.sort==(1..17).to_a+(116..157).to_a
-          old=e.transform_values{|r|Marshal.dump(r)}
-          raw=v(v(m,:data),:raw);d,ww,hh,z,n=raw.unpack('V5')
-          raise unless [d,ww,hh,z,n]==[3,1536,768,3,3538944]
-          grid=raw[20..-1].unpack('v*')
-          walk=->(x,y){x>=0&&x<ww&&y>=0&&y<hh&&grid[y*ww+x]==384}
-          npc={11=>[[365,390],[416,403]],14=>[[356,388],[420,399]],15=>[[439,400],[430,416]]}
-          npc.each do |id,(a,b)|
-           r=e[id];raise id.to_s unless [v(r,:x),v(r,:y)]==a && walk.call(*b)
-           set(r,:x,b[0]);set(r,:y,b[1])
+          eval(File.read(helper))
+          MAP=SL618Items::IDS
+          report={}
+          # All nonempty item databases, preserve indices and leave only blank legacy placeholders.
+          %w[Items Weapons Armors].each_with_index do |k,kind|
+           p=Dir[root+"/*#{k}.rxdata"].find{|f|File.size(f)>10}
+           a=Marshal.load(File.binread(p))
+           MAP[kind].each do |old,newid|
+            x,y=a[old],a[newid]
+            raise 'unexpected name' unless text(v(x,:name)).gsub(/\s+/,'')==text(v(y,:name)).gsub(/\s+/,'')
+            set(x,:name,'')
+           end
+           File.binwrite(p,Marshal.dump(a))
+           report[k]=MAP[kind]
           end
-          # Preserve every first-group spawn and thirteen second-group spawns.
-          # Only the eight positions east of the coastal boundary change.
-          positions=[[315,365],[311,368],[318,369],[320,363],[311,361],[316,359],[314,372],[306,363],[306,368],[319,374],[309,373],[323,371],[315,377],[308,355],[304,358],[328,363],[304,373],[310,378],[328,370],[301,365],[324,376],[322,389],[346,402],[346,396],[333,381],[322,398],[342,399],[345,407],[341,404],[330,388],[342,393],[321,382],[338,396],[345,412],[337,401],[348,389],[341,388],[327,394],[337,391],[327,382],[344,384],[333,396]]
-          zones=[[295,332,349,380],[318,348,381,414]]
-          # All cells of the two rectangles are free of native indoor selector groups.
-          raw_obj=Marshal.load(File.binread(w+'/objects.rxdata'))
-          pos=raw_obj.index('SL67IN01');raise unless pos
-          cnt=raw_obj[pos+8,4].unpack('V')[0];pos+=12
-          raise unless cnt==1191
-          cnt.times do
-           cell,k=raw_obj[pos,6].unpack('Vv');pos+=6+k*2
-           x=cell%ww;y=cell/ww
-           raise 'indoor in hunting area' if zones.any?{|a,b,c,d|x.between?(a,b)&&y.between?(c,d)}
-           raise 'outside NPC is indoor' if npc.values.any?{|_,(a,b)|a==x&&b==y} || (x==376&&y==374)
+          # Remap only typed inventory references; event text replacements are restricted to typed calls/DB lookups.
+          def remap_script(t)
+           t.gsub(/(\$game_party\.(?:gain|lose)_(item|weapon|armor)\(\s*)(\d+)(?=\s*[,\)])/) do
+            a=$1;k=%w[item weapon armor].index($2);n=$3.to_i
+            a+SL618Items.id(k,n).to_s
+           end.gsub(/(\$data_(items|weapons|armors)\[\s*)(\d+)(?=\s*\])/) do
+            a=$1;k=%w[items weapons armors].index($2);n=$3.to_i
+            a+SL618Items.id(k,n).to_s
+           end.gsub(/SL65Scroll\.use\(7\)/,'SL65Scroll.use(1088)')
           end
-          raise unless pos==raw_obj.bytesize
-          zones.each_with_index do |(a,b,c,d),i|
-           start=positions[i*21];q=[start];seen={start=>true};idx=0
-           while idx<q.size
-            x,y=q[idx];idx+=1
-            [[x-1,y],[x+1,y],[x,y-1],[x,y+1]].each do |p|
-             u,v=p
-             next if seen[p] || !u.between?(a,b)||!v.between?(c,d)||!walk.call(u,v)
-             seen[p]=true;q<<p
+          def walk(x,seen,counts)
+           return if x.nil? || x.is_a?(Numeric)||x.is_a?(String)||x.is_a?(Symbol)||x==true||x==false||seen[x.object_id]
+           seen[x.object_id]=true
+           if x.is_a?(RPG::EventCommand)
+            c=v(x,:code);p=v(x,:parameters);k={126=>0,127=>1,128=>2}[c];idx=0
+            if [302,605].include?(c);k=p[0];idx=1
+            elsif c==111;k={8=>0,9=>1,10=>2}[p[0]];idx=1
+            elsif c==319;k=p[1]==0 ? 1 : 2;idx=2
             end
-           end
-           positions[i*21,21].each{|xy|raise 'unreachable zone spawn' unless seen[xy]}
-          end
-          npcpos=(1..17).map{|id|[v(e[id],:x),v(e[id],:y)]}
-          moved={}
-          positions.each_with_index do |(x,y),i|
-           raise 'terrain' unless (-1..1).all?{|dx|(-1..1).all?{|dy|walk.call(x+dx,y+dy)}}
-           raise 'monster spacing' unless positions[0,i].all?{|a,b|(a-x)**2+(b-y)**2>=25}
-           raise 'NPC spacing' unless npcpos.all?{|a,b|(a-x)**2+(b-y)**2>=144}
-           id=i+116;r=e[id];oldxy=[v(r,:x),v(r,:y)];next if oldxy==[x,y]
-           set(r,:x,x);set(r,:y,y)
-           count=0
-           v(r,:pages).each do |p|
-            v(p,:list).each do |cmd|
-             next unless v(cmd,:code)==202
-             a=v(cmd,:parameters);raise 'respawn' unless a[0,2]==[0,0]&&a[2,2]==oldxy
-             a[2,2]=[x,y];count+=1
+            if k && MAP[k] && MAP[k].key?(p[idx])
+             p[idx]=MAP[k][p[idx]];counts[:typed]+=1
             end
+            if [355,655].include?(c) && p[0].is_a?(String)
+             n=remap_script(p[0]);if n!=p[0];p[0]=n;counts[:script]+=1;end
+            end
+           elsif x.is_a?(RPG::Actor) || x.is_a?(RPG::Enemy)
+            fields=x.is_a?(RPG::Actor) ? [[:weapon_id,1],[:armor1_id,2],[:armor2_id,2],[:armor3_id,2],[:armor4_id,2]] : [[:item_id,0],[:weapon_id,1],[:armor_id,2]]
+            fields.each{|f,k|a=v(x,f);if MAP[k].key?(a);set(x,f,MAP[k][a]);counts[:typed]+=1;end}
+           elsif x.is_a?(RPG::Class)
+            [[:weapon_set,1],[:armor_set,2]].each{|f,k|a=v(x,f);next unless a;z=a.map{|i|SL618Items.id(k,i)}.uniq;if z!=a;set(x,f,z);counts[:typed]+=1;end}
            end
-           raise 'three respawns' unless count==3
-           moved[id]={old:oldxy,position:[x,y],pages:v(r,:pages).map{|p|Digest::SHA256.hexdigest(Marshal.dump(v(p,:list)))}}
-           moved[id][:pages].zip(v(r,:pages)).each do |h,p|
-            f=w+'/commands/'+h+'.rxdata';FileUtils.mkdir_p(File.dirname(f));File.binwrite(f,Marshal.dump(v(p,:list)))
+           case x;when Array;x.each{|e|walk(e,seen,counts)};when Hash;x.each_value{|e|walk(e,seen,counts)};else;x.instance_variables.each{|f|walk(x.instance_variable_get(f),seen,counts)};end
+          end
+          Dir[root+'/*.rxdata'].each do |p|
+           next unless File.basename(p)=~/(?:Map\d+|CommonEvents|Actors|Classes|Enemies|Troops)\.rxdata$/ && File.size(p)>10
+           a=Marshal.load(File.binread(p));count={typed:0,script:0};walk(a,{},count)
+           if count.values.sum>0
+            File.binwrite(p,Marshal.dump(a));report[File.basename(p)]=count
            end
           end
-          raise moved.keys.inspect unless moved.keys==[137,140,141,145,147,151,153,155]
-          raise unless old.keys.all?{|id|npc.key?(id)||moved.key?(id)||Marshal.dump(e[id])==old[id]}
-          # Restore NPC coordinates only; verify all other fields byte-for-byte.
-          npc.each do |id,(a,b)|
-           z=Marshal.load(old[id]);set(z,:x,b[0]);set(z,:y,b[1]);raise unless Marshal.dump(z)==Marshal.dump(e[id])
+          sp=root+'/Scripts.rxdata';rows=Marshal.load(File.binread(sp));old=rows.map{|r|Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')};ss=old.map{|r|r.gsub("\r\n","\n")}
+          ss[86]=File.read(helper)+"\n"+ss[86]
+          ss[86]=one(ss[86],'Marshal.dump([$game_player.x, $game_player.y], file)','Marshal.dump($game_temp.instance_variable_get(:@sl618_inn_save) || [$game_player.x, $game_player.y], file)')
+          ss[86]=ss[86].gsub('$game_temp.save_calling = false',"$game_temp.save_calling = false\n      $game_temp.instance_variable_set(:@sl618_inn_save,nil)")
+          ss[75]=one(ss[75],'$game_temp.save_calling = true',"$game_temp.save_calling = true\n    $game_temp.instance_variable_set(:@sl618_inn_save,SL618Items.save_location($game_map.map_id,@event_id))")
+          ss[87]=one(ss[87],'$game_party = Marshal.load(file)',"$game_party = Marshal.load(file)\n    SL618Items.migrate($game_party,$game_actors,sl_hotbar_slots)")
+          ss[53]=one(ss[53],'@shop_goods = shop_goods','@shop_goods = SL618Items.goods(shop_goods)')
+          %w[item weapon armor].each_with_index do |k,i|
+           ss[115]=one(ss[115],"def gain_#{k}(#{k}_id, n)","def gain_#{k}(#{k}_id, n)\n    #{k}_id=SL618Items.id(#{i},#{k}_id)")
+           # Over-cap merged inventory must not shrink on the next incoming reward.
+           ss[115]=one(ss[115],"[[#{k}_number(#{k}_id)+n,0].max,Weight::MAX_AMOUNT].min","[#{k}_number(#{k}_id),[[#{k}_number(#{k}_id)+n,0].max,Weight::MAX_AMOUNT].min].max")
           end
-          File.binwrite(path,Marshal.dump(m))
-          sp=root+'/Scripts.rxdata';rows=Marshal.load(File.binread(sp));old=rows.map{|r|Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')}
-          ss=old.map{|r|r.gsub("\r\n","\n")}
-          # Single O(1) movement gate, only for actual relocated monster IDs.
-          ss[25]=one(ss[25],"module SL534\n","module SL534\n\n  def self.coast_tile?(e,x,y)\n    return true unless $game_map.map_id==48 && e.is_a?(Game_Event)\n    id=e.id\n    if id>=116 && id<=136\n      return x>=295 && x<=332 && y>=349 && y<=380\n    elsif id>=137 && id<=157\n      return x>=318 && x<=348 && y>=381 && y<=414\n    end\n    true\n  end\n")
-          ss[23]=one(ss[23],"    # 좌표가 맵외의 경우\n    unless $game_map.valid?(new_x, new_y)","    return false unless SL534.coast_tile?(self,new_x,new_y)\n    # 좌표가 맵외의 경우\n    unless $game_map.valid?(new_x, new_y)")
-          ss[23]=one(ss[23],"  def moveto(x, y)\n    @sl533_walk_col=nil","  def moveto(x, y)\n    unless SL534.coast_tile?(self,x,y)\n      x,y=@event.x,@event.y\n    end\n    @sl533_walk_col=nil")
-          ss[25]=one(ss[25],"    def open?(e,x,y,d,nx,ny)\n\n      return false unless","    def open?(e,x,y,d,nx,ny)\n\n      return false unless SL534.coast_tile?(e,nx,ny)\n      return false unless")
-          ss[25]=one(ss[25],"    tx,ty=xy(t)\n    ex,ey=xy(e)\n\n    row=(","    tx,ty=xy(t)\n    ex,ey=xy(e)\n\n    unless coast_tile?(e,tx,ty)\n      @routes.delete(e)\n      return e.move_random\n    end\n\n    row=(")
-          ss[25]=one(ss[25],"      |x,y|cheb(x,y,ex,ey)<=24","      |x,y|coast_tile?(e,x,y) && cheb(x,y,ex,ey)<=24")
+          ss[78]=one(ss[78],"def self.use(id)\n","def self.use(id)\n    id=SL618Items.id(0,id)\n")
+          # Native typed conditions are remapped above; dynamic reward calls are normalized at gain.
+          # Compile every slot, not just changed slots.
           slots=[]
           ss.each_with_index do |t,i|
-           next if t==old[i].gsub("\r\n","\n")
            RubyVM::InstructionSequence.compile(t)
+           next if t==old[i].gsub("\r\n","\n")
            slots<<i;t=t.gsub("\n","\r\n") if old[i].include?("\r\n")
            rows[i][2]=Zlib::Deflate.deflate(t.b,9)
           end
-          raise slots.inspect unless slots==[23,25]
           File.binwrite(sp,Marshal.dump(rows))
-          File.write(w+'/fix.json',JSON.pretty_generate({npc:npc,moved:moved,zones:zones,slots:slots,positions:positions}))
-          puts "PASS #{npc.size} original NPC positions, #{moved.size} moved spawns, 42 monsters, 2 compiled slots, two roof-free zones"
-          FIX_RB
-          cat > "$w/test.rb" <<'TEST_RB'
-          require 'json';require 'zlib'
-          w=ARGV.fetch(0)
-          base=Marshal.load(File.binread(w+'/source/ruby/original/Scripts.rxdata'))
-          rows=Marshal.load(File.binread(w+'/site/knight/gameasync/Data/Scripts.rxdata'))
-          def src(rows,i);Zlib::Inflate.inflate(rows[i][2]).force_encoding('UTF-8').gsub("\r\n","\n");end
-          def meth(t,n,indent=2);sp=' '*indent;t[/^#{sp}def #{Regexp.escape(n)}(?:\([^\n]*\))?[ \t]*\n.*?^#{sp}end[ \t]*\n/m] || raise(n);end
-          def ck(x,m='test failed');raise m unless x;end
-          ck((0...rows.size).select{|i|src(base,i)!=src(rows,i)}==[23,25])
-          ck(rows.size==137)
-          rows.each_with_index{|r,i|RubyVM::InstructionSequence.compile(src(rows,i))}
-          Map=Struct.new(:map_id,:width,:height) do
-           def valid?(x,y);x>=0&&x<width&&y>=0&&y<height;end
-          end
-          module SL411
-           def self.sl529_relocate(e);end
-           def self.sl529_no_companions?;true;end
-          end
-          module SL534
-           def self.clock;@routes||={};end
-           def self.front_blocker(*);nil;end
-           def self.direction_to(*);nil;end
-           def self.xy(e);[e.x,e.y];end
-           class World;end
-          end
-          class Game_Character
-           attr_accessor :id,:x,:y,:event,:through,:map_id
-           def initialize(id,mid=48)
-            @id=id;@map_id=mid;@through=true;@x=0;@y=0;@move_speed=4
+          report[:slots]=slots
+          puts JSON.pretty_generate(report)
+          SL618_FIX_RB
+          cat > "$w/test.rb" <<'SL618_TEST_RB'
+          require 'zlib'
+          require 'stringio'
+          require 'ostruct'
+          root=ARGV[0]
+          rows=Marshal.load(File.binread(root+'/Scripts.rxdata')).map{|r|Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8')}
+          def ck(v,s);raise s unless v;end
+          eval(rows[86].split(/^class Scene_Save/)[0])
+          # Use actual modified gain functions, plus minimal dependencies.
+          module Weight; MAX_AMOUNT=2000000000;end
+          class Game_Party
+           attr_accessor :actors
+           def initialize
+            @items={7=>5,1088=>3,87=>9};@weapons={26=>2,1049=>1};@armors={158=>4,1079=>3,169=>6,1083=>2}
+            @deposit_item=Array.new(1090);@deposit_item[7]=11;@deposit_item[1088]=12
+            @deposit_weapon=Array.new(1050);@deposit_weapon[26]=4;@deposit_weapon[1049]=5
+            @deposit_armor=Array.new(1084);@deposit_armor[158]=2;@deposit_armor[1079]=3;@deposit_armor[169]=4;@deposit_armor[1083]=5
            end
-           def sl46_slot;nil;end
-           def sl517_hit_active?;false;end
-           def sl46_before_step(d);true;end
-           def increase_steps;end
-           def check_event_trigger_touch(*);false;end
-           def straighten;end
-           def turn_left;end
-           def turn_right;end
-           def turn_down;end
-           def turn_up;end
-           def move_random;@randoms=(@randoms||0)+1;end
-           attr_reader :randoms
+           def item_number(i);@items[i].to_i;end
+           def weapon_number(i);@weapons[i].to_i;end
+           def armor_number(i);@armors[i].to_i;end
           end
-          class Game_Event<Game_Character;end
-          $game_map=Map.new(48,1536,768)
-          $game_player=Game_Character.new(1)
-          SL534.module_eval(meth(src(rows,25),'self.coast_tile?'))
-          Game_Character.class_eval(meth(src(rows,23),'passable?'))
-          Game_Character.class_eval(meth(src(rows,23),'moveto'))
-          %w[move_down move_left move_right move_up move_lower_left move_lower_right move_upper_left move_upper_right jump].each{|n|Game_Character.class_eval(meth(src(rows,25),n))}
-          SL534::World.class_eval(meth(src(rows,25),'open?',4))
-          SL534.module_eval(meth(src(rows,25),'self.monster'))
-          world=SL534::World.allocate;world.instance_variable_set(:@map,$game_map);world.instance_variable_set(:@blocked,{})
-          SL534::World.const_set(:EMPTY,[].freeze)
-          zones=[[295,332,349,380],[318,348,381,414]]
-          checks=0
-          positions=JSON.parse(File.read(w+'/fix.json'))['positions']
-          (116..157).each do |id|
-           e=Game_Event.new(id);home=positions[id-116];e.instance_variable_set(:@event,Struct.new(:x,:y).new(*home))
-           lo,hi,top,bot=zones[id<137 ? 0 : 1]
-           # exhaustively compare actual common collision and search checks on all boundary edges.
-           (lo-1..hi+1).each do |x|
-            (top-1..bot+1).each do |y|
-             expected=x.between?(lo,hi)&&y.between?(top,bot)
-             ck(SL534.coast_tile?(e,x,y)==expected)
-             ck(e.passable?(x,y,0)==expected)
-             ck(world.open?(e,x,y,0,x,y)==expected)
-             checks+=3
-            end
+          # Extract the three actual method definitions from slot 115 (Ruby 3 parser compiled entire slot earlier).
+          src=rows[115].gsub("\r\n","\n")
+          %w[item weapon armor].each do |k|
+           start=src.index("def gain_#{k}(")
+           t=src[start..-1]
+           d=t.lines.take_while.with_index{|l,i| i==0 || !l.match?(/^\s*def /)}
+           body=d.join.lines.take_while{|l| !l.match?(/^\s*class /)}.join
+           # Exact body via matching the existing two block ends.
+           m=t.match(/\Adef gain_#{k}\([^\n]+\n.*?\n\s*end\n\s*end/m)
+           Game_Party.class_eval(m[0])
+          end
+          party=Game_Party.new
+          actor=Object.new;actor.instance_variable_set(:@weapon_id,26);actor.instance_variable_set(:@armor1_id,158);actor.instance_variable_set(:@armor2_id,169);actor.instance_variable_set(:@weapon_ids,[26,0]);actor.instance_variable_set(:@armor_ids,[158,169,0])
+          actors=Object.new;actors.instance_variable_set(:@data,[nil,actor])
+          hot=[7,87,1088,0]
+          SL618Items.migrate(party,actors,hot);SL618Items.migrate(party,actors,hot)
+          ck(party.item_number(1088)==8 && party.item_number(7)==0 && party.item_number(87)==9,'item migration')
+          ck(party.weapon_number(1049)==3 && party.weapon_number(26)==0,'weapon migration')
+          ck(party.armor_number(1079)==7 && party.armor_number(1083)==8,'armor migration')
+          ck(party.instance_variable_get(:@deposit_item)[1088]==23,'deposit item')
+          ck(party.instance_variable_get(:@deposit_weapon)[1049]==9,'deposit weapon')
+          ck(party.instance_variable_get(:@deposit_armor)[1079]==5 && party.instance_variable_get(:@deposit_armor)[1083]==9,'deposit armor')
+          ck(actor.instance_variable_get(:@weapon_id)==1049 && actor.instance_variable_get(:@armor_ids)==[1079,1083,0],'equipment')
+          ck(hot==[1088,87,1088,0],'hotbar')
+          party.gain_item(7,5);party.gain_weapon(26,2);party.gain_armor(169,3)
+          ck(party.item_number(1088)==13 && party.weapon_number(1049)==5 && party.armor_number(1083)==11,'old loot IDs')
+          party.gain_item(1088,-1);ck(party.item_number(1088)==12,'scroll consumption')
+          party.instance_variable_get(:@items)[1088]=Weight::MAX_AMOUNT+1;party.gain_item(7,1);ck(party.item_number(1088)==Weight::MAX_AMOUNT+1,'overflow preserves prior')
+          ck(SL618Items.goods([[0,7],[0,1088],[1,26],[1,1049],[2,158],[2,1079],[0,87]])==[[0,1088],[1,1049],[2,1079],[0,87]],'shop alias')
+          ck(SL618Items.save_location(47,4)==[372,138] && SL618Items.save_location(48,17)==[409,402] && SL618Items.save_location(47,3).nil? && SL618Items.save_location(29,4).nil?,'inn coordinates')
+          puts 'PASS migration idempotence, quantities, warehouse, equipped IDs, hotbar, old drops, consumption, cap, unique shop, inn coordinates'
+          class Scene_File;end
+          class Game_System
+           attr_accessor :save_count,:magic_number
+           def initialize;@save_count=0;end
+          end
+          class Game_Screen;end
+          class Game_Troop;end
+          class Game_SelfSwitches;end
+          module Graphics
+           def self.frame_count;33;end
+           def self.frame_count=(v);end
+          end
+          class ActorsTest
+           def initialize(a);@data=[nil,a];end
+           def [](i);@data[i];end
+           def order_items;end
+          end
+          actor=Struct.new(:id,:name).new(1,'TEST')
+          # Named struct required by Marshal.
+          ActorTest=actor.class
+          $game_system=Game_System.new;$data_system=OpenStruct.new(:magic_number=>10)
+          $game_switches={};$game_variables={};$game_actors=ActorsTest.new(actor)
+          $game_party=Game_Party.new;$game_party.actors=[actor]
+          $game_player=OpenStruct.new(:x=>376,:y=>125)
+          $game_temp=Object.new
+          # Actual save and load bodies
+          eval(rows[86].split(/^class Scene_Save/)[1].prepend("class Scene_Save"))
+          eval(rows[87])
+          [ [47,4,[372,138]],[48,17,[409,402]],[47,3,[376,125]],[29,4,[376,125]] ].each do |m,e,expected|
+           $game_map=OpenStruct.new(:map_id=>m)
+           $game_temp.instance_variable_set(:@sl618_inn_save,SL618Items.save_location(m,e))
+           $game_party.actors=[actor]
+           io=StringIO.new;Scene_Save.allocate.write_save_data(io);io.rewind
+           load=Scene_Load.allocate;load.read_save_data(io)
+           ck(load.instance_variable_get(:@sl56_map_id)==m && load.instance_variable_get(:@sl56_position)==expected,'real save/load')
+           ck($game_party.actors[0].id==1,'actor preserved')
+          end
+          puts 'PASS actual save/load Marshal layouts; inn and non-inn locations'
+          SL618_TEST_RB
+          cat > "$w/library.rb" <<'SL618_LIBRARY_RB'
+          require 'json';require 'digest';require 'fileutils'
+          s,root=ARGV
+          eval(File.read(s+'/tools/organize.rb').split(/^mode,source,dest=ARGV/)[0])
+          def v(o,k);o.instance_variable_get("@"+k.to_s);end
+          lib=s+'/library';j=JSON.parse(File.read(lib+'/monsters.json'))
+          cache={}
+          count=0
+          j['records'].each do |key,row|
+           mid=row['map'];eid=row['event']
+           next unless [18,29,41,42,47].include?(mid)
+           m=cache[mid]||=Marshal.load(File.binread(Dir[root+"/**/*Map%03d.rxdata"%mid].find{|p|File.size(p)>10}))
+           e=v(m,:events)[eid];next unless e
+           pages=v(e,:pages);raise 'page count' unless pages.size==row['pages'].size
+           row['pages'].zip(pages).each do |r,p|
+            raw=Marshal.dump(v(p,:list));h=Digest::SHA256.hexdigest(raw)
+            next if r['commands']==h
+            # Only replace stale command hashes after verified native changes.
+            r['commands']=h
+            f=lib+'/commands/'+h+'.rxdata'
+            File.binwrite(f,raw) unless File.exist?(f)
+            raise unless Digest::SHA256.file(f).hexdigest==h
+            count+=1
            end
-           [[lo,top,:move_left],[hi,top,:move_right],[lo,bot,:move_down],[lo,top,:move_up],[lo,bot,:move_lower_left],[hi,bot,:move_lower_right],[lo,top,:move_upper_left],[hi,top,:move_upper_right]].each do |x,y,dir|
-            e.x=x;e.y=y;e.send(dir);ck([e.x,e.y]==[x,y],dir.to_s);checks+=1
-           end
-           e.x=hi;e.y=bot;e.jump(1,1);ck([e.x,e.y]==[hi,bot],'jump')
-           e.moveto(409,402);ck([e.x,e.y]==home,'forced move')
-           # Actual chase method must avoid path search outside zone.
-           $game_player.x=409;$game_player.y=402
-           SL534.monster(e,$game_player);ck(e.randoms==1,'chase outside zone')
-           checks+=3
           end
-          # NPC, player, companion and other-map movement are untouched.
-          (1..17).each do |id|
-           e=Game_Event.new(id);ck(e.passable?(409,402,0));ck(SL534.coast_tile?(e,409,402))
-          end
-          ck($game_player.passable?(409,402,0))
-          $game_map.map_id=47
-          ck(Game_Event.new(116,47).passable?(409,402,0))
-          puts "PASS #{checks} coast movement/path checks, all 137 slots compile, no restriction on player/companions/NPC/other maps"
-          TEST_RB
-          cat > "$w/finish.py" <<'FINISH_PY'
+          j['template_count']=Dir[lib+'/commands/*.rxdata'].size
+          File.write(lib+'/monsters.json',JSON.pretty_generate(j))
+          puts "PASS updated #{count} monster page reference(s)"
+          SL618_LIBRARY_RB
+          cat > "$w/finish.py" <<'SL618_FINISH_PY'
           from pathlib import Path
-          from collections import Counter,defaultdict
-          import sys,json,hashlib,re,struct,shutil,subprocess
-          w=Path(sys.argv[1]);site=w/'site';s=w/'source';r=w/'reorg';lib=s/'library'
+          import sys,json,hashlib,re,shutil,subprocess,struct
+          w=Path(sys.argv[1]);s=w/'source';site=w/'site';r=w/'reorg';lib=s/'library'
           partial='--partial' in sys.argv
           get=lambda p:json.loads(p.read_text())
           def put(p,x):p.write_text(json.dumps(x,ensure_ascii=False,indent=2))
           def sha(p):
            with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
-          def snap(root):return {p.relative_to(root).as_posix():sha(p) for p in root.rglob('*') if p.is_file()}
-          old=get(s/'inventory/runtime-v617.json')
-          assert len(old)==6836
-          script='knight/gameasync/Data/Scripts.rxdata'
-          map48='knight/gameasync/Data/MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIOMap048.rxdata'
-          mapping='knight/gameasync/mapping.js'
-          html='knight/index.html'
-          changes={script,map48,mapping,html}
-          pack=site/'knight/assets/map-048-v229r115.pack'
+          def snap(p):return {x.relative_to(p).as_posix():sha(x) for x in p.rglob('*') if x.is_file()}
+          old=get(s/'inventory/runtime-v617.json');assert len(old)==6836
           if '--base' in sys.argv:
-           actual=snap(site);assert actual==({k:old[k] for k in actual} if partial else old)
-           with pack.open('rb') as f:
-            n=struct.unpack('<I',f.read(4))[0];h=json.loads(f.read(n))
-            rows=[x for x in h['files'] if x[0]=='data/slti48objects']
-            assert len(rows)==1
-            k,o,l=rows[0];f.seek(4+n+o);raw=f.read(l)
-            assert len(raw)==l
-           (w/'objects.rxdata').write_bytes(raw)
-           print('PASS baseline hashes',len(actual))
-           sys.exit()
-          assert sha(site/mapping)==old[mapping]
-          if not partial:
-           for p in (site/'knight/assets').glob('*.pack'):
-            with p.open('rb') as f:
-             n=struct.unpack('<I',f.read(4))[0];h=json.loads(f.read(n))
-            assert not any(k in {'data/scripts','data/'+Path(map48).stem.lower()} for k,*_ in h['files']),p
+           a=snap(site);assert a==({k:old[k] for k in a} if partial else old)
+           print('PASS baseline deployment hashes',len(a));sys.exit()
+          data=site/'knight/gameasync/Data'
+          mapping='knight/gameasync/mapping.js';html='knight/index.html'
+          actual=snap(site)
+          changed={k for k,h in actual.items() if old[k]!=h}
+          assert len(changed)==11 and all(k.startswith('knight/gameasync/Data/') for k in changed)
+          for p in (site/'knight/assets').glob('*.pack'):
+           with p.open('rb') as f:h=json.loads(f.read(struct.unpack('<I',f.read(4))[0]))
+           keys={x[0] for x in h['files']}
+           assert not any('data/'+Path(k).stem.lower() in keys for k in changed)
           t=(site/mapping).read_text()
-          for k in (script,map48):
+          for k in changed:
            rel=k.split('/gameasync/')[1]
            pattern=r'('+re.escape('"'+rel+'?h=')+r')[0-9a-f]{32}(")'
-           t,n=re.subn(pattern,lambda m:m[1]+hashlib.md5((site/k).read_bytes()).hexdigest()+m[2],t)
-           assert n==1,k
+           t,n=re.subn(pattern,lambda m:m[1]+hashlib.md5((site/k).read_bytes()).hexdigest()+m[2],t);assert n==1,k
           (site/mapping).write_text(t)
           t=(site/html).read_text()
-          pattern=r'(gameasync/mapping\.js\?v=[vV]6\.17&(?:amp;)?h=)'+old[mapping][:16]
-          t,n=re.subn(pattern,lambda m:m[1]+sha(site/mapping)[:16],t)
-          assert n==1
+          pattern=r'(gameasync/mapping\.js\?v=)[vV]6\.17(&(?:amp;)?h=)'+old[mapping][:16]
+          t,n=re.subn(pattern,lambda m:m[1]+'V6.18'+m[2]+sha(site/mapping)[:16],t);assert n==1
+          t=t.replace('V6.17','V6.18')
           (site/html).write_text(t)
           subprocess.run(['node','--check',str(site/mapping)],check=True)
+          changed|={mapping,html}
           new=dict(old)
-          for k in changes:
-           new[k]=sha(site/k);assert new[k]!=old[k]
-          actual=snap(site)
-          assert actual==({k:new[k] for k in actual} if partial else new)
-          subprocess.run(['ruby',str(s/'tools/organize.rb'),'organize',str(site/'knight/gameasync/Data'),str(r)],check=True)
+          for k in changed:new[k]=sha(site/k)
+          a=snap(site);assert a==({k:new[k] for k in a} if partial else new)
+          subprocess.run(['ruby',str(s/'tools/organize.rb'),'organize',str(data),str(r)],check=True)
           subprocess.run(['python3',str(s/'tools/web.py'),'organize',str(site),str(r)],check=True)
-          a=get(s/'ruby/manifest.json')['scripts'];b=get(r/'ruby/manifest.json')['scripts']
-          slots=[23,25]
-          assert len(a)==len(b)==137
-          assert [i for i,(x,y) in enumerate(zip(a,b)) if x!=y]==slots
-          def methods(rows):
-           return Counter((m['owner'],m['name'],m['singleton'],m['category']) for x in rows for m in x['methods'])
-          ac=methods(a);bc=methods(b)
-          assert len(bc-ac)==1 and sum((bc-ac).values())==1 and sum((ac-bc).values())==0
-          assert next(iter(bc-ac))[1]=='coast_tile?'
-          assert sum(ac.values())==1421 and sum(bc.values())==1422
-          aa={x['name']:x for x in get(s/'data/manifest.json')};bb={x['name']:x for x in get(r/'data/manifest.json')}
+          x=get(s/'ruby/manifest.json')['scripts'];y=get(r/'ruby/manifest.json')['scripts']
+          assert len(x)==len(y)==137
+          assert [i for i,(a,b) in enumerate(zip(x,y)) if a!=b]==[53,75,78,86,87,115]
+          aa={a['name']:a for a in get(s/'data/manifest.json')};bb={a['name']:a for a in get(r/'data/manifest.json')}
           assert aa.keys()==bb.keys() and len(aa)==119
-          assert {k for k in aa if aa[k]!=bb[k]}=={Path(map48).name}
-          # No script-bearing event field changed, only native event coordinates and respawn coordinates.
-          assert aa[Path(map48).name]['fields']==bb[Path(map48).name]['fields']
-          wa={x['path']:x for x in get(s/'web/manifest.json')};wb={x['path']:x for x in get(r/'web/manifest.json')}
-          assert wa.keys()==wb.keys() and len(wa)==20
-          assert {k for k in wa if wa[k]!=wb[k]}=={mapping,html}
-          history=lib/'history/v617-before-coast-boundary-800';history.mkdir(parents=True)
-          for n in ['function-index.json','monsters.json']:
-           shutil.copyfile(lib/n,history/n)
-          funcs=defaultdict(list)
-          for x in b:
-           for m in x['methods']:
-            funcs[m['category']].append(dict(slot=x['slot'],owner=m['owner'],name=m['name'],first_line=m['first_line'],last_line=m['last_line']))
-          put(lib/'function-index.json',dict(funcs))
-          fix=get(w/'fix.json');mon=get(lib/'monsters.json');records=mon['records']
-          for sid,item in fix['moved'].items():
-           row=records['48:'+sid];assert row['position']==item['old']
-           row['position']=item['position']
-           for p,h in zip(row['pages'],item['pages']):p['commands']=h
-          for p in (w/'commands').glob('*.rxdata'):
-           dest=lib/'commands'/p.name
-           if not dest.exists():shutil.copyfile(p,dest)
-           assert sha(dest)==p.stem
-          mon['template_count']=len(list((lib/'commands').glob('*.rxdata')))
-          put(lib/'monsters.json',mon)
-          for k in ['ruby','data','web']:
-           shutil.rmtree(s/k);shutil.move(r/k,s/k)
-          shutil.copyfile(s/'inventory/runtime-v617.json',s/'inventory/runtime-v617-before-coast-boundary-800.json')
-          put(s/'inventory/runtime-v617.json',new)
-          report=dict(version='V6.17',baseline=49753990571,original_npc_baseline=48689962155,changed_files=sorted(changes),new_update_loops=0,full_runtime_verified=not partial,gameplay_verified=False,**fix)
-          put(s/'inventory/verification-v617-coast-boundary.json',report);put(w/'report.json',report)
-          dest=s/'tools/v617-coast-boundary';dest.mkdir()
-          for n in ['fix.rb','finish.py','test.rb']:shutil.copyfile(w/n,dest/n)
-          with (s/'README.md').open('a') as f:f.write('\n## V6.17 coast boundary repair\nRestored original three outdoor NPC positions from V6.7. Constrained the 42 relocated monsters to two roof-free coastal zones; existing movement path only. Gameplay pending.\n')
-          v=w/'verify';(v/'knight/gameasync/Data').mkdir(parents=True,exist_ok=True)
+          assert {k for k in aa if aa[k]!=bb[k]}=={Path(k).name for k in changed if k.startswith('knight/gameasync/Data/') and not k.endswith('Scripts.rxdata')}
+          hist=lib/'history/v618-before-dedup';hist.mkdir()
+          for n in ['function-index.json','event-script-index.json','monsters.json']:shutil.copyfile(lib/n,hist/n)
+          funcs={}
+          for z in y:
+           for m in z['methods']:
+            funcs.setdefault(m['category'],[]).append(dict(slot=z['slot'],owner=m['owner'],name=m['name'],first_line=m['first_line'],last_line=m['last_line']))
+          put(lib/'function-index.json',funcs)
+          fields={};templates={}
+          for z in bb.values():
+           for f in z.get('fields',[]):
+            p=r/f['file'];h=sha(p);assert h==f['sha256']
+            fields[f['file']]=dict(native_file=z['name'],object_path=f['path'],template=h)
+            templates[h]=p.stat().st_size
+            q=lib/'event-scripts'/(h+'.rbpart')
+            if not q.exists():shutil.copyfile(p,q)
+            assert sha(q)==h
+          retired=hist/'retired-event-scripts';retired.mkdir()
+          for q in (lib/'event-scripts').glob('*.rbpart'):
+           if q.stem not in templates:shutil.move(q,retired/q.name)
+          put(lib/'event-script-index.json',dict(fields=fields,templates=templates))
+          subprocess.run(['ruby',str(w/'library.rb'),str(s),str(data)],check=True)
+          for n in ('ruby','data','web'):
+           shutil.rmtree(s/n);shutil.move(r/n,s/n)
+          put(s/'inventory/runtime-v618.json',new)
+          report=dict(version='V6.18',baseline=49964121750,changed_files=sorted(changed),local_full_data_verified=True,full_runtime_verified=not partial,gameplay_verified=False,new_update_loops=0,details=get(w/'diagnostics/fix.json'))
+          put(s/'inventory/verification-v618-dedup.json',report)
+          dst=s/'tools/v618-dedup';dst.mkdir()
+          for n in ['fix.rb','dedup.rb','test.rb','library.rb','finish.py']:shutil.copyfile(w/n,dst/n)
+          with (s/'README.md').open('a') as f:f.write('\n## V6.18 candidate: duplicate item IDs and inn save location\nFour confirmed name duplicates consolidated; saved inventories and equipment migrate. Inn save uses village plaza. Gameplay pending.\n')
+          v=w/'verify';(v/'knight/gameasync/Data').mkdir(parents=True)
           subprocess.run(['ruby',str(s/'tools/organize.rb'),'rebuild',str(s),str(v/'knight/gameasync/Data')],check=True)
           subprocess.run(['python3',str(s/'tools/web.py'),'rebuild',str(s),str(v)],check=True)
-          assert len(snap(v))==140
-          assert all(h==new[k]==sha(site/k) for k,h in snap(v).items())
-          print('PASS 137 slots / 1422 methods / 119 data / 20 web / 140 reassembled / 4 changed runtime files')
-          FINISH_PY
+          a=snap(v);assert len(a)==140 and all(h==new[k]==sha(site/k) for k,h in a.items())
+          print('PASS 137 slots, 119 data, 140 reassembled, 13 changed runtime files')
+          SL618_FINISH_PY
           python3 "$w/finish.py" "$w" --base
           diff -qr "$w/baseline-runtime/knight/gameasync/Data" "$w/site/knight/gameasync/Data"
-          ruby "$w/fix.rb" "$w" | tee "$w/diagnostics/fix.txt"
-          ruby "$w/test.rb" "$w" | tee "$w/diagnostics/test.txt"
+          ruby "$w/fix.rb" "$w/source" "$w/site/knight/gameasync/Data" "$w/dedup.rb" | tee "$w/diagnostics/fix.json"
+          ruby "$w/test.rb" "$w/site/knight/gameasync/Data" | tee "$w/diagnostics/test.txt"
           python3 "$w/finish.py" "$w" | tee "$w/diagnostics/finish.txt"
-          cp "$w/report.json" "$w/diagnostics/"
+          cp "$w/source/inventory/verification-v618-dedup.json" "$w/diagnostics/"
           s="$w/source"
           tar -czf "$w/packages/source-ruby.tar.gz" -C "$s" ruby tools inventory README.md
           tar -czf "$w/packages/source-data.tar.gz" -C "$s" data
@@ -374,56 +424,56 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-boundary-diagnostics
-          path: /tmp/sl617boundary/diagnostics/
+          name: sl618-dedup-diagnostics
+          path: /tmp/sl618dedup/diagnostics/
           if-no-files-found: warn
           retention-days: 90
       - name: Upload source ruby
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-source-ruby
-          path: /tmp/sl617boundary/packages/source-ruby.tar.gz
+          name: sl618-source-ruby
+          path: /tmp/sl618dedup/packages/source-ruby.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source data
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-source-data
-          path: /tmp/sl617boundary/packages/source-data.tar.gz
+          name: sl618-source-data
+          path: /tmp/sl618dedup/packages/source-data.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source web
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-source-web
-          path: /tmp/sl617boundary/packages/source-web.tar.gz
+          name: sl618-source-web
+          path: /tmp/sl618dedup/packages/source-web.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source index
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-source-index
-          path: /tmp/sl617boundary/packages/source-index.tar.gz
+          name: sl618-source-index
+          path: /tmp/sl618dedup/packages/source-index.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source library
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-source-library
-          path: /tmp/sl617boundary/packages/source-library.tar.gz
+          name: sl618-source-library
+          path: /tmp/sl618dedup/packages/source-library.tar.gz
           if-no-files-found: error
           retention-days: 90
       - name: Upload source checksums
         uses: actions/upload-artifact@v4
         with:
-          name: sl617-source-checksums
-          path: /tmp/sl617boundary/packages/SHA256SUMS.txt
+          name: sl618-source-checksums
+          path: /tmp/sl618dedup/packages/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 90
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: /tmp/sl617boundary/site
+          path: /tmp/sl618dedup/site
           retention-days: 90
   deploy:
     needs: build
