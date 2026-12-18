@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V6.21 | Bounded monster scheduling
+name: build-slknight-web.yml | V6.21 | Minimal AI updates
 "on":
   workflow_dispatch:
   push:
@@ -31,7 +31,7 @@ jobs:
           merge-multiple: true
           github-token: ${{ github.token }}
           path: /tmp/sl621/baseline
-      - name: Bound monster updates and index collision checks
+      - name: Restore native AI and remove duplicate updates
         shell: bash
         run: |
           set -euo pipefail
@@ -44,227 +44,65 @@ jobs:
           done
           ruby "$w/source/tools/organize.rb" rebuild "$w/source" "$w/baseline-runtime/knight/gameasync/Data"
           python3 "$w/source/tools/web.py" rebuild "$w/source" "$w/baseline-runtime"
-          cat > "$w/scheduler.rb" <<'SL621_SCHEDULER_RB'
-          # Transient bounded monster scheduling, shared by movement and pathfinding.
-          module SL622
-            ENTER=40
-            EXIT=48
-            CELL=16
-            EMPTY=[].freeze
-            def self.get(e,k);e.instance_variable_get(k);end
-            def self.current?(m)
-              @map.equal?(m) && @source.equal?(m.events) && @size==m.events.size
-            end
-            def self.points
-              SL620::IDS.map{|id|SL411.member_event(id)}.compact.map{|e|[e.x,e.y]}.uniq
-            end
-            def self.near?(e,r)
-              @points.any?{|x,y|(e.x-x).abs<=r && (e.y-y).abs<=r}
-            end
-            def self.put(e,positions,buckets,k)
-              old=positions[e.id]
-              return if old==k
-              if old
-                b=buckets[old];b.delete(e.id)
-                buckets.delete(old) if b.empty?
-              end
-              if k
-                (buckets[k]||={})[e.id]=e
-                positions[e.id]=k
-              else
-                positions.delete(e.id)
-              end
-            end
-            def self.set_member(e,on)
-              return if @updates.key?(e.id)==on
-              on ? @updates[e.id]=e : @updates.delete(e.id)
-              @revision+=1
-              @list=nil
-            end
-            def self.sync(e)
-              return unless @map && $game_map && current?($game_map) && @source[e.id].equal?(e)
-              moving=e.moving?
-              r=nil
-              if moving
-                x=((e.real_x+64)/128).floor;y=((e.real_y+64)/128).floor
-                r=[x,y] if (e.real_x-x*128).abs<64 && (e.real_y-y*128).abs<64 && (x!=e.x || y!=e.y)
-              end
-              put(e,@real_keys,@real,r)
-              p=get(e,:@sl_healer_teleport)
-              put(e,@pending_keys,@pending,p && p[0,2])
-              put(e,@positions,@buckets,[e.x.div(CELL),e.y.div(CELL)])
-              return unless @ordinary[e.id]
-              idle=get(e,:@page).equal?(get(e,:@event).pages[0]) &&
-                !get(e,:@interpreter) && !get(e,:@move_route_forcing) &&
-                !get(e,:@starting) && !get(e,:@locked) &&
-                !get(e,:@sl_attack_active) && !get(e,:@sl_breath_active) &&
-                get(e,:@animation_id).to_i==0 && !moving && !e.jumping? &&
-                !e.sl517_hit_active?
-              sig=[e.x,e.y,idle]
-              return if @state[e.id]==sig
-              @state[e.id]=sig
-              if idle
-                @idle[e.id]=e
-                set_member(e,near?(e,@updates.key?(e.id) ? EXIT : ENTER))
-              else
-                @idle.delete(e.id)
-                set_member(e,true)
-              end
-            end
-            def self.prepare(m)
-              return if current?(m)
-              @map,@source,@size=m,m.events,m.events.size
-              @order={};@ordinary={};@state={};@positions={};@buckets={};@updates={};@idle={}
-              @real_keys={};@real={};@pending_keys={};@pending={}
-              @revision=(@revision||0)+1;@list=nil
-              @points=points
-              @source.each_value do |e|
-                @order[e.id]=@order.size
-                @ordinary[e.id]=true if SL621.spec(e)
-                set_member(e,true) unless @ordinary[e.id]
-                sync(e)
-              end
-            end
-            def self.refresh_party(m)
-              prepare(m)
-              p=points
-              return if p==@points
-              @points=p
-              @updates.values.each{|e|set_member(e,false) if @idle.key?(e.id) && !near?(e,EXIT)}
-              seen={}
-              p.each do |x,y|
-                ((x-ENTER).div(CELL)..(x+ENTER).div(CELL)).each do |cx|
-                  ((y-ENTER).div(CELL)..(y+ENTER).div(CELL)).each do |cy|
-                    b=@buckets[[cx,cy]]
-                    next unless b
-                    b.each_value do |e|
-                      next if seen[e.id] || !@idle.key?(e.id) || @updates.key?(e.id)
-                      seen[e.id]=true
-                      set_member(e,true) if near?(e,ENTER)
-                    end
-                  end
-                end
-              end
-            end
-            def self.list(m)
-              prepare(m)
-              @list||=@updates.values.sort_by{|e|@order[e.id]}
-            end
-            def self.update(m)
-              refresh_party(m)
-              list(m).each{|e|e.update;sync(e)}
-            end
-            def self.near_events(m,x,y,r)
-              prepare(m)
-              a=[]
-              ((x-r).div(CELL)..(x+r).div(CELL)).each do |cx|
-                ((y-r).div(CELL)..(y+r).div(CELL)).each do |cy|
-                  b=@buckets[[cx,cy]]
-                  a.concat(b.values) if b
-                end
-              end
-              a
-            end
-            def self.real_at(m,x,y)
-              prepare(m)
-              b=@real[[x,y]]
-              b ? b.values : EMPTY
-            end
-            def self.pending_at(m,x,y)
-              prepare(m)
-              b=@pending[[x,y]]
-              b ? b.values.select{|e|p=get(e,:@sl_healer_teleport);p && p[0]==x && p[1]==y} : EMPTY
-            end
-            def self.sleeping?(e)
-              e.is_a?(Game_Event) && @map && current?($game_map) &&
-                @source[e.id].equal?(e) && @idle.key?(e.id) && !@updates.key?(e.id)
-            end
-            def self.revision(m);prepare(m);@revision;end
-          end
-          SL621_SCHEDULER_RB
           cat > "$w/repair.rb" <<'SL621_REPAIR_RB'
           require 'zlib'
-          path,source,scheduler=ARGV
+          path=ARGV.fetch(0)
           rows=Marshal.load(File.binread(path))
-          raise 'slot count' unless rows.size==137
-          change={}
+          raise 'script count' unless rows.size==137
           def once(s,a,b)
-            raise "anchor mismatch: #{a[0,100]}" unless s.scan(a).size==1
+            raise "anchor #{a[0,80]}" unless s.scan(a).size==1
             s.sub(a){b}
           end
-          def rewrite(s,pattern,replacement)
-            raise "pattern mismatch #{pattern}" unless s.scan(pattern).size==1
-            s.sub(pattern){replacement}
-          end
-          [21,23,24,25,26,97,135].each do |i|
+          [21,23,24,25,26,28].each do |i|
             raw=Zlib.inflate(rows[i][2]).force_encoding('UTF-8')
-            crlf=raw.include?("\r\n")
             s=raw.gsub("\r\n","\n")
             case i
             when 21
-              s=once(s,"    @events.each_value do |event|\n      event.update\n    end","    SL622.update(self)")
               s=once(s,"    events.each_value do |event|\n      #","    SL411.sl529_cell_events(self,x,y).each do |event|\n      #")
             when 23,24,25
               s=once(s,"SL411.sl529_relocate(self) if @map_id==48 && is_a?(Game_Event)","SL411.sl529_relocate(self) if is_a?(Game_Event)")
-              if i==23
-                s=once(s,"    move_type_custom\n  end","    move_type_custom\n    SL622.sync(self) if is_a?(Game_Event)\n  end")
-                s=once(s,"$game_map.events.each_value.any? do |e|","(SL411.sl529_cell_events($game_map,nx,ny)+SL622.pending_at($game_map,nx,ny)).uniq.any? do |e|")
-                s=once(s,"own_slot ? $game_map.events.each_value : $game_map.sl526_companion_candidates","own_slot ? (SL411.sl529_cell_events($game_map,new_x,new_y)+SL622.real_at($game_map,new_x,new_y)+$game_map.sl526_companion_candidates).uniq : $game_map.sl526_companion_candidates")
-              end
-              if i==25
-                a=s.index("    def initialize(map)\n      @map=map\n      @cells={}") or raise 'world'
-                b=s.index("    def open?(e,x,y,d,nx,ny)",a) or raise 'world end'
-                s[a...b]=<<'WORLD'
-              def initialize(map)
-                @map=map
-              end
-              def solid?(e)
-                !e.through || e.sl46_slot ||
-                  (e.instance_variable_get(:@sl_combat_event) && SL411.enemy(e.id))
-              end
-              def blocked_at(x,y)
-                a=SL411.sl529_cell_events(@map,x,y).select{|e|solid?(e)}
-                SL622.real_at(@map,x,y).each do |e|
-                  a<<e if solid?(e) && (e.sl46_slot || e.instance_variable_get(:@sl_combat_event))
-                end
-                a.concat(SL622.pending_at(@map,x,y))
-                a
-              end
-              def tile(x,y,d,e=nil)
-                @map.sl534_path_passable?(x,y,d,e,SL411.sl529_cell_events(@map,x,y))
-              end
-
-          WORLD
-                raise 'blocked anchors' unless s.scan('(@blocked[[nx,ny]]||EMPTY)').size==2
-                s=s.gsub('(@blocked[[nx,ny]]||EMPTY)','blocked_at(nx,ny)')
-                s=rewrite(s,/  def self.world\n.*?^  end$/m,"  def self.world\n    clock\n    @world||=World.new($game_map)\n  end")
+              if i==24
+                s=once(s,"          SL621.step(self)","          if @trigger!=2 && Graphics.frame_count<@sl621_scan_at.to_i && Graphics.frame_count<@sl621_idle_until.to_i\n            return\n          end\n          SL621.step(self,true)")
               end
             when 26
-              s=once(s,"    sl526_refresh_label\n  end\n\n  def sl526_refresh_label","    sl526_refresh_label\n  ensure\n    SL622.sync(self)\n  end\n\n  def sl526_refresh_label")
-              s=once(s,"      @starting = true\n    end\n  end","      @starting = true\n      SL622.sync(self)\n    end\n  end")
+              s=once(s,"  def update\n    walk_before=@sl533_walk_col",<<'CODE')
+            def update
+              # Only ordinary, inactive monster pages can skip their native update.
+              # Stagger the existing range test: no extra map manager or per-frame index.
+              if @sl_combat_event && @page.equal?(@event.pages[0]) &&
+                 !@move_route_forcing && !@starting && !@locked && !@interpreter &&
+                 !@sl_attack_active && !@sl_breath_active && @animation_id==0
+                if @sl621_near.nil? || (Graphics.frame_count+@id)%8==0
+                  @sl621_near=!SL621.spec(self) || SL621.near_party?(self)
+                end
+                if !@sl621_near && !moving? && !jumping? && !sl517_hit_active?
+                  @sl621_skip=true
+                  return
+                end
+              end
+              @sl621_skip=false if @sl621_skip
+              walk_before=@sl533_walk_col
+          CODE
+              # Match the old line break without introducing a second line.
+              s=s.sub("    walk_before=@sl533_walk_col\n\n","    walk_before=@sl533_walk_col\n")
+              s=once(s,"  def refresh\n    if @event.name","  def refresh\n    @sl621_skip=false if @sl621_skip\n    if @event.name")
+              s=once(s,"      @starting = true\n    end\n  end","      @starting = true\n      @sl621_skip=false if @sl621_skip\n    end\n  end")
+              s=once(s,"def self.step(e)\n    return unless managed?(e)","def self.step(e,managed=false)\n    return unless managed || managed?(e)")
+              s=once(s,"def self.near_party?(e,r=20)","def self.near_party?(e,r=40)")
+              # Reuse V6.20's existing tile index on every map.
               s=once(s,"    return events.each_value unless map.map_id==48 && events.size==59 && map.width==1536\n","")
               s=once(s,"@sl529_cell_source.equal?(events)","@sl529_cell_source.equal?(events) && @sl529_cell_count==events.size")
               s=once(s,"      @sl529_cell_source=events","      @sl529_cell_source=events\n      @sl529_cell_count=events.size")
               s=once(s,"    return unless map.map_id==48 && map.events.size==59 && map.events[e.id].equal?(e)","    return unless @sl529_cell_count==map.events.size && map.events[e.id].equal?(e)")
-              s=once(s,"  def self.sl529_relocate(e)\n    map=$game_map","  def self.sl529_relocate(e)\n    SL622.sync(e)\n    map=$game_map")
-              s=once(s,"    $game_map.events.each_value do |t|\n      dx=t.x-e.x","    SL622.near_events($game_map,e.x,e.y,10).each do |t|\n      dx=t.x-e.x")
-              s=once(s,"    return unless near_party?(e)\n","")
-              s=rewrite(s,/  def self.near_party\?\(e,r=20\)\n.*?^  end\n/m,"")
-              s+="\n"+File.read(scheduler)
-            when 97
-              s=once(s,"    for sprite in @character_sprites\n      sprite.update","    rev=SL622.revision($game_map)\n    if @sl622_draw_revision!=rev\n      fresh=SL622.list($game_map).map{|e|@sl515_event_sprites[e.id]}.compact+[@sl536_player_sprite]\n      ((@sl622_draw||@character_sprites)-fresh).each do |sp|\n        sp.visible=false\n        label=sp.instance_variable_get(:@_id_sprite)\n        label.visible=false if label && !label.disposed?\n        row=@sl61_tracks && @sl61_tracks[sp]\n        sl61_track(sp,row) if row\n      end\n      @sl622_draw=fresh\n      @sl622_draw_revision=rev\n    end\n    for sprite in @sl622_draw\n      sprite.update")
-            when 135
-              a="      c.transparent ||\n      c.character_name.empty? ||"
-              raise 'tracking anchors' unless s.scan(a).size==2
-              s=s.gsub(a,"      SL622.sleeping?(c) ||\n"+a)
+            when 28
+              s=once(s,"  def update\n    if self.need_update?","  def update\n    if @character.instance_variable_get(:@sl621_skip) && !@_animation && !@_loop_animation && !@sl_breath_sprite && !@sl_healer_fx\n      self.visible=false if visible\n      @_id_sprite.visible=false if @_id_sprite && !@_id_sprite.disposed? && @_id_sprite.visible\n      return\n    end\n    if self.need_update?")
             end
             RubyVM::InstructionSequence.compile(s)
-            rows[i][2]=Zlib.deflate((crlf ? s.gsub("\n","\r\n") : s).b,9)
-            change[i]=true
+            rows[i][2]=Zlib.deflate((raw.include?("\r\n") ? s.gsub("\n","\r\n") : s).b,9)
           end
           rows.each{|r|RubyVM::InstructionSequence.compile(Zlib.inflate(r[2]).force_encoding('UTF-8'))}
           File.binwrite(path,Marshal.dump(rows))
-          puts "PASS 137 scripts compiled; changed #{change.keys.inspect}"
+          puts 'PASS V6.20 baseline; 137 scripts compiled, only 6 modified; SL622 not added'
           SL621_REPAIR_RB
           cat > "$w/patch.py" <<'SL621_PATCH_PY'
           from pathlib import Path
@@ -286,75 +124,59 @@ jobs:
            s=s.replace('&h='+x,'&h='+sha(p))
           h.write_text(s)
           SL621_PATCH_PY
-          cat > "$w/test-schedule.rb" <<'SL621_TEST_SCHEDULE_RB'
+          cat > "$w/test-idle.rb" <<'SL621_TEST_IDLE_RB'
           require 'zlib'
-          rows=Marshal.load(File.binread(ARGV[0]))
-          eval(Zlib.inflate(rows[26][2]).force_encoding('UTF-8').gsub("\r\n","\n")[/^module SL622\r?\n.*?^end$/m])
-          module SL620; IDS=[1,4,5,6];end
-          module SL621;def self.spec(e);e.ordinary;end;end
-          module SL411
-            def self.member_event(id);$party[id];end
+          raw=Zlib.inflate(Marshal.load(File.binread(ARGV[0]))[26][2]).force_encoding('UTF-8').gsub("\r\n","\n")
+          method=raw[/^  def update\n.*?(?=^    walk_before=@sl533_walk_col)/m] or raise 'idle guard'
+          module Graphics
+            def self.frame_count;$frame;end
           end
-          Map=Struct.new(:events)
-          Pos=Struct.new(:x,:y)
-          Event=Struct.new(:pages)
-          class Game_Event
-            attr_accessor :x,:y,:real_x,:real_y,:ordinary,:moving,:calls
-            attr_reader :id
-            def initialize(id,x,y,ordinary=true)
-              @id,@x,@y,@ordinary=id,x,y,ordinary
-              @event=Event.new([Object.new,Object.new])
+          module SL621
+            def self.spec(e);e.ordinary;end
+            def self.near_party?(e)
+              $checks+=1
+              (e.x-$x).abs<=40
+            end
+          end
+          class E
+            attr_accessor :ordinary,:x,:calls,:moving,:jumping,:hit
+            def initialize(id,x,ordinary=true)
+              @id,@x,@ordinary=id,x,ordinary
+              @event=Struct.new(:pages).new([Object.new,Object.new])
               @page=@event.pages[0]
-              @real_x,@real_y=x*128,y*128
+              @sl_combat_event=true
+              @animation_id=0
               @calls=0
             end
             def moving?;!!@moving;end
-            def jumping?;false;end
-            def sl517_hit_active?;false;end
-            def update;@calls+=1;end
-            def page(n);@page=@event.pages[n];SL622.sync(self);end
+            def jumping?;!!@jumping;end
+            def sl517_hit_active?;!!@hit;end
+            def battle;@page=@event.pages[1];end
           end
-          class << SL622
-            alias test_near near?
-            def near?(*args);$checks+=1;test_near(*args);end
-          end
+          E.class_eval(method+"    @calls+=1\n  end\n")
           [100,500,1000].each do |n|
-            $party={1=>Pos.new(0,0)}
-            a=(1..n).map{|id|Game_Event.new(id,100+id*2,100)}
-            a[0].x=40;a[0].y=0
-            a[1].x=41;a[1].y=0
-            npc=Game_Event.new(n+1,900,900,false)
-            $game_map=Map.new((a+[npc]).map{|e|[e.id,e]}.to_h)
+            $frame=0;$x=0;$checks=0
+            a=(1..n).map{|id|E.new(id,100+id)}
+            a[0].x=40
+            a.each(&:update)
             $checks=0
-            SL622.update($game_map)
-            raise 'local candidates' unless SL622.near_events($game_map,40,0,10).sort_by(&:id)==a[0,2]
-            raise 'enter' unless a[0].calls==1 && a[1].calls==0
-            $checks=0
-            300.times{SL622.update($game_map)}
-            raise 'idle visits' unless a.sum(&:calls)==301 && npc.calls==301
-            raise 'range recalculated without movement' unless $checks==0
-            $party[1].x=1;SL622.update($game_map)
-            raise 'wake' unless a[1].calls==1
-            $party[1].x=-8;SL622.update($game_map)
-            raise 'hysteresis' unless a[0].calls==303 && a[1].calls==1
-            $party[1].x=-9;SL622.update($game_map)
-            raise 'exit' unless a[0].calls==303
-            $party[4]=Pos.new(a[3].x,a[3].y);SL622.update($game_map)
-            raise 'hire wakes' unless a[3].calls==1
-            a[-1].page(1);SL622.update($game_map)
-            raise 'combat or death' unless a[-1].calls==1
-            a[-1].page(0);SL622.update($game_map)
-            raise 'return to sleep' unless a[-1].calls==1
-            a[-1].instance_variable_set(:@move_route_forcing,true);SL622.sync(a[-1]);SL622.update($game_map)
-            raise 'forced movement' unless a[-1].calls==2
-            a[-1].instance_variable_set(:@move_route_forcing,false);SL622.sync(a[-1])
-            a[-1].instance_variable_set(:@sl_healer_teleport,[11,12,0]);SL622.sync(a[-1])
-            raise 'pending' unless SL622.pending_at($game_map,11,12)==[a[-1]]
-            a[-1].moving=true;a[-1].real_x=128*20;a[-1].real_y=128*20;SL622.sync(a[-1])
-            raise 'moving occupancy' unless SL622.real_at($game_map,20,20)==[a[-1]]
-            puts "PASS #{n} monsters: 300 unchanged frames, 300 monster updates vs #{n*300}, 0 distance checks, 40/48, hire, death, forced route, occupancy"
+            300.times{$frame+=1;a.each(&:update)}
+            raise 'excess updates' unless a.sum(&:calls)==301
+            raise 'checks not staggered' unless $checks<=n*38
+            a[-1].battle
+            a[-2].moving=true
+            a[-3].hit=true
+            [a[-1],a[-2],a[-3]].each(&:update)
+            raise 'active state skipped' unless a[-3..-1].all?{|e|e.calls==1}
+            a[-4].instance_variable_set(:@move_route_forcing,true)
+            a[-4].update
+            raise 'forced route skipped' unless a[-4].calls==1
+            $x=a[1].x
+            8.times{$frame+=1;a[1].update}
+            raise 'wake delayed' if a[1].calls==0
+            puts "PASS #{n} events: distant native updates 0, range checks staggered, combat/hit/movement/forced route retained"
           end
-          SL621_TEST_SCHEDULE_RB
+          SL621_TEST_IDLE_RB
           cat > "$w/finish.py" <<'SL621_FINISH_PY'
           from pathlib import Path
           import sys,json,hashlib,shutil,subprocess,os
@@ -376,12 +198,12 @@ jobs:
           ruby=os.getenv('SL_RUBY','ruby');subprocess.run([ruby,str(s/'tools/organize.rb'),'organize',str(site/'knight/gameasync/Data'),str(r)],check=True)
           subprocess.run(['python3',str(s/'tools/web.py'),'organize',str(site),str(r)],check=True)
           a=get(s/'ruby/manifest.json')['scripts'];b=get(r/'ruby/manifest.json')['scripts'];assert len(a)==len(b)==137
-          assert [i for i,(x,y) in enumerate(zip(a,b)) if x!=y]==[21,23,24,25,26,97,135]
+          assert [i for i,(x,y) in enumerate(zip(a,b)) if x!=y]==[21,23,24,25,26,28]
           assert get(s/'data/manifest.json')==get(r/'data/manifest.json')
           assert snap(s/'data')==snap(r/'data')
           a={x['path']:x for x in get(s/'web/manifest.json')};bweb={x['path']:x for x in get(r/'web/manifest.json')};assert a.keys()==bweb.keys() and len(a)==20
           assert {k for k in a if a[k]!=bweb[k]}==changed-{'knight/gameasync/Data/Scripts.rxdata'}
-          hist=s/'library/history/v621-before-monster-scheduling';hist.mkdir();shutil.copyfile(s/'library/function-index.json',hist/'function-index.json');put(hist/'runtime-v620.json',old)
+          hist=s/'library/history/v621-before-minimal-ai';hist.mkdir();shutil.copyfile(s/'library/function-index.json',hist/'function-index.json');put(hist/'runtime-v620.json',old)
           funcs={}
           for z in b:
            for m in z['methods']:
@@ -390,11 +212,11 @@ jobs:
           for n in ('ruby','data','web'):
            shutil.rmtree(s/n);shutil.move(r/n,s/n)
           put(s/'inventory/runtime-v621.json',new)
-          report=dict(version='V6.21',baseline=50194054042,changed_files=sorted(changed),full_runtime_verified=not partial,gameplay_verified=False,activation_tiles=40,sleep_tiles=48)
-          put(s/'inventory/verification-v621-monster-scheduling.json',report)
-          dst=s/'tools/v621-monster-scheduling';dst.mkdir()
-          for n in ['patch.py','repair.rb','finish.py','scheduler.rb','test-schedule.rb']:shutil.copyfile(w/n,dst/n)
-          with (s/'README.md').open('a') as f:f.write('\n## V6.21 Monster scheduling\nIdle ordinary monsters activate within 40 tiles of a living party member and sleep beyond 48. Coordinate indexes replace repeated map-wide collision and pathfinding scans. Other pages, forced routes and map data retained. Mobile gameplay verification pending.\n')
+          report=dict(version='V6.21',baseline=50194054042,changed_files=sorted(changed),full_runtime_verified=not partial,gameplay_verified=False,activation_tiles=40,range_interval_frames=8)
+          put(s/'inventory/verification-v621-minimal-ai.json',report)
+          dst=s/'tools/v621-minimal-ai';dst.mkdir()
+          for n in ['patch.py','repair.rb','finish.py','test-idle.rb']:shutil.copyfile(w/n,dst/n)
+          with (s/'README.md').open('a') as f:f.write('\n## V6.21 Minimal AI\nRebased on V6.20. Existing idle range test widened to 40 tiles and staggered every eight frames. Existing tile index expanded, no new world manager. Native pathfinding snapshot retained. Mobile gameplay verification pending.\n')
           (v/'knight/gameasync/Data').mkdir(parents=True)
           subprocess.run([ruby,str(s/'tools/organize.rb'),'rebuild',str(s),str(v/'knight/gameasync/Data')],check=True)
           subprocess.run(['python3',str(s/'tools/web.py'),'rebuild',str(s),str(v)],check=True)
@@ -402,23 +224,23 @@ jobs:
           print('PASS 137 scripts / 119 unchanged native data / 140 runtime files reassembled / 4 changed files')
           SL621_FINISH_PY
           python3 "$w/finish.py" "$w" --base
-          ruby "$w/repair.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" "$w/source" "$w/scheduler.rb" | tee "$w/diagnostics/compile.txt"
+          ruby "$w/repair.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" "$w/source" | tee "$w/diagnostics/compile.txt"
           python3 "$w/patch.py" "$w/site"
           for f in js/sl-assets-v229r115.js gameasync/mapping.js; do
             node --check "$w/site/knight/$f"
           done
           sed '/raise "coast managed/i\$game_map=Map.new(48,coast)' "$w/source/tools/v620-ai-repair/test-ai.rb" > "$w/test-ai.rb"
           ruby "$w/test-ai.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" "$w/source" | tee "$w/diagnostics/ai.txt"
-          ruby "$w/test-schedule.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" | tee "$w/diagnostics/scheduling.txt"
+          ruby "$w/test-idle.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata" | tee "$w/diagnostics/idle.txt"
           python3 "$w/finish.py" "$w" | tee "$w/diagnostics/finish.txt"
-          cp "$w/source/inventory/verification-v621-monster-scheduling.json" "$w/diagnostics/"
+          cp "$w/source/inventory/verification-v621-minimal-ai.json" "$w/diagnostics/"
           s="$w/source"
           tar -czf "$w/packages/source-ruby.tar.gz" -C "$s" ruby tools inventory README.md
           tar -czf "$w/packages/source-data.tar.gz" -C "$s" data
           tar -czf "$w/packages/source-web.tar.gz" --exclude='web/resource-index' -C "$s" web
           tar -czf "$w/packages/source-index.tar.gz" -C "$s" web/resource-index
           tar -czf "$w/packages/source-library.tar.gz" -C "$s" library
-          (cd "$w/packages" && sha256sum source-*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          (cd "$w/packages" && sha256sum source-*.tar.gz >SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           mkdir -p "$w/package-test/source" "$w/package-test/runtime/knight/gameasync/Data"
           for n in ruby data web index library; do
             tar -xzf "$w/packages/source-$n.tar.gz" -C "$w/package-test/source"
@@ -431,7 +253,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sl621-monster-scheduling-diagnostics
+          name: sl621-minimal-ai-diagnostics
           path: /tmp/sl621/diagnostics/
           if-no-files-found: warn
           retention-days: 90
