@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V6.20 | Gludin Entry - Immediate Preparation
+name: build-slknight-web.yml | V6.20 | Map48 entry cleanup
 "on":
   workflow_dispatch:
   push:
@@ -6,6 +6,7 @@ name: build-slknight-web.yml | V6.20 | Gludin Entry - Immediate Preparation
     paths: [.github/workflows/build-slknight-web.yml]
 permissions: {contents: read, actions: read, pages: write, id-token: write}
 concurrency: {group: slknight-github-pages, cancel-in-progress: false}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -13,6 +14,7 @@ jobs:
     env:
       LC_ALL: C.UTF-8
       PYTHONUNBUFFERED: "1"
+
     steps:
       - name: Restore exact V6.20 deployment
         uses: actions/download-artifact@v4
@@ -21,7 +23,8 @@ jobs:
           run-id: 50026894350
           name: github-pages
           github-token: ${{ github.token }}
-          path: /tmp/sl620terrain/base-pages
+          path: /tmp/sl620clean/base-pages
+
       - name: Restore exact classified source
         uses: actions/download-artifact@v4
         with:
@@ -30,364 +33,871 @@ jobs:
           pattern: sl620-source-*
           merge-multiple: true
           github-token: ${{ github.token }}
-          path: /tmp/sl620terrain/baseline
-      - name: Repair terrain loading and memory
+          path: /tmp/sl620clean/baseline
+
+      - name: Remove runtime route parsing and duplicate pack copy
         shell: bash
         run: |
           set -euo pipefail
-          w=/tmp/sl620terrain
-          mkdir -p "$w/site" "$w/source" "$w/packages" "$w/diagnostics" "$w/baseline-runtime/knight/gameasync/Data"
+
+          w=/tmp/sl620clean
+
+          mkdir -p \
+            "$w/site" \
+            "$w/source" \
+            "$w/packages" \
+            "$w/diagnostics" \
+            "$w/baseline-runtime/knight/gameasync/Data"
+
           tar -xf "$w/base-pages/artifact.tar" -C "$w/site"
-          (cd "$w/baseline" && sha256sum -c SHA256SUMS.txt)
+
+          (
+            cd "$w/baseline"
+            sha256sum -c SHA256SUMS.txt
+          )
+
           for n in ruby data web index library; do
             tar -xzf "$w/baseline/source-$n.tar.gz" -C "$w/source"
           done
-          ruby "$w/source/tools/organize.rb" rebuild "$w/source" "$w/baseline-runtime/knight/gameasync/Data"
-          python3 "$w/source/tools/web.py" rebuild "$w/source" "$w/baseline-runtime"
+
+          ruby "$w/source/tools/organize.rb" rebuild \
+            "$w/source" \
+            "$w/baseline-runtime/knight/gameasync/Data"
+
+          python3 "$w/source/tools/web.py" rebuild \
+            "$w/source" \
+            "$w/baseline-runtime"
+
+          cat > "$w/repair.rb" <<'SL620_REPAIR_RB'
+          require 'zlib'
+          path,source=ARGV
+          rows=Marshal.load(File.binread(path))
+          raise 'slot count' unless rows.size==137
+
+          raw=Zlib.inflate(rows[26][2]).force_encoding('UTF-8')
+          s=raw.gsub("\r\n","\n")
+
+          block=s[/^module SL621\n.*?^end$/m] or raise 'AI module missing'
+
+          eval(block)
+
+          eval(File.read(source+'/tools/organize.rb').split(/^mode,source,dest=ARGV/)[0])
+
+          def attrs(k,*a)
+            k.class_eval{attr_accessor(*a)}
+          end
+
+          attrs(RPG::Event,:pages,:x,:y,:name)
+          attrs(RPG::Event::Page,:trigger,:move_type,:move_route,:condition)
+
+          attrs(
+            RPG::Event::Page::Condition,
+            :switch1_valid,
+            :switch2_valid,
+            :self_switch_valid,
+            :switch1_id,
+            :switch2_id
+          )
+
+          attrs(RPG::MoveRoute,:list)
+          attrs(RPG::MoveCommand,:code,:parameters)
+
+          module SL620
+            ACQUIRE=9
+          end
+
+          Map=Struct.new(:map_id)
+
+          class Unit
+            attr_reader :id
+
+            def initialize(id,e)
+              @id=id
+              @event=e
+              @sl_combat_event=true
+            end
+          end
+
+          spec={}
+
+          files=Dir.glob(
+            source+'/data/records/maps/*Map[0-9][0-9][0-9].rxdata'
+          ).sort
+
+          raise 'map count' if files.size<46
+
+          files.each do |f|
+
+            mid=f[/Map(\d+)\.rxdata$/,1].to_i
+            $game_map=Map.new(mid)
+
+            map=Marshal.load(File.binread(f))
+            found={}
+
+            map.instance_variable_get(:@events).each do |id,event|
+
+              row=SL621.spec(Unit.new(id,event))
+
+              found[id]=row if row
+
+            end
+
+            spec[mid]=found unless found.empty?
+
+          end
+
+          raise 'missing Map48 caster spec' unless
+            spec.dig(48,123)==[9,false] &&
+            spec.dig(48,125)==[9,false]
+
+          old=block[/^  def self.spec\(e\)\n.*?^  end\n/m] or raise 'spec missing'
+
+          new="  # Static classifications generated from all actual map events at build time.\n  SPECS=#{spec.inspect}.freeze\n  def self.spec(e)\n    return nil unless get(e,:@sl_combat_event)\n    m=SPECS[$game_map.map_id]\n    m && m[e.id]\n  end\n"
+
+          raise unless s.scan(old).size==1
+
+          s=s.sub(old){new}
+
+          # No runtime Unicode route parsing.
+          # Existing combat, pathfinding and page checks are unchanged.
+
+          RubyVM::InstructionSequence.compile(s)
+
+          rows[26][2]=Zlib.deflate(s.gsub("\n","\r\n").b,9)
+
+          # Verify every map event against original host classifier.
+
+          eval(
+            new.sub(/^  SPECS/,'  SPECS'),
+            SL621.module_eval{binding}
+          )
+
+          files.each do |f|
+
+            mid=f[/Map(\d+)\.rxdata$/,1].to_i
+            $game_map=Map.new(mid)
+
+            m=Marshal.load(File.binread(f))
+
+            m.instance_variable_get(:@events).each do |id,event|
+
+              expect=spec.dig(mid,id)
+              got=SL621.spec(Unit.new(id,event))
+
+              raise "classification #{mid}:#{id}" unless got==expect
+
+            end
+
+          end
+
+          rows.each do |r|
+
+            RubyVM::InstructionSequence.compile(
+              Zlib.inflate(r[2]).force_encoding('UTF-8')
+            )
+
+          end
+
+          File.binwrite(path,Marshal.dump(rows))
+
+          puts "PASS #{files.size} maps, #{spec.values.map(&:size).inject(0,:+)} classified events, 137 scripts compiled"
+
+          SL620_REPAIR_RB
+
           cat > "$w/patch.py" <<'SL620_PATCH_PY'
           from pathlib import Path
-          import hashlib,sys,re
-          root=Path(sys.argv[1]); d=root/'knight'; loader=d/'js/sl-assets-v229r115.js'; drive=d/'js/drive.js'; html=d/'index.html'
-          mapping=d/'gameasync/mapping.js'; hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in [loader,drive,html,mapping]}
-          def one(s,a,b):
-           assert s.count(a)==1,(a[:80],s.count(a));return s.replace(a,b,1)
+          import sys,hashlib,re
+
+          d=Path(sys.argv[1])/'knight'
+
+          loader=d/'js/sl-assets-v229r115.js'
+          mapping=d/'gameasync/mapping.js'
+          html=d/'index.html'
+
+          def sha(p):
+              return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+
+          def once(s,a,b):
+              assert s.count(a)==1,(a[:70],s.count(a))
+              return s.replace(a,b,1)
+
+          old={p:sha(p) for p in [loader,mapping]}
+
           s=loader.read_text()
-          s=one(s,"  var version='V6.17';",r"""  var version='V6.20';
-            // All destination terrain remains fully decoded before entry.
-            // Release only departed terrain after its native sprites are disposed.
-            function releaseMap(mid){
-              var keys=mid===47?map47Keys:mid===48?map48Keys:null;
-              if(!keys)return;
-              keys.forEach(function(key){
-                if(!/^graphics\/panoramas\/slti_(47|48)_/i.test(key))return;
-                var path='/game/'+mapping[key].split('?')[0];
-                var image=preloadedImages[path];
-                if(image){delete preloadedImages[path];image.width=0;image.height=0;}
-                delete window.fileAsyncCache[key];
-                try{if(FS.analyzePath(path).exists)FS.unlink(path);}catch(e){}
-              });
-              if(mid===47)map47FilesReady=false;
-              if(mid===48)map48FilesReady=false;
-              Object.keys(mapping).forEach(function(key){
-                if(new RegExp('map'+String(mid).padStart(3,'0')+'$','i').test(key) && /^data\//i.test(key)){
-                  delete window.fileAsyncCache[key];
+
+          a=s.index('  function fetchPack(')
+          b=s.index('  function stage(',a)
+
+          s=s[:a]+'''  function fetchPack(filename,report){
+              var controller=new AbortController();
+
+              var timeout=setTimeout(
+                function(){controller.abort();},
+                filename.split('?')[0]==='map-050-v229r115.pack'
+                  ?300000:90000
+              );
+
+              return fetch(
+                'assets/'+filename,
+                {cache:'force-cache',signal:controller.signal}
+              ).then(function(response){
+
+                if(!response.ok)
+                  throw new Error('HTTP '+response.status+': '+filename);
+
+                if(!response.body||typeof response.body.getReader!=='function')
+                  return response.arrayBuffer().then(function(data){
+                    if(report)report(data.byteLength,data.byteLength);
+                    return data;
+                  });
+
+                var reader=response.body.getReader();
+                var chunks=[],size=0,lastReport=0;
+
+                var total=Number(response.headers.get('content-length'))||0;
+                var encoding=response.headers.get('content-encoding');
+                var data=null;
+
+                if(Number.isSafeInteger(total)&&total>0&&(!encoding||encoding==='identity')){
+                  try{
+                    data=new Uint8Array(total);
+                  }catch(e){
+                    data=null;
+                  }
                 }
+
+                function read(){
+
+                  return reader.read().then(function(part){
+
+                    if(part.done){
+
+                      if(report)report(size,total);
+
+                      if(data)
+                        return size===data.length
+                          ?data.buffer:data.buffer.slice(0,size);
+
+                      var out=new Uint8Array(size),pos=0;
+
+                      chunks.forEach(function(a){
+                        out.set(a,pos);
+                        pos+=a.length;
+                      });
+
+                      return out.buffer;
+
+                    }
+
+                    var bytes=part.value;
+
+                    if(data&&size+bytes.length<=data.length){
+
+                      data.set(bytes,size);
+
+                    }else{
+
+                      if(data){
+                        if(size)chunks.push(data.subarray(0,size));
+                        data=null;
+                      }
+
+                      chunks.push(bytes);
+
+                    }
+
+                    size+=bytes.length;
+
+                    var now=Date.now();
+
+                    if(report&&(now-lastReport>=100||(total>0&&size>=total))){
+                      lastReport=now;
+                      report(size,total);
+                    }
+
+                    return read();
+
+                  });
+
+                }
+
+                return read();
+
+              }).finally(function(){
+                clearTimeout(timeout);
               });
+
             }
-            window.sl620Transfer=function(line){
-              var m=/^SL620ENTRY\|(REQUEST|RELEASE)\|(\d+)\|(\d+)$/.exec(String(line).trim());
-              if(!m)return;
-              var from=Number(m[2]),to=Number(m[3]);
-              if(from===to)return;
-              if(m[1]==='REQUEST'){
-                label('Map '+to+' loading');display('Loading Map '+to+'...');
-              }else if(from===47||from===48){
-                releaseMap(from);
-              }
-            };
-            window.sl620OwnsTerrain=function(key){return /^graphics\/panoramas\/slti_(47|48)_/i.test(key||'');};
-          """)
-          # Use existing packed byte view for virtual FS, no redundant compressed copy.
-          s=one(s,'FS.createPreloadedFile(folder,filename,bytes,true,true,ok,fail,false,false,','FS.createPreloadedFile(folder,filename,bytes,true,true,ok,fail,false,true,')
-          # Start immediately, without a browser-paint callback or timer dependency.
-          s=one(s,'      prepareMap(mid).then(function(){','      Promise.resolve().then(function(){return prepareMap(mid);}).then(function(){')
-          # Keep the existing frame-ready condition but do not wait for additional browser animation frames.
-          s=one(s,"    requestAnimationFrame(function(){\n      requestAnimationFrame(function(){","    setTimeout(function(){")
-          s=one(s,"        label('Map '+ticket.mid+' ready');\n      });\n    });","        label('Map '+ticket.mid+' ready');\n    },0);")
-          # Distinguish an actual request from first response bytes; no invented progress.
-          s=one(s,"    return fetch('assets/'+filename,{cache:'force-cache',signal:controller.signal}).then(function(response){", """    var started=Date.now();
-              console.log('SL620LOAD|REQUEST|'+filename);
-              return fetch('assets/'+filename,{cache:'force-cache',signal:controller.signal}).then(function(response){
-                console.log('SL620LOAD|RESPONSE|'+filename+'|'+(Date.now()-started)+'ms');""")
-          s=one(s,"          chunks.push(part.value);size+=part.value.length;","          if(size===0)console.log('SL620LOAD|FIRST_BYTES|'+filename+'|'+(Date.now()-started)+'ms');\n          chunks.push(part.value);size+=part.value.length;")
-          s=one(s,"  window.sl620OwnsTerrain=function(key)","  window.sl620DirectGraphics=function(key){return (currentMap===47||currentMap===48||window.sl620RequestedMap===47||window.sl620RequestedMap===48)&&/^graphics\\//i.test(key||'');};\n  window.sl620OwnsTerrain=function(key)")
-          # Only when a transition has requested a destination, ensure its ready event
-          # is consumed even if Map data was already read during scroll preflight.
-          s=one(s,"      label('Map '+to+' loading');display('Loading Map '+to+'...');","      label('Map '+to+' loading');display('Loading Map '+to+'...');\n      window.sl620RequestedMap=to;")
-          s=one(s,"    if(!m||!ticket||Number(m[1])!==ticket.mid||!ticket.loaded||ticket.queued)return;", """    if(m && !ticket && Number(m[1])===window.sl620RequestedMap){
-                window.sl620RequestedMap=null;hide();label('Map '+m[1]+' ready');return;
-              }
-              if(!m||!ticket||Number(m[1])!==ticket.mid||!ticket.loaded||ticket.queued)return;""")
-          s=one(s,"        awaitingFrame=null;\n        clearTimeout(ticket.guard);","        awaitingFrame=null;window.sl620RequestedMap=null;\n        clearTimeout(ticket.guard);")
+          '''+s[b:]
+
+          # Keep the original full destination preload,
+          # asset manifests, retries and frame-ready gate.
+
+          s=once(
+              s,
+              "  var version='V6.17';",
+              "  var version='V6.20';"
+          )
+
           loader.write_text(s)
-          # Background preload must not re-install outgoing terrain. Prevent stale native
-          # pointer reload on all entry-map bitmap requests while preserving staged bytes.
-          s=drive.read_text()
-          s=one(s,'        const key=getMappingKey(file);','        const key=getMappingKey(file);\n        if(window.sl620OwnsTerrain && window.sl620OwnsTerrain(key))return;')
-          # No asynchronous native bitmap replacement in Map47/48 or during transfers.
-          s=one(s,'mappingKey.indexOf("graphics/tilesets/") !== 0)', 'mappingKey.indexOf("graphics/tilesets/") !== 0 && !window.sl620RequestedMap && !(window.sl620DirectGraphics && window.sl620DirectGraphics(mappingKey)))')
-          drive.write_text(s)
-          t=mapping.read_text();script=d/'gameasync/Data/Scripts.rxdata'
-          t,n=re.subn(r'("Data/Scripts\.rxdata\?h=)[0-9a-f]{32}(")',lambda m:m[1]+hashlib.md5(script.read_bytes()).hexdigest()+m[2],t);assert n==1
+
+          t=mapping.read_text()
+
+          t,n=re.subn(
+              r'("Data/Scripts\.rxdata\?h=)[0-9a-f]{32}(")',
+              lambda m:m[1]+hashlib.md5(
+                  (d/'gameasync/Data/Scripts.rxdata').read_bytes()
+              ).hexdigest()+m[2],
+              t
+          )
+
+          assert n==1
+
           mapping.write_text(t)
-          s=html.read_text();s=one(s,'SL65BOOKMARKTRACE|SL620CASTTRACE','SL65BOOKMARKTRACE|SL620CASTTRACE|SL620ENTRY|SL620LOAD')
-          s=one(s,"                    if(typeof window.sl523FrameReady==='function')","                    if(typeof window.sl620Transfer==='function')window.sl620Transfer(text);\n                    if(typeof window.sl523FrameReady==='function')")
-          for p in [loader,drive,mapping]:
-           old=hashes[p][:16];new=hashlib.sha256(p.read_bytes()).hexdigest()[:16];needle='&h='+old;assert s.count(needle)==1;s=s.replace(needle,'&h='+new)
+
+          s=html.read_text()
+
+          for p,h in old.items():
+              s=once(s,'&h='+h,'&h='+sha(p))
+
           html.write_text(s)
-          print('PASS full preload retained, transfer-time release and callback ordering')
+
+          print('PASS pack streaming no second full-size copy for valid Content-Length; unchanged eager preload')
+
           SL620_PATCH_PY
-          cat > "$w/ruby-ready.rb" <<'SL620_RUBY_READY_RB'
-          require 'zlib'
-          path=ARGV.fetch(0); old=File.binread(path); rows=Marshal.load(old); raise unless rows.size==137
-          def change(s,a,b)
-            raise "anchor #{a.inspect}: #{s.scan(a).size}" unless s.scan(a).size==1
-            s.sub(a){b}
-          end
-          def patch(rows,i)
-            raw=Zlib::Inflate.inflate(rows[i][2]).force_encoding('UTF-8')
-            s=yield(raw.gsub("\r\n","\n"))
-            s=s.gsub("\n","\r\n") if raw.include?("\r\n")
-            RubyVM::InstructionSequence.compile(s)
-            rows[i][2]=Zlib::Deflate.deflate(s.b,9)
-          end
-          patch(rows,78) do |s|
-            s=change(s,'if $scene.equal?(self) && @sl523_presented_map!=$game_map.map_id','if $scene.equal?(self) && @sl523_presented_map!=$game_map.map_id && (!([47,48].include?($game_map.map_id)) || @spriteset.instance_variable_get(:@slti_r60_floor_ready))')
-            a=s.index("  def transfer_player\n");b=s.index("\n  end",a); t=s[a...b]
-            t=change(t,'    sl615_old_map=$game_map.map_id',<<~'CODE'.lines.map{|l|'    '+l}.join.chomp)
-          sl615_old_map=$game_map.map_id
-          sl620_transfer_trace=sl615_old_map==48 || $game_temp.player_new_map_id==48
-          sl620_transfer_start=Time.now if sl620_transfer_trace
-          if sl620_transfer_trace && sl615_old_map!=$game_temp.player_new_map_id
-            puts("SL620ENTRY|REQUEST|#{sl615_old_map}|#{$game_temp.player_new_map_id}")
-            Graphics.update
-            @spriteset.dispose
-            @spriteset=nil
-            puts("SL620ENTRY|RELEASE|#{sl615_old_map}|#{$game_temp.player_new_map_id}")
-            Graphics.update
-          end
-          CODE
-            # Old renderer disposal after map setup only applies to unmodified routes.
-            t=change(t,"    @spriteset.dispose\n    @spriteset = Spriteset_Map.new","    @spriteset.dispose if @spriteset\n    @spriteset = Spriteset_Map.new")
-            ['      $game_map.setup($game_temp.player_new_map_id,loaded_map)','    $game_map.update','    @spriteset.dispose if @spriteset','    @spriteset = Spriteset_Map.new','    SL65PaidTravel.finish_transfer'].zip(%w[setup update dispose renderer companions]).each do |line,stage|
-              t=change(t,line,line+"\n"+'    puts("SL620ENTRY|'+stage+'|#{((Time.now-sl620_transfer_start)*1000).to_i}ms") if sl620_transfer_trace')
-            end
-            s[a...b]=t;s
-          end
-          patch(rows,97) do |s|
-            %w[sl524_light sl515_marker].each do |name|
-              s=change(s,"      @#{name}.bitmap.dispose\n      @#{name}.dispose","      bmp=@#{name}.bitmap\n      @#{name}.bitmap=nil\n      @#{name}.dispose\n      bmp.dispose if bmp && !bmp.disposed?")
-            end
-            s
-          end
-          patch(rows,111) do |s|
-            change(s,"      @_id_sprite.bitmap.dispose if @_id_sprite.bitmap!=nil&&!@_id_sprite.bitmap.disposed?\n      @_id_sprite.dispose;@_id_sprite=nil","      bmp=@_id_sprite.bitmap\n      @_id_sprite.bitmap=nil\n      @_id_sprite.dispose;@_id_sprite=nil\n      bmp.dispose if bmp && !bmp.disposed?")
-          end
-          base=Marshal.load(old);raise unless rows.each_index.select{|i|rows[i]!=base[i]}==[78,97,111]
-          rows.each{|r|RubyVM::InstructionSequence.compile(Zlib::Inflate.inflate(r[2]).force_encoding('UTF-8'))}
-          File.binwrite(path,Marshal.dump(rows)); puts 'PASS all 137 scripts compile; three entry-related slots changed'
-          SL620_RUBY_READY_RB
+
+          cat > "$w/test-loader.js" <<'SL620_TEST_LOADER_JS'
+          const fs=require('fs');
+          const vm=require('vm');
+          const crypto=require('crypto');
+          const path=require('path');
+
+          const [base,site]=process.argv.slice(2);
+
+          const file='map-048-v229r115.pack';
+
+          const data=path.join(
+            site,'knight/assets',file
+          );
+
+          const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+
+          const expected=sha(fs.readFileSync(data));
+          const total=fs.statSync(data).size;
+
+          function func(root,fetch){
+
+            const s=fs.readFileSync(
+              path.join(root,'knight/js/sl-assets-v229r115.js'),
+              'utf8'
+            );
+
+            return vm.runInNewContext(
+              s.slice(
+                s.indexOf('  function fetchPack('),
+                s.indexOf('  function stage(')
+              )+'\nfetchPack',
+              {
+                fetch,
+                AbortController,
+                setTimeout,
+                clearTimeout,
+                Uint8Array,
+                Number,
+                Date
+              }
+            );
+
+          }
+
+          async function run(root,mode){
+
+            let read=0;
+            let max=0;
+
+            const fd=fs.openSync(data,'r');
+
+            global.gc?.();
+
+            const baseMemory=process.memoryUsage().arrayBuffers;
+            const start=Date.now();
+
+            const fetch=async()=>({
+
+              ok:true,
+
+              headers:{
+                get:k=>k==='content-length'
+                  ?(
+                    mode==='unknown'
+                      ?null
+                      :String(mode==='short'?total-10:total)
+                  )
+                  :null
+              },
+
+              body:{
+
+                getReader(){
+
+                  return {
+
+                    read:async()=>{
+
+                      max=Math.max(
+                        max,
+                        process.memoryUsage().arrayBuffers-baseMemory
+                      );
+
+                      if(read===total)return {done:true};
+
+                      const buf=new Uint8Array(
+                        Math.min(1048576,total-read)
+                      );
+
+                      fs.readSync(fd,buf,0,buf.length,read);
+
+                      read+=buf.length;
+
+                      return {done:false,value:buf};
+
+                    }
+
+                  };
+
+                }
+
+              }
+
+            });
+
+            try{
+
+              const out=await func(root,fetch)(file);
+
+              if(out.byteLength!==total||sha(Buffer.from(out))!==expected)
+                throw Error('pack corruption '+mode);
+
+              console.log(
+                mode,
+                'bytes',total,
+                'ms',Date.now()-start,
+                'peak buffer sample',max
+              );
+
+            }finally{
+
+              fs.closeSync(fd);
+
+            }
+
+          }
+
+          (async()=>{
+
+            await run(base,'original');
+            await run(site,'known');
+            await run(site,'unknown');
+            await run(site,'short');
+
+            console.log('PASS actual Map48 pack byte-identical for all stream modes');
+
+          })().catch(e=>{
+
+            console.error(e);
+            process.exitCode=1;
+
+          });
+
+          SL620_TEST_LOADER_JS
+
           cat > "$w/finish.py" <<'SL620_FINISH_PY'
           from pathlib import Path
           import sys,json,hashlib,shutil,subprocess,os
-          w=Path(sys.argv[1]);s=w/'source';site=w/'site';r=w/'reorg';v=w/'verify';partial='--partial' in sys.argv
+
+          w=Path(sys.argv[1])
+
+          s=w/'source'
+          site=w/'site'
+          r=w/'reorg'
+          v=w/'verify'
+
+          partial='--partial' in sys.argv
+
           get=lambda p:json.loads(p.read_text())
-          def put(p,x):p.write_text(json.dumps(x,ensure_ascii=False,indent=2))
+
+          def put(p,x):
+              p.write_text(
+                  json.dumps(x,ensure_ascii=False,indent=2)
+              )
+
           def sha(p):
-           with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
-          def snap(p):return {x.relative_to(p).as_posix():sha(x) for x in p.rglob('*') if x.is_file()}
-          old=get(s/'inventory/runtime-v620.json');assert len(old)==6836
+              with p.open('rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+
+          def snap(p):
+              return {
+                  x.relative_to(p).as_posix():sha(x)
+                  for x in p.rglob('*')
+                  if x.is_file()
+              }
+
+          old=get(s/'inventory/runtime-v620.json')
+
+          assert len(old)==6836
+
           actual=snap(site)
+
           if '--base' in sys.argv:
-           assert actual==({k:old[k] for k in actual} if partial else old)
-           print('PASS verified baseline #805 runtime hashes',len(actual));sys.exit()
-          changed={'knight/gameasync/Data/Scripts.rxdata','knight/gameasync/mapping.js','knight/js/drive.js','knight/js/sl-assets-v229r115.js','knight/index.html'}
+
+              assert actual==(
+                  {k:old[k] for k in actual}
+                  if partial else old
+              )
+
+              print(
+                  'PASS verified baseline #805 runtime hashes',
+                  len(actual)
+              )
+
+              sys.exit()
+
+          changed={
+              'knight/gameasync/Data/Scripts.rxdata',
+              'knight/gameasync/mapping.js',
+              'knight/js/sl-assets-v229r115.js',
+              'knight/index.html'
+          }
+
           assert set(actual)==set(old) or partial
-          assert {k for k in actual if actual[k]!=old[k]}==changed
-          new=dict(old);new.update({k:actual[k] for k in changed})
-          ruby=os.getenv('SL_RUBY','ruby');subprocess.run([ruby,str(s/'tools/organize.rb'),'organize',str(site/'knight/gameasync/Data'),str(r)],check=True)
-          subprocess.run(['python3',str(s/'tools/web.py'),'organize',str(site),str(r)],check=True)
-          a=get(s/'ruby/manifest.json')['scripts'];b=get(r/'ruby/manifest.json')['scripts'];assert len(a)==len(b)==137
-          assert [i for i,(x,y) in enumerate(zip(a,b)) if x!=y]==[78,97,111]
+
+          assert {
+              k for k in actual if actual[k]!=old[k]
+          }==changed
+
+          new=dict(old)
+
+          new.update({
+              k:actual[k] for k in changed
+          })
+
+          ruby=os.getenv('SL_RUBY','ruby')
+
+          subprocess.run(
+              [
+                  ruby,
+                  str(s/'tools/organize.rb'),
+                  'organize',
+                  str(site/'knight/gameasync/Data'),
+                  str(r)
+              ],
+              check=True
+          )
+
+          subprocess.run(
+              [
+                  'python3',
+                  str(s/'tools/web.py'),
+                  'organize',
+                  str(site),
+                  str(r)
+              ],
+              check=True
+          )
+
+          a=get(s/'ruby/manifest.json')['scripts']
+          b=get(r/'ruby/manifest.json')['scripts']
+
+          assert len(a)==len(b)==137
+
+          assert [
+              i for i,(x,y) in enumerate(zip(a,b))
+              if x!=y
+          ]==[26]
+
           assert get(s/'data/manifest.json')==get(r/'data/manifest.json')
+
           assert snap(s/'data')==snap(r/'data')
-          a={x['path']:x for x in get(s/'web/manifest.json')};bweb={x['path']:x for x in get(r/'web/manifest.json')};assert a.keys()==bweb.keys() and len(a)==20
-          assert {k for k in a if a[k]!=bweb[k]}==changed-{'knight/gameasync/Data/Scripts.rxdata'}
-          hist=s/'library/history/v620-before-terrain-memory-fix';hist.mkdir();shutil.copyfile(s/'library/function-index.json',hist/'function-index.json');put(hist/'runtime-v620.json',old)
+
+          a={
+              x['path']:x
+              for x in get(s/'web/manifest.json')
+          }
+
+          bweb={
+              x['path']:x
+              for x in get(r/'web/manifest.json')
+          }
+
+          assert a.keys()==bweb.keys() and len(a)==20
+
+          assert {
+              k for k in a if a[k]!=bweb[k]
+          }==changed-{
+              'knight/gameasync/Data/Scripts.rxdata'
+          }
+
+          hist=s/'library/history/v620-before-map-entry-cleanup'
+
+          hist.mkdir()
+
+          shutil.copyfile(
+              s/'library/function-index.json',
+              hist/'function-index.json'
+          )
+
+          put(hist/'runtime-v620.json',old)
+
           funcs={}
+
           for z in b:
-           for m in z['methods']:
-            funcs.setdefault(m['category'],[]).append(dict(slot=z['slot'],owner=m['owner'],name=m['name'],first_line=m['first_line'],last_line=m['last_line']))
+
+              for m in z['methods']:
+
+                  funcs.setdefault(
+                      m['category'],[]
+                  ).append(
+                      dict(
+                          slot=z['slot'],
+                          owner=m['owner'],
+                          name=m['name'],
+                          first_line=m['first_line'],
+                          last_line=m['last_line']
+                      )
+                  )
+
           put(s/'library/function-index.json',funcs)
+
           for n in ('ruby','data','web'):
-           shutil.rmtree(s/n);shutil.move(r/n,s/n)
+
+              shutil.rmtree(s/n)
+              shutil.move(r/n,s/n)
+
           put(s/'inventory/runtime-v620.json',new)
-          report=dict(version='V6.20',baseline=50026894350,changed_files=sorted(changed),full_runtime_verified=not partial,gameplay_verified=False,terrain_eager_decode=True,release_departed_map=True,transfer_direct_bitmap=True,scene_direct_graphics=True,immediate_prepare=True)
-          put(s/'inventory/verification-v620-terrain-memory-fix.json',report)
-          dst=s/'tools/v620-terrain-memory-fix';dst.mkdir()
-          for n in ['patch.py','ruby-ready.rb','finish.py','test-loader.js','test-start.js']:shutil.copyfile(w/n,dst/n)
-          with (s/'README.md').open('a') as f:f.write('\n## V6.20 terrain memory repair\nAll destination terrain decoded before gameplay; departed terrain released after renderer disposal; frame-ready gate waits for visible ground, transfer time traces added; map preparation starts without waiting for animation callbacks; direct graphics loading retained in Maps 47/48. Mobile gameplay verification pending.\n')
+
+          report=dict(
+              version='V6.20',
+              baseline=50026894350,
+              changed_files=sorted(changed),
+              full_runtime_verified=not partial,
+              gameplay_verified=False,
+              terrain_eager_decode=True,
+              static_monster_classification=True,
+              pack_stream_single_buffer=True
+          )
+
+          put(
+              s/'inventory/verification-v620-map-entry-cleanup.json',
+              report
+          )
+
+          dst=s/'tools/v620-map-entry-cleanup'
+
+          dst.mkdir()
+
+          for n in [
+              'patch.py',
+              'repair.rb',
+              'finish.py',
+              'test-loader.js'
+          ]:
+
+              shutil.copyfile(w/n,dst/n)
+
+          with (s/'README.md').open('a') as f:
+
+              f.write(
+                  '\n## V6.20 Map entry cleanup\n'
+                  'Static monster classification generated from all native map events; '
+                  'actual event logic and terrain remain unchanged. '
+                  'Stream pack into a single buffer when Content-Length is trustworthy. '
+                  'Mobile gameplay verification pending.\n'
+              )
+
           (v/'knight/gameasync/Data').mkdir(parents=True)
-          subprocess.run([ruby,str(s/'tools/organize.rb'),'rebuild',str(s),str(v/'knight/gameasync/Data')],check=True)
-          subprocess.run(['python3',str(s/'tools/web.py'),'rebuild',str(s),str(v)],check=True)
-          a=snap(v);assert len(a)==140 and all(h==new[k]==sha(site/k) for k,h in a.items())
-          print('PASS 137 scripts / 119 unchanged native data / 140 runtime files reassembled / 5 changed files')
+
+          subprocess.run(
+              [
+                  ruby,
+                  str(s/'tools/organize.rb'),
+                  'rebuild',
+                  str(s),
+                  str(v/'knight/gameasync/Data')
+              ],
+              check=True
+          )
+
+          subprocess.run(
+              [
+                  'python3',
+                  str(s/'tools/web.py'),
+                  'rebuild',
+                  str(s),
+                  str(v)
+              ],
+              check=True
+          )
+
+          a=snap(v)
+
+          assert len(a)==140
+
+          assert all(
+              h==new[k]==sha(site/k)
+              for k,h in a.items()
+          )
+
+          print(
+              'PASS 137 scripts / 119 unchanged native data / '
+              '140 runtime files reassembled / 4 changed files'
+          )
+
           SL620_FINISH_PY
-          cat > "$w/test-loader.js" <<'SL620_TEST_LOADER_JS'
-          const fs=require('fs'),vm=require('vm'),assert=require('assert');
-          const root=process.argv[2]+'/knight/';
-          const source=fs.readFileSync(root+'js/sl-assets-v229r115.js','utf8');
-          const ctx={window:{fileAsyncCache:{}},staged:Object.create(null),map47Keys:null,map48Keys:null,map49Keys:null,map50Keys:null,map47FilesReady:false,map48FilesReady:false,map49FilesReady:false,map50FilesReady:false,TextDecoder,Uint8Array,DataView,Promise,label(){},display(){},preloadedImages:{},console};
-          const files=new Map();let peak=0,bytes=0;
-          ctx.FS={analyzePath(p){return {exists:files.has(p)}},unlink(p){files.delete(p)},createPreloadedFile(dir,n,b,r,w,ok,err,dont,own,pre){
-           if(pre)pre(); assert(own); const p=dir+'/'+n;files.set(p,b);
-           if(/\.png$/i.test(n)){const v=new DataView(b.buffer,b.byteOffset,b.byteLength);let w=v.getUint32(16),h=v.getUint32(20),size=w*h*4;bytes+=size;peak=Math.max(peak,bytes);
-           ctx.preloadedImages[p]={get width(){return w},set width(v){if(v===0){bytes-=size;size=0}w=v},get height(){return h},set height(v){h=v}};}ok();
-          }};
-          vm.createContext(ctx);vm.runInContext(fs.readFileSync(root+'gameasync/mapping.js','utf8'),ctx);
-          function take(a,b){let i=source.indexOf(a),j=source.indexOf(b,i);assert(i>=0&&j>i);return source.slice(i,j)}
-          vm.runInContext(take('  function releaseMap(','  function label('),ctx);
-          vm.runInContext(take('  function stage(','  function prepare('),ctx);
-          vm.runInContext(take('  function installMap47Files(','  var legacyFiles='),ctx);
-          (async()=>{
-           const counts={};for(const [mid,fn] of [[47,'map-047-v241.pack'],[48,'map-048-v229r115.pack']]){
-            let b=fs.readFileSync(root+'assets/'+fn);counts[mid]=ctx.stage(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength),'map',mid);
-           }
-           let from=0;
-           for(const to of [47,48,47,48]){
-            if(from){ctx.window.sl620Transfer('SL620ENTRY|REQUEST|'+from+'|'+to);ctx.window.sl620Transfer('SL620ENTRY|RELEASE|'+from+'|'+to)}
-            const keys=to===47?ctx.map47Keys:ctx.map48Keys;await ctx.installMap47Files(to);
-            assert(keys.every(k=>ctx.window.fileAsyncCache[k]===1));assert(keys.every(k=>files.has('/game/'+ctx.mapping[k].split('?')[0])));
-            const other=to===47?48:47;assert(Object.keys(ctx.preloadedImages).every(k=>!new RegExp('/SLTI_'+other+'_','i').test(k)));
-            console.log('PASS Map'+to+' all '+counts[to]+' files preloaded before entry; previous terrain released; decoded '+Math.round(bytes/1048576)+' MiB');
-            from=to;
-           }
-           console.log('PASS peak decoded pixel allocation model '+Math.round(peak/1048576)+' MiB; all destination files available at entry');
-          })().catch(e=>{console.error(e);process.exit(1)});
-          SL620_TEST_LOADER_JS
-          cat > "$w/test-start.js" <<'SL620_TEST_START_JS'
-          const fs=require('fs'),vm=require('vm'),assert=require('assert');
-          const root=process.argv[2]+'/knight/';
-          const loader=fs.readFileSync(root+'js/sl-assets-v229r115.js','utf8');
-          const drive=fs.readFileSync(root+'js/drive.js','utf8');
-          function take(s,a,b){let i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i);return s.slice(i,j)}
-          (async()=>{
-           const messages=[],timers=[],events=[];
-           const ctx={window:{fileAsyncCache:{}},console:{log:s=>events.push(s),warn:s=>events.push(s),error:s=>events.push(s)},Promise,Date,AbortController,Uint8Array,
-            setTimeout:(fn,ms)=>{const t={fn,ms,cancelled:false};timers.push(t);return t;},
-            clearTimeout:t=>{if(t)t.cancelled=true},
-            requestAnimationFrame:()=>{throw Error('Unexpected frame wait')},
-            label:s=>messages.push(s),display:s=>messages.push(s),hide:()=>events.push('hide'),
-            currentMap:47,awaitingFrame:null,directBitmapKeys:{},mapping:{},bitmapSizeMapping:{},staged:{},
-            nativeMapLoad:(p,b,cb)=>{events.push('native '+p);cb()},
-            prepareMap:mid=>{events.push('prepare '+mid);return Promise.resolve()},
-            fetch:(url)=>{events.push('fetch '+url);let n=0;return Promise.resolve({ok:true,headers:{get:()=>3},body:{getReader:()=>({read:()=>Promise.resolve(n++?{done:true}:{done:false,value:new Uint8Array([1,2,3])})})}})}
-           };
-           vm.createContext(ctx);
-           vm.runInContext(take(loader,'  function releaseMap(','  function label('),ctx);
-           vm.runInContext(take(loader,'  window.sl523FrameReady=','  window.slR115BootIcons='),ctx);
-           vm.runInContext(take(loader,'  function fetchPack(','  function stage('),ctx);
-           let callback=0;
-           ctx.window.sl620Transfer('SL620ENTRY|REQUEST|47|48');
-           ctx.window.loadFileAsync('Data/Map048.rxdata',0,()=>callback++);
-           await new Promise(setImmediate);
-           assert.strictEqual(callback,1);
-           assert(events.includes('prepare 48'));assert(events.includes('native Data/Map048.rxdata'));
-           assert.strictEqual(ctx.currentMap,48);
-           ctx.window.sl523FrameReady('SL523|MAP_READY|48');
-           timers.filter(t=>!t.cancelled&&t.ms===0).forEach(t=>t.fn());
-           assert(events.includes('hide'));assert.strictEqual(ctx.window.sl620RequestedMap,null);
-           assert(ctx.window.sl620DirectGraphics('graphics/pictures/test'));
-           assert(!ctx.window.sl620DirectGraphics('data/map048'));
-           ctx.currentMap=49;assert(!ctx.window.sl620DirectGraphics('graphics/pictures/test'));
-           ctx.currentMap=48;
-           let reports=[];let buffer=await ctx.fetchPack('test.pack',(a,b)=>reports.push([a,b]));
-           assert.strictEqual(buffer.byteLength,3);assert(events.some(s=>s.startsWith('SL620LOAD|REQUEST|')));assert(events.some(s=>s.startsWith('SL620LOAD|FIRST_BYTES|')));
-           console.log('PASS Map48 preparation and frame-ready completion without animation-frame callbacks');
-           // Real drive control flow: only one complete-image installation, callback once.
-           const key='graphics/pictures/test';
-           ctx.getMappingKey=()=>key;
-           ctx.mapping[key]='Graphics/Pictures/Test.png?h=abc';
-           ctx.bitmapSizeMapping[key]=[1,1,'unused'];
-           ctx.getLazyAsset=(url,name,cb)=>{events.push('asset');cb(new Uint8Array([1,2,3]))};
-           let installs=0;ctx.FS={createPreloadedFile:(p,n,bytes,r,w,ok)=>{installs++;assert(bytes instanceof Uint8Array);ok();}};
-           vm.runInContext(take(drive,'window.loadFileAsync = function','window.saveFile = function'),ctx);
-           let completions=0;
-           ctx.window.loadFileAsync('Graphics/Pictures/Test',1,()=>completions++);
-           assert.strictEqual(installs,1);assert.strictEqual(completions,1);assert.strictEqual(ctx.window.fileAsyncCache[key],1);
-           console.log('PASS Map48 complete-image callback once; no deferred bitmap replacement after map-ready');
-          })().catch(e=>{console.error(e);process.exit(1)});
-          SL620_TEST_START_JS
+
           python3 "$w/finish.py" "$w" --base
-          ruby "$w/ruby-ready.rb" "$w/site/knight/gameasync/Data/Scripts.rxdata"
+
+          ruby "$w/repair.rb" \
+            "$w/site/knight/gameasync/Data/Scripts.rxdata" \
+            "$w/source" | tee "$w/diagnostics/compile.txt"
+
           python3 "$w/patch.py" "$w/site"
-          for f in js/drive.js js/sl-assets-v229r115.js gameasync/mapping.js; do
+
+          for f in \
+            js/sl-assets-v229r115.js \
+            gameasync/mapping.js
+          do
             node --check "$w/site/knight/$f"
           done
-          node "$w/test-start.js" "$w/site" | tee "$w/diagnostics/start.txt"
-          node "$w/test-loader.js" "$w/site" | tee "$w/diagnostics/loader.txt"
-          python3 "$w/finish.py" "$w" | tee "$w/diagnostics/finish.txt"
-          cp "$w/source/inventory/verification-v620-terrain-memory-fix.json" "$w/diagnostics/"
+
+          sed '/raise "coast managed/i\$game_map=Map.new(48,coast)' \
+            "$w/source/tools/v620-ai-repair/test-ai.rb" \
+            > "$w/test-ai.rb"
+
+          ruby "$w/test-ai.rb" \
+            "$w/site/knight/gameasync/Data/Scripts.rxdata" \
+            "$w/source" | tee "$w/diagnostics/ai.txt"
+
+          node --expose-gc "$w/test-loader.js" \
+            "$w/baseline-runtime" \
+            "$w/site" | tee "$w/diagnostics/loader.txt"
+
+          python3 "$w/finish.py" "$w" \
+            | tee "$w/diagnostics/finish.txt"
+
+          cp \
+            "$w/source/inventory/verification-v620-map-entry-cleanup.json" \
+            "$w/diagnostics/"
+
           s="$w/source"
-          tar -czf "$w/packages/source-ruby.tar.gz" -C "$s" ruby tools inventory README.md
-          tar -czf "$w/packages/source-data.tar.gz" -C "$s" data
-          tar -czf "$w/packages/source-web.tar.gz" --exclude='web/resource-index' -C "$s" web
-          tar -czf "$w/packages/source-index.tar.gz" -C "$s" web/resource-index
-          tar -czf "$w/packages/source-library.tar.gz" -C "$s" library
-          (cd "$w/packages" && sha256sum source-*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
-          mkdir -p "$w/package-test/source" "$w/package-test/runtime/knight/gameasync/Data"
+
+          tar -czf "$w/packages/source-ruby.tar.gz" \
+            -C "$s" ruby tools inventory README.md
+
+          tar -czf "$w/packages/source-data.tar.gz" \
+            -C "$s" data
+
+          tar -czf "$w/packages/source-web.tar.gz" \
+            --exclude='web/resource-index' \
+            -C "$s" web
+
+          tar -czf "$w/packages/source-index.tar.gz" \
+            -C "$s" web/resource-index
+
+          tar -czf "$w/packages/source-library.tar.gz" \
+            -C "$s" library
+
+          (
+            cd "$w/packages"
+            sha256sum source-*.tar.gz > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          mkdir -p \
+            "$w/package-test/source" \
+            "$w/package-test/runtime/knight/gameasync/Data"
+
           for n in ruby data web index library; do
-            tar -xzf "$w/packages/source-$n.tar.gz" -C "$w/package-test/source"
+
+            tar -xzf "$w/packages/source-$n.tar.gz" \
+              -C "$w/package-test/source"
+
           done
-          ruby "$w/package-test/source/tools/organize.rb" rebuild "$w/package-test/source" "$w/package-test/runtime/knight/gameasync/Data"
-          python3 "$w/package-test/source/tools/web.py" rebuild "$w/package-test/source" "$w/package-test/runtime"
+
+          ruby "$w/package-test/source/tools/organize.rb" rebuild \
+            "$w/package-test/source" \
+            "$w/package-test/runtime/knight/gameasync/Data"
+
+          python3 "$w/package-test/source/tools/web.py" rebuild \
+            "$w/package-test/source" \
+            "$w/package-test/runtime"
+
           diff -qr "$w/verify" "$w/package-test/runtime"
+
           diff -qr "$s" "$w/package-test/source"
+
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sl620-terrain-memory-diagnostics
-          path: /tmp/sl620terrain/diagnostics/
+          name: sl620-map-entry-cleanup-diagnostics
+          path: /tmp/sl620clean/diagnostics/
           if-no-files-found: warn
           retention-days: 90
+
       - name: Upload source ruby
         uses: actions/upload-artifact@v4
         with:
           name: sl620-source-ruby
-          path: /tmp/sl620terrain/packages/source-ruby.tar.gz
+          path: /tmp/sl620clean/packages/source-ruby.tar.gz
           if-no-files-found: error
           retention-days: 90
+
       - name: Upload source data
         uses: actions/upload-artifact@v4
         with:
           name: sl620-source-data
-          path: /tmp/sl620terrain/packages/source-data.tar.gz
+          path: /tmp/sl620clean/packages/source-data.tar.gz
           if-no-files-found: error
           retention-days: 90
+
       - name: Upload source web
         uses: actions/upload-artifact@v4
         with:
           name: sl620-source-web
-          path: /tmp/sl620terrain/packages/source-web.tar.gz
+          path: /tmp/sl620clean/packages/source-web.tar.gz
           if-no-files-found: error
           retention-days: 90
+
       - name: Upload source index
         uses: actions/upload-artifact@v4
         with:
           name: sl620-source-index
-          path: /tmp/sl620terrain/packages/source-index.tar.gz
+          path: /tmp/sl620clean/packages/source-index.tar.gz
           if-no-files-found: error
           retention-days: 90
+
       - name: Upload source library
         uses: actions/upload-artifact@v4
         with:
           name: sl620-source-library
-          path: /tmp/sl620terrain/packages/source-library.tar.gz
+          path: /tmp/sl620clean/packages/source-library.tar.gz
           if-no-files-found: error
           retention-days: 90
+
       - name: Upload source checksums
         uses: actions/upload-artifact@v4
         with:
           name: sl620-source-checksums
-          path: /tmp/sl620terrain/packages/SHA256SUMS.txt
+          path: /tmp/sl620clean/packages/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 90
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: /tmp/sl620terrain/site
+          path: /tmp/sl620clean/site
           retention-days: 90
+
   deploy:
     needs: build
     runs-on: ubuntu-24.04
