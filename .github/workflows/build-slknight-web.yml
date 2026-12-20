@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.1 | Precomputed Patrol
+name: build-slknight-web.yml | V7.1 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 50414858924
+          run-id: 50565992214
           name: github-pages
           github-token: ${{ github.token }}
           path: /tmp/sl71/base-pages
@@ -33,13 +33,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 50414858924
+          run-id: 50565992214
           pattern: sl71-source-*
           merge-multiple: true
           github-token: ${{ github.token }}
           path: /tmp/sl71/baseline
 
-      - name: Precompute patrol routes and chunk transitions
+      - name: Prepare exact V7.1 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -49,11 +49,13 @@ jobs:
           mkdir -p \
             "$w/site" \
             "$w/source" \
-            "$w/new" \
             "$w/packages" \
-            "$w/diagnostics"
+            "$w/diagnostics" \
+            "$w/verify/knight/gameasync/Data"
 
-          tar -xf "$w/base-pages/artifact.tar" -C "$w/site"
+          tar -xf \
+            "$w/base-pages/artifact.tar" \
+            -C "$w/site"
 
           (
             cd "$w/baseline"
@@ -61,807 +63,921 @@ jobs:
           )
 
           for n in ruby data web index library; do
-            tar -xzf "$w/baseline/source-$n.tar.gz" -C "$w/source"
+            tar -xzf \
+              "$w/baseline/source-$n.tar.gz" \
+              -C "$w/source"
           done
 
-          d="$w/site/knight/gameasync/Data"
+          python3 -m venv "$w/venv"
 
-          cat > "$w/opt.rb" <<'SL71_OPT'
-          require 'zlib'
-          require 'fileutils'
+          "$w/venv/bin/python" -m pip install \
+            Pillow==13.0.0 \
+            numpy==2.3.5 \
+            scipy==1.17.0
 
-          src,root,out=ARGV
+      - name: Remove Map047 fixed-layer black stains
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          eval(File.read(src+'/tools/organize.rb').split(/^mode,source,dest=ARGV/)[0])
+          w=/tmp/sl71
 
-          RPG.const_set('Tileset',Class.new) unless RPG.const_defined?('Tileset')
-
-          def g(o,k);o.instance_variable_get('@'+k.to_s);end
-
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-
-          read=->(n){Marshal.load(File.binread(root+'/'+pre+n+'.rxdata'))}
-
-          m,ts,stats=%w[Map047 Tilesets MonsterStats].map{|n|read.call(n)}
-
-          w,h=g(m,:width),g(m,:height)
-
-          raise unless [w,h]==[768,384]
-
-          raw=->(t){g(t,:raw).byteslice(20..-1).unpack('v*')}
-
-          tiles=ts[g(m,:tileset_id)]
-
-          d,ps,pr=[
-            g(m,:data),
-            g(tiles,:passages),
-            g(tiles,:priorities)
-          ].map{|a|raw.call(a)}
-
-          # Build-time terrain passability.
-
-          mask=Array.new(w*h,0)
-
-          (w*h).times do |i|
-            4.times do |b|
-              ok=true
-
-              2.downto(0) do |z|
-                v=d[i+w*h*z]
-                p=ps[v]
-
-                if !p||(p&(1<<b))!=0||(p&15)==15
-                  ok=false
-                  break
-                end
-
-                break if pr[v]==0
-              end
-
-              mask[i]|=1<<b if ok
-            end
-          end
-
-          dirs=[
-            [0,1,1,8,2],
-            [-1,0,2,4,4],
-            [1,0,4,2,6],
-            [0,-1,8,1,8]
-          ]
-
-          near=->(p){
-            x=p%w
-            y=p/w
-
-            dirs.filter_map do |dx,dy,a,b,dir|
-              xx=x+dx
-              yy=y+dy
-              n=yy*w+xx
-
-              [n,dir] if xx.between?(0,w-1) &&
-                yy.between?(0,h-1) &&
-                (mask[p]&a)!=0 &&
-                (mask[n]&b)!=0
-            end
-          }
-
-          # Find reachable terrain once at build time.
-
-          seen={138*w+372=>true}
-
-          q=seen.keys
-          i=0
-
-          while i<q.size
-            p=q[i]
-            i+=1
-
-            near.call(p).each do |n,_|
-              unless seen[n]
-                seen[n]=true
-                q<<n
-              end
-            end
-          end
-
-          raise unless seen.size==68644
-
-          # Existing V7.1 monster placement zones.
-
-          bounds=[
-            [140,349,45,140],
-            [350,480,45,94],
-            [140,323,141,195],
-            [140,323,196,305],
-            [324,480,95,195],
-            [324,480,196,305],
-            [481,680,125,205],
-            [481,680,206,305]
-          ]
-
-          allowed=seen.select do |p,_|
-            x=p%w
-            y=p/w
-
-            !(
-              (x.between?(340,453)&&y.between?(95,160)) ||
-              (x.between?(261,316)&&y.between?(185,230))
-            ) &&
-              bounds.any? do |a,b,c,d|
-                x.between?(a,b)&&y.between?(c,d)
-              end
-          end
-
-          raise unless allowed.size==62420
-
-          # Five precomputed action phases per legal tile.
-          # Two movement phases and three waiting phases.
-          # Movement directions and lengths are not randomized in-game.
-
-          tables=Array.new(5){'0'*(w*h)}
-
-          rng=Random.new(7101)
-          checked=0
-
-          allowed.keys.sort.each do |p|
-            options=near.call(p).select{|n,_|allowed[n]}
-
-            next if options.empty?
-
-            (0...5).to_a.shuffle(random:rng).take(2).each do |phase|
-              n,dir=options.sample(random:rng)
-              length=1
-
-              4.times do
-                v=near.call(n).find{|k,z|z==dir&&allowed[k]}
-
-                break unless v
-
-                n=v[0]
-                length+=1
-              end
-
-              length=rng.rand(1..length)
-
-              tables[phase][p]=(
-                65+((dir/2-1)*5+length-1)
-              ).chr
-
-              checked+=1
-            end
-          end
-
-          # Verify every calculated patrol segment.
-
-          tables.each do |t|
-            allowed.each_key do |p|
-              c=t[p]
-
-              next if c=='0'
-
-              v=c.ord-65
-              dir=(v/5+1)*2
-
-              (v%5+1).times do
-                n=near.call(p).find{|k,z|z==dir&&allowed[k]}
-
-                raise 'invalid patrol' unless n
-
-                p=n[0]
-              end
-            end
-          end
-
-          # Preserve all 800 existing monster events.
-          # Precompute chunk membership.
-
-          buckets={}
-
-          g(m,:events).each do |id,e|
-            next if id<1000
-
-            x=g(e,:x)
-            y=g(e,:y)
-
-            raise unless allowed[y*w+x]
-
-            (buckets[[x/48,y/48]]||=[])<<id
-          end
-
-          raise unless buckets.values.flatten.sort==(1000...1800).to_a
-
-          # Precompute active neighborhoods and all four-direction transitions.
-
-          active={}
-          trans={}
-
-          128.times do |k|
-            x=k%16
-            y=k/16
-
-            active[[x,y]]=(-1..1).flat_map do |dx|
-              (-1..1).filter_map do |dy|
-                [x+dx,y+dy] if
-                  (x+dx).between?(0,15) &&
-                  (y+dy).between?(0,7)
-              end
-            end
-          end
-
-          active.each do |a,aa|
-            active.each do |b,bb|
-              next unless
-                (a[0]-b[0]).abs+(a[1]-b[1]).abs==1
-
-              trans[[a,b]]=[aa-bb,bb-aa]
-            end
-          end
-
-          raise unless trans.size==464
-
-          data=stats.fetch([-71,0])
-
-          data['PATROL']=tables
-          data['CHUNKS']=buckets
-          data['ACTIVE']=active
-          data['TRANSITIONS']=trans
-
-          rows=Marshal.load(File.binread(root+'/Scripts.rxdata'))
-
-          raws=rows.map do |r|
-            Zlib.inflate(r[2]).force_encoding('UTF-8')
-          end
-
-          a=raws.map{|r|r.gsub("\r\n","\n")}
-
-          def patch(a,i,x,y)
-            raise "slot #{i}: #{x[0,90]} count=#{a[i].scan(x).size}" unless a[i].scan(x).size==1
-
-            a[i]=a[i].sub(x){y}
-          end
-
-          def indent(s,n)
-            s.lines.map{|l|' '*n+l}.join
-          end
-
-          # Game_Map: execute a precomputed transition instead of rebuilding
-          # the active neighborhood.
-
-          patch(a,21,indent(<<~'OLD',4),indent(<<~'NEW',4))
-          keys=lambda{|p| result=[]; if p; (-1..1).each{|x|(-1..1).each{|y| result<<[p[0]+x,p[1]+y]}}; end; result}
-          before=keys.call(@sl71_cell);after=keys.call(cell)
-          (before-after).each do |k|
-          OLD
-          transition=SL71_DATA['TRANSITIONS'][[@sl71_cell,cell]]
-          if transition
-            leaving,entering=transition
-          else
-            before=SL71_DATA['ACTIVE'][@sl71_cell]||[]
-            after=SL71_DATA['ACTIVE'][cell]||[]
-            leaving=before-after;entering=after-before
-          end
-          leaving.each do |k|
-          NEW
-
-          patch(
-            a,21,
-            '    (after-before).each do |k|',
-            '    entering.each do |k|'
-          )
-
-          patch(a,21,indent(<<~'OLD',4),indent(<<~'NEW',4))
-          @sl71_buckets={}
-          for i in @map.events.keys
-            if @map_id==47 && i>=1000
-              e=@map.events[i]
-              key=[e.x/48,e.y/48]
-              (@sl71_buckets[key]||=[])<<i
-            else
-              @events[i] = Game_Event.new(@map_id, @map.events[i])
-            end
-          end
-          OLD
-          @sl71_buckets=@map_id==47 ? SL71_DATA['CHUNKS'] : nil
-          for i in @map.events.keys
-            next if @map_id==47 && i>=1000
-            @events[i] = Game_Event.new(@map_id, @map.events[i])
-          end
-          NEW
-
-          # Map update only initializes the first active neighborhood.
-          # Ordinary chunk changes are handled by the player's movement hook.
-
-          patch(
-            a,21,
-            '    sl71_chunks if @map_id==47',
-            '    sl71_chunks if @map_id==47 && @sl71_cell.nil?'
-          )
-
-          patch(
-            a,21,
-            '  def sl71_chunks',
-            "  def sl71_boundary\n    return unless @map_id==47\n    c=@sl71_cell\n    sl71_chunks unless c && c[0]==$game_player.x/48 && c[1]==$game_player.y/48\n  end\n  def sl71_chunks"
-          )
-
-          patch(
-            a,27,
-            "    center(x, y)\n",
-            "    center(x, y)\n    $game_map.sl71_boundary\n"
-          )
-
-          patch(
-            a,27,
-            "  def increase_steps\n    super\n",
-            "  def increase_steps\n    super\n    $game_map.sl71_boundary\n"
-          )
-
-          # Replace only Map047 cloned monsters' autonomous patrol.
-          # Leave the original combat acquisition and attack logic intact.
-
-          patch(
-            a,26,
-            "  def self.wander(e)\n",
-            "  def self.wander(e)\n    return sl71_patrol(e) if $game_map.map_id==47 && e.id>=1000\n"
-          )
-
-          patch(a,26,"  def self.flee(e,t)\n",indent(<<~'R',2))
-          def self.sl71_patrol(e)
-            return if e.sl517_hit_active?
-
-            now=Graphics.frame_count
-            return if now<get(e,:@sl621_idle_until).to_i
-
-            rate=get(e,:@sl_move_rate) || 2.0**(get(e,:@move_speed).to_f-1)
-            set(e,:@sl621_idle_until,now+[8,(32.0/[rate,0.5].max).ceil].max)
-
-            n=get(e,:@sl621_run).to_i
-            d=get(e,:@sl621_dir)
-
-            n=0 unless SL534::MOVES[d]
-
-            if n<=0
-              phase=get(e,:@sl71_phase)
-              phase=e.id%5 if phase.nil?
-
-              set(e,:@sl71_phase,(phase+1)%5)
-
-              code=SL71_DATA['PATROL'][phase][e.y*768+e.x]
-
-              return if code.nil? || code=='0'
-
-              v=code.ord-65
-
-              d=(v/5+1)*2
-              n=v%5+1
-            end
-
-            set(e,:@sl621_dir,d)
-
-            x,y=e.x,e.y
-
-            e.send(SL534::MOVES[d])
-
-            set(
-              e,
-              :@sl621_run,
-              (e.x==x && e.y==y) ? 0 : n-1
-            )
-          end
-
-          def self.flee(e,t)
-          R
-
-          # Reuse the existing tile collision index.
-          # Only the destination and four neighboring tiles are examined.
-
-          patch(a,23,'      candidates=own_slot ? $game_map.events.each_value : $game_map.sl526_companion_candidates',indent(<<~'R',6).rstrip)
-          candidates=$game_map.sl526_companion_candidates
-          if own_slot
-            if $game_map.map_id==47
-              candidates=candidates.dup
-              [[0,0],[1,0],[-1,0],[0,1],[0,-1]].each do |dx,dy|
-                candidates.concat(SL411.sl529_cell_events($game_map,new_x+dx,new_y+dy))
-              end
-            else
-              candidates=$game_map.events.each_value
-            end
-          end
-          R
-
-          # Do not repeat monster-management checks while movement
-          # is in progress or the next autonomous action is not due.
-
-          patch(a,24,"    if is_a?(Game_Event) && @sl_combat_event && SL621.managed?(self)",indent(<<~'R',4).rstrip)
-          if @map_id==47 && @id.to_i>=1000 && @sl_combat_event &&
-             (@page.equal?(@event.pages[0]) || @page.equal?(@event.pages[1]))
-            return if moving? || jumping? || @stop_count <= (40 - @move_frequency * 2) * (6 - @move_frequency)
-            return if @trigger!=2 && Graphics.frame_count<@sl621_scan_at.to_i && Graphics.frame_count<@sl621_idle_until.to_i
-          end
-          if is_a?(Game_Event) && @sl_combat_event && SL621.managed?(self)
-          R
-
-          # Avoid the duplicate target-management call on ordinary clone pages.
-
-          patch(a,26,"    if @sl_combat_event && SL620.info(self)\n      SL620.tick(self) unless SL621.managed?(self)",indent(<<~'R',4).rstrip)
-          if @map_id==47 && @id>=1000 && @sl_combat_event &&
-             (@page.equal?(@event.pages[0]) || @page.equal?(@event.pages[1]))
-            # The native action below owns acquisition on these pages.
-          elsif @sl_combat_event && SL620.info(self)
-            SL620.tick(self) unless SL621.managed?(self)
-          R
-
-          patch(
-            a,26,
-            "  def check_event_trigger_auto\n",
-            "  def check_event_trigger_auto\n    return if @map_id==47 && @id>=1000 && @trigger!=2 && @trigger!=3\n"
-          )
-
-          # Rendering-only cull with a conservative 512-pixel margin.
-          # This does not reduce the monster AI activation area.
-
-          patch(a,28,"    if @character.instance_variable_get(:@sl621_skip) &&",indent(<<~'R',4).rstrip)
-          outside=false
-          if $game_map.map_id==47 && @character.is_a?(Game_Event) && @character.id>=1000
-            xx=@character.real_x-$game_map.display_x
-            yy=@character.real_y-$game_map.display_y
-            outside=xx < -2048 || yy < -2048 || xx > $window_width2*4+2048 || yy > $window_height2*4+2048
-          end
-          if (outside || @character.instance_variable_get(:@sl621_skip)) &&
-          R
-
-          # Preserve existing monster HUD objects across chunk transitions.
-
-          patch(a,125,indent(<<~'OLD',4),indent(<<~'NEW',4))
-          @sl516_monster_shuds.each_value{|h|h.dispose}
-          @sl516_monster_shuds.clear
-          @sl518_active_monster_huds={}
-          @sl516_monster_events=events
-          OLD
-          if $game_map.map_id==47 && @sl516_monster_events.equal?(events)
-            @sl516_monster_shuds.keys.each do |id|
-              next if events[id]
-              @sl516_monster_shuds.delete(id).dispose
-              @sl518_active_monster_huds.delete(id)
-            end
-          else
-            @sl516_monster_shuds.each_value{|h|h.dispose}
-            @sl516_monster_shuds.clear
-            @sl518_active_monster_huds={}
-          end
-          @sl516_monster_events=events
-          NEW
-
-          patch(
-            a,125,
-            "      if e\n        h=S_Monster_Hud.new",
-            "      if e && !@sl516_monster_shuds[r[0]]\n        h=S_Monster_Hud.new"
-          )
-
-          # Full compilation and strict scope verification.
-
-          changed=[]
-
-          rows.each_with_index do |r,i|
-            RubyVM::InstructionSequence.compile(a[i],"slot#{i}")
-
-            next if a[i]==raws[i].gsub("\r\n","\n")
-
-            changed<<i
-
-            t=raws[i].include?("\r\n") ?
-              a[i].gsub("\n","\r\n") :
-              a[i]
-
-            r[2]=Zlib.deflate(t.b,9)
-          end
-
-          raise unless rows.size==137 &&
-            changed==[21,23,24,26,27,28,125]
-
-          FileUtils.mkdir_p(out)
-
-          File.binwrite(
-            out+'/Scripts.rxdata',
-            Marshal.dump(rows)
-          )
-
-          File.binwrite(
-            out+'/'+pre+'MonsterStats.rxdata',
-            Marshal.dump(stats)
-          )
-
-          raise unless Marshal.load(
-            File.binread(out+'/'+pre+'MonsterStats.rxdata')
-          )==stats
-
-          puts "PASS #{rows.size} scripts, #{checked} routes, #{trans.size} transitions, 800 spawns"
-
-          SL71_OPT
-
-          cat > "$w/finish.py" <<'SL71_FINISH'
+          cat > "$w/stain.py" <<'PYTHON_EOF'
           from pathlib import Path
-          import sys,json,hashlib,re,shutil,subprocess,os
+          import hashlib
+          import struct
+          import json
+          import shutil
+          import sys
+          import io
+          import re
 
-          w=Path(sys.argv[1])
-          s=w/'source'
-          site=w/'site'
-          r=w/'reorg'
-          v=w/'verify'
+          from PIL import Image
+          import numpy as np
+          from scipy import ndimage as nd
 
-          local='--local' in sys.argv
-          ruby=os.environ.get('SL_RUBY','ruby')
+          w = Path(sys.argv[1])
+          site = w / 'site'
+          source = w / 'source'
 
-          get=lambda p:json.loads(p.read_text())
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
 
-          def put(p,x):
-              p.write_text(
-                  json.dumps(x,ensure_ascii=False,indent=2)
-              )
+          def md5(b):
+              return hashlib.md5(b).hexdigest()
 
-          def h(p):
+          def file_sha(p):
               with p.open('rb') as f:
-                  return hashlib.file_digest(f,'sha256').hexdigest()
+                  return hashlib.file_digest(
+                      f, 'sha256'
+                  ).hexdigest()
 
-          def snap(p):
+          def snapshot(root):
               return {
-                  x.relative_to(p).as_posix():h(x)
-                  for x in p.rglob('*')
-                  if x.is_file()
+                  p.relative_to(root).as_posix():
+                      file_sha(p)
+                  for p in root.rglob('*')
+                  if p.is_file()
               }
 
-          old=get(s/'inventory/runtime-v71.json')
-          actual=snap(site)
-
-          assert actual==(
-              {k:old[k] for k in actual}
-              if local else old
-          )
-
-          if '--base' in sys.argv:
-              print('PASS exact #812 baseline',len(actual))
-              sys.exit()
-
-          d=site/'knight/gameasync/Data'
-          m=site/'knight/gameasync/mapping.js'
-          html=site/'knight/index.html'
-
-          oldhash=h(m)[:16]
-
-          data={
-              p.name
-              for p in (w/'new').glob('*.rxdata')
-          }
-
-          assert data=={
-              'Scripts.rxdata',
-              'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIOMonsterStats.rxdata'
-          }
-
-          for n in data:
-              shutil.copyfile(w/'new'/n,d/n)
-
-          t=m.read_text()
-
-          for n in sorted(data):
-              t,count=re.subn(
-                  r'("Data/'+re.escape(n)+r'\?h=)[0-9a-f]{32}(")',
-                  lambda x:
-                      x[1]+hashlib.md5((d/n).read_bytes()).hexdigest()+x[2],
-                  t
+          def put(p, value):
+              p.write_text(
+                  json.dumps(
+                      value,
+                      ensure_ascii=False,
+                      indent=2
+                  ),
+                  encoding='utf-8'
               )
 
-              assert count==1,n
+          # Verify every deployed runtime file.
 
-          m.write_text(t)
-
-          t=html.read_text()
-
-          assert t.count('&h='+oldhash)==1
-
-          html.write_text(
-              t.replace(
-                  '&h='+oldhash,
-                  '&h='+h(m)[:16]
-              )
+          inventory = (
+              source /
+              'inventory/runtime-v71.json'
           )
 
-          current=snap(site)
-
-          changed={
-              'knight/gameasync/Data/'+n
-              for n in data
-          }|{
-              'knight/gameasync/mapping.js',
-              'knight/index.html'
-          }
-
-          assert current.keys()==actual.keys()
-
-          assert {
-              k for k in actual
-              if actual[k]!=current[k]
-          }==changed
-
-          new=dict(old)
-          new.update(current)
-
-          subprocess.run([
-              ruby,
-              str(s/'tools/organize.rb'),
-              'organize',
-              str(d),
-              str(r)
-          ],check=True)
-
-          subprocess.run([
-              'python3',
-              str(s/'tools/web.py'),
-              'organize',
-              str(site),
-              str(r)
-          ],check=True)
-
-          a=get(s/'ruby/manifest.json')['scripts']
-          b=get(r/'ruby/manifest.json')['scripts']
-
-          assert len(a)==len(b)==137
-
-          assert [
-              i for i,(x,y) in enumerate(zip(a,b))
-              if x!=y
-          ]==[21,23,24,26,27,28,125]
-
-          if not local:
-              hist=s/'library/history/v71-before-patrol'
-              hist.mkdir()
-
-              shutil.copyfile(
-                  s/'library/function-index.json',
-                  hist/'function-index.json'
-              )
-
-              put(hist/'runtime-v71.json',old)
-
-              funcs={}
-
-              for z in b:
-                  for method in z['methods']:
-                      funcs.setdefault(
-                          method['category'],[]
-                      ).append(dict(
-                          slot=z['slot'],
-                          owner=method['owner'],
-                          name=method['name'],
-                          first_line=method['first_line'],
-                          last_line=method['last_line']
-                      ))
-
-              put(
-                  s/'library/function-index.json',
-                  funcs
-              )
-
-          for n in ('ruby','data','web'):
-              shutil.rmtree(s/n)
-              shutil.move(r/n,s/n)
-
-          put(s/'inventory/runtime-v71.json',new)
-
-          report=dict(
-              version='V7.1',
-              revision='patrol',
-              baseline=50414858924,
-              clones=800,
-              groups=48,
-              changed_files=sorted(changed),
-              gameplay_verified=False,
-              full_site_verified=not local
+          original = json.loads(
+              inventory.read_text()
           )
 
-          put(
-              s/'inventory/verification-v71-patrol.json',
-              report
-          )
+          before = snapshot(site)
 
-          (w/'diagnostics').mkdir(exist_ok=True)
-
-          put(
-              w/'diagnostics/verification-v71-patrol.json',
-              report
-          )
-
-          dst=s/'tools/v71-patrol'
-          dst.mkdir()
-
-          for n in ('opt.rb','finish.py'):
-              shutil.copyfile(w/n,dst/n)
-
-          with (s/'README.md').open('a') as f:
-              f.write(
-                  '\n## V7.1 Patrol\n'
-                  'Precomputed static routes and chunk transitions. '
-                  'Map047 clone population unchanged.\n'
-              )
-
-          (v/'knight/gameasync/Data').mkdir(parents=True)
-
-          subprocess.run([
-              ruby,
-              str(s/'tools/organize.rb'),
-              'rebuild',
-              str(s),
-              str(v/'knight/gameasync/Data')
-          ],check=True)
-
-          subprocess.run([
-              'python3',
-              str(s/'tools/web.py'),
-              'rebuild',
-              str(s),
-              str(v)
-          ],check=True)
-
-          a=snap(v)
-
-          assert len(a)==140
-
-          assert all(
-              x==new[k]==h(site/k)
-              for k,x in a.items()
+          assert before == original, (
+              'V7.1 baseline mismatch'
           )
 
           print(
-              'PASS 137 scripts / 119 data / '
-              '140 rebuilt runtime files / 4 changed files'
+              'PASS exact #813 baseline:',
+              len(before),
+              'runtime files',
+              flush=True
           )
 
-          SL71_FINISH
+          # Read the original Map047 resource pack.
 
-          # Confirm the original deployment before any changes.
+          pack = (
+              site /
+              'knight/assets/map-047-v241.pack'
+          )
 
-          python3 "$w/finish.py" "$w" --base
+          raw = pack.read_bytes()
 
-          # Calculate static routes and apply the bounded script changes.
+          assert sha(raw) == (
+              '32303c4cac8df8cf727ffe741ed5158c'
+              '61fc70a30cdf033d4e8dfb34ed91fb3c'
+          )
 
-          ruby "$w/opt.rb" \
-            "$w/source" \
-            "$d" \
-            "$w/new" \
+          header_size = struct.unpack_from(
+              '<I', raw, 0
+          )[0]
+
+          header = json.loads(
+              raw[4:4 + header_size]
+          )
+
+          start = 4 + header_size
+
+          assert header['kind'] == 'map'
+          assert header['map_id'] == 47
+
+          files = {}
+
+          for key, offset, length in header['files']:
+
+              assert key not in files
+              assert offset >= 0
+              assert length > 0
+              assert start + offset + length <= len(raw)
+
+              files[key] = raw[
+                  start + offset:
+                  start + offset + length
+              ]
+
+          assert len(files) == 428
+
+          # Only the affected fixed group-0 atlas rectangles.
+          #
+          # The foreground tree groups, ground chunks,
+          # GID information and object metadata are untouched.
+          #
+          # Coordinates were verified against SL61OBJ2.
+
+          offsets = {
+              (11, 6): (0, 486),
+              (11, 7): (59, 453),
+              (12, 6): (0, 502),
+              (12, 7): (29, 483)
+          }
+
+          image = np.zeros(
+              (1536, 2560, 4),
+              dtype=np.uint8
+          )
+
+          rectangles = {}
+
+          for cy in range(5, 8):
+              for cx in range(10, 15):
+
+                  dy, height = offsets.get(
+                      (cx, cy),
+                      (0, 512)
+                  )
+
+                  key = (
+                      'graphics/panoramas/'
+                      f'slti_47_obj2_{cx}_{cy}_00'
+                  )
+
+                  atlas = np.asarray(
+                      Image.open(
+                          io.BytesIO(files[key])
+                      ).convert('RGBA')
+                  )
+
+                  assert atlas.shape[0] >= height
+                  assert atlas.shape[1] >= 512
+
+                  x = (cx - 10) * 512
+                  y = (cy - 5) * 512 + dy
+
+                  image[
+                      y:y + height,
+                      x:x + 512
+                  ] = atlas[:height, :512]
+
+                  rectangles[key] = (
+                      x, y, height
+                  )
+
+          # Identify only the previously inspected
+          # dark, smooth stain components.
+          #
+          # All calculations occur during the build,
+          # never during gameplay.
+
+          rgb = image[:, :, :3]
+          maximum = rgb.max(axis=2)
+          minimum = rgb.min(axis=2)
+
+          candidate = (
+              (image[:, :, 3] > 0)
+              & (maximum <= 100)
+              & (
+                  maximum.astype(int)
+                  - minimum.astype(int)
+                  <= 20
+              )
+          )
+
+          labels, _ = nd.label(
+              nd.binary_erosion(
+                  candidate,
+                  iterations=3
+              ),
+              np.ones((3, 3), dtype=int)
+          )
+
+          stain_ids = [
+              175, 300, 347, 480,
+              486, 512, 593, 611,
+              690, 698, 753, 762,
+              1003, 1022, 1240, 1416,
+              1429, 1504, 1579, 1591,
+              1670, 1703, 1767, 1946
+          ]
+
+          remove = nd.binary_dilation(
+              np.isin(labels, stain_ids),
+              structure=np.ones(
+                  (3, 3),
+                  dtype=bool
+              ),
+              iterations=8,
+              mask=candidate
+          )
+
+          assert int(remove.sum()) == 251740
+
+          changed = {}
+
+          for key, rect in rectangles.items():
+
+              x, y, height = rect
+
+              mask = remove[
+                  y:y + height,
+                  x:x + 512
+              ]
+
+              if not mask.any():
+                  continue
+
+              atlas = np.array(
+                  Image.open(
+                      io.BytesIO(files[key])
+                  ).convert('RGBA')
+              )
+
+              previous = atlas.copy()
+
+              # Remove the selected stains entirely.
+
+              atlas[:height, :512][mask] = 0
+
+              difference = np.any(
+                  atlas != previous,
+                  axis=2
+              )
+
+              assert int(difference.sum()) == int(
+                  mask.sum()
+              )
+
+              # Every pixel outside the approved
+              # stain mask must remain identical.
+
+              expected = np.zeros(
+                  difference.shape,
+                  dtype=bool
+              )
+
+              expected[:height, :512] = mask
+
+              assert np.array_equal(
+                  difference,
+                  expected
+              )
+
+              assert np.all(
+                  atlas[:height, :512][mask] == 0
+              )
+
+              buffer = io.BytesIO()
+
+              Image.fromarray(atlas).save(
+                  buffer,
+                  format='PNG',
+                  optimize=True
+              )
+
+              result = buffer.getvalue()
+
+              restored = np.asarray(
+                  Image.open(
+                      io.BytesIO(result)
+                  ).convert('RGBA')
+              )
+
+              assert np.array_equal(
+                  restored,
+                  atlas
+              )
+
+              changed[key] = result
+
+          assert len(changed) == 13
+
+          # Independently verify exact affected chunks.
+
+          expected_chunks = {
+              (11, 5),
+              (12, 5),
+              (13, 5),
+              (10, 6),
+              (11, 6),
+              (12, 6),
+              (13, 6),
+              (14, 6),
+              (10, 7),
+              (11, 7),
+              (12, 7),
+              (13, 7),
+              (14, 7)
+          }
+
+          expected_keys = {
+              (
+                  'graphics/panoramas/'
+                  f'slti_47_obj2_{cx}_{cy}_00'
+              )
+              for cx, cy in expected_chunks
+          }
+
+          assert set(changed) == expected_keys
+
+          print(
+              'PASS 13 affected atlas images;',
+              '251740 stain pixels removed',
+              flush=True
+          )
+
+          # Update individual PNG resources and hashes.
+
+          mapping = (
+              site /
+              'knight/gameasync/mapping.js'
+          )
+
+          loader = (
+              site /
+              'knight/js/sl-assets-v229r115.js'
+          )
+
+          html = (
+              site /
+              'knight/index.html'
+          )
+
+          mapping_text = mapping.read_text(
+              encoding='utf-8'
+          )
+
+          changed_paths = {
+              pack.relative_to(site).as_posix()
+          }
+
+          for key, result in sorted(
+              changed.items()
+          ):
+
+              pattern = (
+                  r'\["'
+                  + re.escape(key)
+                  + r'",\s*"([^"]+)\?h='
+                  + r'([0-9a-f]{32})"\]'
+              )
+
+              matches = list(
+                  re.finditer(
+                      pattern,
+                      mapping_text
+                  )
+              )
+
+              assert len(matches) == 1, key
+
+              m = matches[0]
+
+              assert m[2] == md5(files[key]), key
+
+              relative = (
+                  'knight/gameasync/' + m[1]
+              )
+
+              destination = site / relative
+
+              assert destination.read_bytes() == (
+                  files[key]
+              )
+
+              destination.write_bytes(result)
+
+              changed_paths.add(relative)
+
+              mapping_text = mapping_text.replace(
+                  m[0],
+                  m[0].replace(
+                      m[2],
+                      md5(result),
+                      1
+                  ),
+                  1
+              )
+
+          mapping.write_text(
+              mapping_text,
+              encoding='utf-8'
+          )
+
+          # Reassemble the original asset pack.
+          #
+          # Same key order and original resource count.
+          # Unmodified entries remain byte-identical.
+
+          body = bytearray()
+          entries = []
+
+          for key, _, _ in header['files']:
+
+              data = changed.get(
+                  key,
+                  files[key]
+              )
+
+              entries.append([
+                  key,
+                  len(body),
+                  len(data)
+              ])
+
+              body.extend(data)
+
+          new_header = dict(header)
+          new_header['files'] = entries
+
+          encoded = json.dumps(
+              new_header,
+              ensure_ascii=False,
+              separators=(',', ':')
+          ).encode('utf-8')
+
+          result = (
+              struct.pack(
+                  '<I',
+                  len(encoded)
+              )
+              + encoded
+              + body
+          )
+
+          pack.write_bytes(result)
+
+          # Reload and verify the complete new pack.
+
+          check = pack.read_bytes()
+
+          n = struct.unpack_from(
+              '<I', check, 0
+          )[0]
+
+          metadata = json.loads(
+              check[4:4 + n]
+          )
+
+          restored = {}
+
+          for key, offset, length in metadata['files']:
+
+              assert key not in restored
+              assert offset >= 0
+              assert 4 + n + offset + length <= len(check)
+
+              restored[key] = check[
+                  4 + n + offset:
+                  4 + n + offset + length
+              ]
+
+          assert list(restored) == list(files)
+          assert len(restored) == 428
+
+          differences = {
+              key
+              for key in files
+              if restored[key] != files[key]
+          }
+
+          assert differences == expected_keys
+
+          assert len(
+              set(files) - differences
+          ) == 415
+
+          assert all(
+              restored[key] == result
+              for key, result in changed.items()
+          )
+
+          new_pack_hash = sha(check)
+
+          print(
+              'PASS 428 pack entries;',
+              '415 byte-identical;',
+              '13 modified',
+              flush=True
+          )
+
+          # Invalidate browser caches for the corrected
+          # pack, mapping and existing asset loader.
+          #
+          # Do not change runtime logic.
+
+          loader_text = loader.read_text(
+              encoding='utf-8'
+          )
+
+          old_reference = (
+              'map-047-v241.pack'
+              '?v=V6.17&h=32303c4cac8df8cf'
+          )
+
+          new_reference = (
+              'map-047-v241.pack'
+              '?v=V7.1&h='
+              + new_pack_hash[:16]
+          )
+
+          assert loader_text.count(
+              old_reference
+          ) == 1
+
+          loader_text = loader_text.replace(
+              old_reference,
+              new_reference,
+              1
+          )
+
+          loader.write_text(
+              loader_text,
+              encoding='utf-8'
+          )
+
+          page = html.read_text(
+              encoding='utf-8'
+          )
+
+          for p in (mapping, loader):
+
+              relative = p.relative_to(
+                  site
+              ).as_posix()
+
+              changed_paths.add(relative)
+
+              old_hash = original[relative][:16]
+              new_hash = file_sha(p)[:16]
+
+              assert page.count(
+                  '&h=' + old_hash
+              ) == 1
+
+              page = page.replace(
+                  '&h=' + old_hash,
+                  '&h=' + new_hash,
+                  1
+              )
+
+          html.write_text(
+              page,
+              encoding='utf-8'
+          )
+
+          changed_paths.add(
+              html.relative_to(site).as_posix()
+          )
+
+          # Full runtime change-scope verification.
+
+          after = snapshot(site)
+
+          assert before.keys() == after.keys()
+
+          actual_changes = {
+              key
+              for key in before
+              if before[key] != after[key]
+          }
+
+          assert actual_changes == changed_paths
+
+          assert len(actual_changes) == 17
+
+          # No Ruby / RXData / WASM changes.
+
+          assert not any(
+              p.endswith((
+                  '.rxdata',
+                  '.rb',
+                  '.wasm'
+              ))
+              for p in actual_changes
+          )
+
+          # Map048 and all other maps remain unchanged.
+
+          assert not any(
+              'map-048' in p.lower()
+              or 'slti_48_' in p.lower()
+              for p in actual_changes
+          )
+
+          print(
+              'PASS exact 17 runtime changes;',
+              'all other files preserved',
+              flush=True
+          )
+
+          # Synchronize the source web manifest.
+
+          web_manifest = (
+              source / 'web/manifest.json'
+          )
+
+          web_rows = json.loads(
+              web_manifest.read_text()
+          )
+
+          updated_web_paths = set()
+
+          for row in web_rows:
+
+              relative = row['path']
+
+              if relative not in actual_changes:
+                  continue
+
+              p = site / relative
+              q = source / row['file']
+
+              shutil.copyfile(p, q)
+
+              row['sha256'] = file_sha(p)
+              row['bytes'] = p.stat().st_size
+
+              updated_web_paths.add(relative)
+
+          assert updated_web_paths == {
+              'knight/gameasync/mapping.js',
+              'knight/js/sl-assets-v229r115.js',
+              'knight/index.html'
+          }
+
+          put(web_manifest, web_rows)
+          put(inventory, after)
+
+          # Save verification records.
+
+          report = {
+              'version': 'V7.1',
+              'revision': 'map047-stain-fix',
+              'baseline_run': 50565992214,
+              'baseline_number': 813,
+              'removed_pixels': 251740,
+              'modified_atlases': 13,
+              'unchanged_pack_entries': 415,
+              'pack_entries': 428,
+              'original_pack_sha256': sha(raw),
+              'new_pack_sha256': new_pack_hash,
+              'changed_runtime_files': sorted(
+                  actual_changes
+              ),
+              'runtime_pixel_operations': 0,
+              'ruby_modified': False,
+              'monster_ai_modified': False,
+              'collision_modified': False,
+              'map048_modified': False,
+              'mobile_gameplay_verified': False
+          }
+
+          put(
+              source /
+              'inventory/verification-v71-stain.json',
+              report
+          )
+
+          put(
+              w /
+              'diagnostics/verification-v71-stain.json',
+              report
+          )
+
+          # Save a complete build-time before/after
+          # fixed-layer visual comparison.
+
+          corrected = image.copy()
+          corrected[remove] = 0
+
+          for name, pixels in (
+              ('before', image),
+              ('after', corrected)
+          ):
+
+              preview = Image.new(
+                  'RGBA',
+                  (2560, 1536),
+                  (100, 106, 92, 255)
+              )
+
+              preview.alpha_composite(
+                  Image.fromarray(pixels)
+              )
+
+              preview.convert('RGB').save(
+                  w / 'diagnostics' /
+                  f'map047-stain-{name}.png'
+              )
+
+          dst = (
+              source /
+              'tools/v71-map047-stain'
+          )
+
+          dst.mkdir(
+              parents=True,
+              exist_ok=True
+          )
+
+          shutil.copyfile(
+              w / 'stain.py',
+              dst / 'stain.py'
+          )
+
+          with (
+              source / 'README.md'
+          ).open('a', encoding='utf-8') as f:
+
+              f.write(
+                  '\n## V7.1 Map047 stain fix\n'
+                  'Removed verified black stains from '
+                  '13 fixed-layer atlas images. '
+                  'No gameplay or runtime update '
+                  'logic was modified.\n'
+              )
+
+          print(
+              'PASS Map047 stain removal complete',
+              flush=True
+          )
+
+          PYTHON_EOF
+
+          "$w/venv/bin/python" \
+            "$w/stain.py" "$w" \
+            | tee "$w/diagnostics/stain.txt"
+
+      - name: Verify all scripts and resource loaders
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          w=/tmp/sl71
+
+          ruby -rzlib -e '
+            rows=Marshal.load(
+              File.binread(ARGV[0])
+            )
+
+            raise "Script count mismatch" unless
+              rows.size==137
+
+            rows.each_with_index do |r,i|
+              RubyVM::InstructionSequence.compile(
+                Zlib.inflate(r[2]),
+                "slot#{i}"
+              )
+            end
+
+            puts "PASS all 137 Ruby scripts"
+          ' \
+            "$w/site/knight/gameasync/Data/Scripts.rxdata" \
             | tee "$w/diagnostics/compile.txt"
 
-          # Verify unchanged files and rebuild all runtime components.
+          node --check \
+            "$w/site/knight/gameasync/mapping.js"
 
-          python3 "$w/finish.py" "$w" \
-            | tee "$w/diagnostics/finish.txt"
+          node --check \
+            "$w/site/knight/js/sl-assets-v229r115.js"
 
-          node --check "$w/site/knight/gameasync/mapping.js"
-          node --check "$w/site/knight/js/sl-assets-v229r115.js"
+      - name: Rebuild and verify source components
+        shell: bash
+        run: |
+          set -euo pipefail
 
+          w=/tmp/sl71
           s="$w/source"
 
-          tar -czf "$w/packages/source-ruby.tar.gz" \
-            -C "$s" ruby tools inventory README.md
+          ruby \
+            "$s/tools/organize.rb" \
+            rebuild \
+            "$s" \
+            "$w/verify/knight/gameasync/Data"
 
-          tar -czf "$w/packages/source-data.tar.gz" \
-            -C "$s" data
+          python3 \
+            "$s/tools/web.py" \
+            rebuild \
+            "$s" \
+            "$w/verify"
 
-          tar -czf "$w/packages/source-web.tar.gz" \
+          python3 - "$w" <<'PYTHON_EOF'
+          from pathlib import Path
+          import json
+          import hashlib
+          import sys
+
+          w = Path(sys.argv[1])
+
+          manifest = json.loads(
+              (
+                  w / 'source/inventory/runtime-v71.json'
+              ).read_text()
+          )
+
+          verify = w / 'verify'
+          site = w / 'site'
+
+          def sha(p):
+              with p.open('rb') as f:
+                  return hashlib.file_digest(
+                      f, 'sha256'
+                  ).hexdigest()
+
+          count = 0
+
+          for p in verify.rglob('*'):
+
+              if not p.is_file():
+                  continue
+
+              name = p.relative_to(
+                  verify
+              ).as_posix()
+
+              assert sha(p) == manifest[name]
+              assert sha(p) == sha(site / name)
+
+              count += 1
+
+          assert count == 140
+
+          print(
+              'PASS all 140 reconstructed runtime files'
+          )
+          PYTHON_EOF
+
+      - name: Package verified source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          w=/tmp/sl71
+          s="$w/source"
+
+          tar -czf \
+            "$w/packages/source-ruby.tar.gz" \
+            -C "$s" \
+            ruby tools inventory README.md
+
+          tar -czf \
+            "$w/packages/source-data.tar.gz" \
+            -C "$s" \
+            data
+
+          tar -czf \
+            "$w/packages/source-web.tar.gz" \
             --exclude='web/resource-index' \
-            -C "$s" web
+            -C "$s" \
+            web
 
-          tar -czf "$w/packages/source-index.tar.gz" \
-            -C "$s" web/resource-index
+          tar -czf \
+            "$w/packages/source-index.tar.gz" \
+            -C "$s" \
+            web/resource-index
 
-          tar -czf "$w/packages/source-library.tar.gz" \
-            -C "$s" library
+          tar -czf \
+            "$w/packages/source-library.tar.gz" \
+            -C "$s" \
+            library
 
           (
             cd "$w/packages"
-            sha256sum source-*.tar.gz > SHA256SUMS.txt
+
+            sha256sum source-*.tar.gz \
+              > SHA256SUMS.txt
+
             sha256sum -c SHA256SUMS.txt
           )
-
-          # Independently reconstruct the newly packaged source.
 
           mkdir -p \
             "$w/package-test/source" \
@@ -885,14 +1001,18 @@ jobs:
             "$w/package-test/source" \
             "$w/package-test/runtime"
 
-          diff -qr "$w/verify" "$w/package-test/runtime"
+          diff -qr \
+            "$w/verify" \
+            "$w/package-test/runtime"
 
-          diff -qr "$s" "$w/package-test/source"
+          diff -qr \
+            "$s" \
+            "$w/package-test/source"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sl71-patrol-diagnostics
+          name: sl71-stain-diagnostics
           path: /tmp/sl71/diagnostics/
           retention-days: 90
 
