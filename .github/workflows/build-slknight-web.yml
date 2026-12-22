@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.7 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.8 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -22,10 +22,32 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: Find the V7.7 run
+        id: base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          ids=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=c86c0c377342f9032adebe3821904695c53e5d9b&status=success&per_page=100" \
+            --jq '.workflow_runs[].id')
+
+          echo "$ids"
+
+          test "$(printf '%s\n' "$ids" | grep -c .)" -ge 1
+
+          run=$(printf '%s\n' "$ids" | head -n 1)
+
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+          echo "PASS V7.7 run $run"
+
       - uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 50993264017
+          run-id: ${{ steps.base.outputs.run }}
           name: github-pages
           github-token: ${{ github.token }}
           path: /tmp/sl71/base-pages
@@ -33,14 +55,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           repository: gowellsik-hue/Game
-          run-id: 50993264017
+          run-id: ${{ steps.base.outputs.run }}
           pattern: sl71-source-*
           merge-multiple: true
           github-token: ${{ github.token }}
           path: /tmp/sl71/baseline
 
 
-      - name: Prepare exact V7.6 baseline
+      - name: Prepare exact V7.7 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -142,37 +164,808 @@ jobs:
               'inventory/verification-v75.json',
               'tools/v75-offscreen/patch75.rb',
               'inventory/verification-v76.json',
-              'tools/v76-jslog/finish.py'
+              'tools/v76-jslog/finish.py',
+              'inventory/verification-v77.json',
+              'tools/v77-blocker/finish.py'
           ):
               assert (w/'source'/name).is_file(),name
 
-          assert (w/'source/library/history/v76-before-jslog').is_dir()
-          assert not (w/'source/library/history/v77-before-blocker').exists()
-          assert not (w/'source/tools/v77-blocker').exists()
+          assert (w/'source/library/history/v77-before-blocker').is_dir()
+          assert not (w/'source/library/history/v78-before-nav').exists()
+          assert not (w/'source/tools/v78-nav').exists()
 
           html=(site/'knight/index.html').read_text(encoding='utf-8')
 
-          assert html.count("var VERSION='V7.6';")==1
+          assert html.count("var VERSION='V7.7';")==1
           assert html.count('<script id="sl-log-v76">')==1
 
-          print('PASS exact #832 baseline')
+          print('PASS exact V7.7 baseline')
           print('PASS all 137 archived scripts')
           PYTHON_EOF
 
 
-      - name: Fix front_blocker and add log copy
+      - name: Replace navigation
         shell: bash
         run: |
           set -euo pipefail
 
           w=/tmp/sl71
 
-          cat > "$w/patch77.rb" <<'SL77_PATCH'
+          cat > "$w/nav78.rb" <<'SL78_NAV'
+          # V7.8: one navigation module for monsters and companions.
+          # Terrain is read from the map's terrain masks (or cached once per tile);
+          # occupancy is left to the native step check. Each chased character owns one
+          # shared distance field, rebuilt only when that character changes tile.
+          # Nothing is allocated per frame and no search state is kept per monster.
+          module SLNav
+
+            DIRS=[2,4,6,8].freeze
+
+            DELTA={
+              2=>[0,1],
+              4=>[-1,0],
+              6=>[1,0],
+              8=>[0,-1]
+            }.freeze
+
+            MOVES={
+              2=>:move_down,
+              4=>:move_left,
+              6=>:move_right,
+              8=>:move_up
+            }.freeze
+
+            TURNS={
+              2=>:turn_down,
+              4=>:turn_left,
+              6=>:turn_right,
+              8=>:turn_up
+            }.freeze
+
+            BIT={2=>1,4=>2,6=>4,8=>8}.freeze
+
+            # Approach orders: longer axis first, then the other axis, then the rest.
+            ORDERS=[
+              [6,2,8,4],[6,8,2,4],[4,2,8,6],[4,8,2,6],
+              [2,6,4,8],[2,4,6,8],[8,6,4,2],[8,4,6,2]
+            ].each{|a|a.freeze}.freeze
+
+            RADIUS=24
+            MIN_RADIUS=8
+            SIDE=RADIUS*2+1
+            FIELDS=6
+            BUILDS_PER_FRAME=2
+            RETRY=8
+            FORM_RADIUS=8
+            FORM_SIDE=FORM_RADIUS*2+1
+            FOLLOW_FAIL_SECONDS=3
+
+            def self.coast_tile?(e,x,y,reach=0)
+              return true unless $game_map.map_id==48 && e.is_a?(Game_Event)
+              id=e.id
+              if id>=116 && id<=136
+                return x>=295 && x<=332 && y>=349 && y<=380 if reach==0
+                return [295-x,x-332,0].max+[349-y,y-380,0].max<=reach
+              elsif id>=137 && id<=157
+                return x>=318 && x<=348 && y>=381 && y<=414 if reach==0
+                return [318-x,x-348,0].max+[381-y,y-414,0].max<=reach
+              end
+              true
+            end
+
+            def self.dist(x,y,tx,ty)
+              (x-tx).abs+(y-ty).abs
+            end
+
+            def self.cheb(x,y,tx,ty)
+              a=(x-tx).abs
+              b=(y-ty).abs
+              a>b ? a : b
+            end
+
+            def self.next_xy(x,y,d)
+              v=DELTA[d]
+              [x+v[0],y+v[1]]
+            end
+
+            def self.direction_to(e,t)
+              dx=t.x-e.x
+              dy=t.y-e.y
+              return nil unless dx.abs+dy.abs==1
+              dx==1 ? 6 : dx==-1 ? 4 : dy==1 ? 2 : 8
+            end
+
+            def self.melee?(id)
+              a=$game_actors[id]
+              a && [:knight,:dark].include?(SL49.kind(a))
+            end
+
+            # ---------------------------------------------------------------- terrain
+
+            # Per map: the build-time terrain mask where one exists, otherwise a Table
+            # filled one tile at a time from the native map passability.
+            def self.clock
+              n=Graphics.frame_count
+              map=$game_map
+              if !@map.equal?(map) || !@events.equal?(map.events) || (@frame && n<@frame)
+                @map=map
+                @events=map.events
+                @w=map.width
+                @h=map.height
+                row=SL71_DATA['TERRAIN_MASKS'][map.map_id]
+                @mask=row && row[0]==@w && row[1]==@h ? row[2] : nil
+                @cache=@mask ? nil : Table.new(@w,@h)
+                @solid={}
+                map.events.each_value do |e|
+                  next if e.through || e.instance_variable_get(:@sl_combat_event) ||
+                    e.instance_variable_get(:@move_type)!=0 ||
+                    e.character_name=='' || e.sl46_slot
+                  o=e.instance_variable_get(:@event)
+                  next if o && o.name.to_s.start_with?('동료 ')
+                  @solid[e.y*@w+e.x]=true
+                end
+                @pool||=[]
+                @pool.each{|f|f.drop}
+                @form_key=nil
+                @form=nil
+                @form_dirty=false
+                @form_retry=0
+                @serial=0
+                @frame=nil
+              end
+              if @frame!=n
+                @frame=n
+                @builds=BUILDS_PER_FRAME
+                @form_builds=1
+              end
+              n
+            end
+
+            def self.mask(x,y)
+              return 15 if x<0 || y<0 || x>=@w || y>=@h
+              return @mask.getbyte(y*@w+x)&15 if @mask
+              v=@cache[x,y]
+              if v==0
+                v=32
+                v|=1 unless @map.passable?(x,y,2)
+                v|=2 unless @map.passable?(x,y,4)
+                v|=4 unless @map.passable?(x,y,6)
+                v|=8 unless @map.passable?(x,y,8)
+                @cache[x,y]=v
+              end
+              v&15
+            end
+
+            def self.terrain
+              [@w,@h,@mask,@solid]
+            end
+
+            # Terrain only: a step from (x,y) in direction d.
+            def self.edge?(x,y,d)
+              v=DELTA[d]
+              nx=x+v[0]
+              ny=y+v[1]
+              (mask(x,y)&BIT[d])==0 && (mask(nx,ny)&BIT[10-d])==0 &&
+                !@solid.key?(ny*@w+nx)
+            end
+
+            # ----------------------------------------------------------- distance field
+
+            # Distance, in steps over terrain, from every tile of a square window to
+            # the chased character's tile.
+            class Field
+              attr_reader :target
+
+              def initialize
+                n=SLNav::SIDE*SLNav::SIDE
+                @dist=Array.new(n,0)
+                @stamp=Array.new(n,0)
+                @queue=Array.new(n,0)
+                @gen=0
+                drop
+              end
+
+              def drop
+                @target=nil
+                @tx=@ty=nil
+                @r=0
+                @want=0
+                @peak=0
+                @used=0
+              end
+
+              def claim(t,n)
+                drop
+                @target=t
+                @used=n
+              end
+
+              def used
+                @used
+              end
+
+              # The window covers the farthest asker of the last second.
+              def ask(cheb,n)
+                @used=n
+                w=cheb+2
+                w=SLNav::MIN_RADIUS if w<SLNav::MIN_RADIUS
+                w=SLNav::RADIUS if w>SLNav::RADIUS
+                if w>=@want || n-@peak>60 || n<@peak
+                  @want=w
+                  @peak=n
+                end
+              end
+
+              def stale?(cheb)
+                @tx.nil? || @tx!=@target.x || @ty!=@target.y ||
+                  (cheb>@r-1 && @r<SLNav::RADIUS)
+              end
+
+              def ready?
+                !@tx.nil?
+              end
+
+              def build
+                r=@want
+                r=SLNav::MIN_RADIUS if r<SLNav::MIN_RADIUS
+                @r=r
+                s=r*2+1
+                @s=s
+                @tx=@target.x
+                @ty=@target.y
+                ox=@ox=@tx-r
+                oy=@oy=@ty-r
+                @gen+=1
+                g=@gen
+                dist=@dist
+                stamp=@stamp
+                queue=@queue
+                w,h,str,solid=SLNav.terrain
+                solid=nil if solid.empty?
+                i=r*s+r
+                stamp[i]=g
+                dist[i]=0
+                queue[0]=i
+                head=0
+                tail=1
+                while head<tail
+                  i=queue[head]
+                  head+=1
+                  lx=i%s
+                  ly=i.div(s)
+                  x=ox+lx
+                  y=oy+ly
+                  # Nothing passes through a fixed character.
+                  next if solid && head>1 && solid.key?(y*w+x)
+                  mi=str ? str.getbyte(y*w+x)&15 : SLNav.mask(x,y)
+                  nd=dist[i]+1
+                  # A neighbour joins when its step toward this tile is open on both
+                  # sides: bits 1,2,4,8 block leaving down, left, right, up.
+                  if lx>0 && x>0 && (mi&2)==0
+                    j=i-1
+                    if stamp[j]!=g && ((str ? str.getbyte(y*w+x-1) : SLNav.mask(x-1,y))&4)==0
+                      stamp[j]=g
+                      dist[j]=nd
+                      queue[tail]=j
+                      tail+=1
+                    end
+                  end
+                  if lx<s-1 && x+1<w && (mi&4)==0
+                    j=i+1
+                    if stamp[j]!=g && ((str ? str.getbyte(y*w+x+1) : SLNav.mask(x+1,y))&2)==0
+                      stamp[j]=g
+                      dist[j]=nd
+                      queue[tail]=j
+                      tail+=1
+                    end
+                  end
+                  if ly>0 && y>0 && (mi&8)==0
+                    j=i-s
+                    if stamp[j]!=g && ((str ? str.getbyte(y*w-w+x) : SLNav.mask(x,y-1))&1)==0
+                      stamp[j]=g
+                      dist[j]=nd
+                      queue[tail]=j
+                      tail+=1
+                    end
+                  end
+                  if ly<s-1 && y+1<h && (mi&1)==0
+                    j=i+s
+                    if stamp[j]!=g && ((str ? str.getbyte(y*w+w+x) : SLNav.mask(x,y+1))&8)==0
+                      stamp[j]=g
+                      dist[j]=nd
+                      queue[tail]=j
+                      tail+=1
+                    end
+                  end
+                end
+                tail
+              end
+
+              # Steps from (x,y) to the target, or nil when outside or unreachable.
+              def at(x,y)
+                return nil unless @tx
+                lx=x-@ox
+                ly=y-@oy
+                return nil if lx<0 || ly<0 || lx>=@s || ly>=@s
+                i=ly*@s+lx
+                @stamp[i]==@gen ? @dist[i] : nil
+              end
+            end
+
+            # The field for t, rebuilt on demand when t has changed tile, at most
+            # BUILDS_PER_FRAME times a frame over all fields.
+            def self.field(e,t)
+              n=clock
+              f=nil
+              @pool.each{|x| if x.target.equal?(t); f=x; break; end}
+              unless f
+                if @pool.size<FIELDS
+                  f=Field.new
+                  @pool<<f
+                else
+                  f=@pool[0]
+                  @pool.each{|x| f=x if x.used<f.used}
+                end
+                f.claim(t,n)
+              end
+              c=cheb(e.x,e.y,t.x,t.y)
+              f.ask(c,n)
+              if f.stale?(c) && @builds>0
+                @builds-=1
+                f.build
+              end
+              f.ready? ? f : nil
+            end
+
+            # The party, read once a frame.
+            def self.party
+              n=clock
+              if @party_at!=n
+                @party=SL411.combatants
+                @party_at=n
+              end
+              @party
+            end
+
+            # ------------------------------------------------------------------ steps
+
+            # One native step, only where the native check allows it (a refused step
+            # would still turn the character and touch the tile); remembers the tile
+            # it left.
+            def self.try(e,d)
+              x=e.x
+              y=e.y
+              return false unless e.passable?(x,y,d)
+              e.send(MOVES[d])
+              return false if e.x==x && e.y==y
+              e.instance_variable_set(:@slnav_last,y*@w+x)
+              e.instance_variable_set(:@slnav_block,nil)
+              e.instance_variable_set(:@slnav_wait,nil)
+              true
+            end
+
+            def self.order(e,tx,ty)
+              dx=tx-e.x
+              dy=ty-e.y
+              ORDERS[(dx.abs>=dy.abs ? 0 : 4)+(dx>0 ? 0 : 2)+(dy>0 ? 0 : 1)]
+            end
+
+            # The first direction that lowers the field distance, ignoring occupants.
+            def self.downhill(e,f,t)
+              d0=f.at(e.x,e.y)
+              return nil unless d0 && d0>0
+              order(e,t.x,t.y).each do |d|
+                v=DELTA[d]
+                k=f.at(e.x+v[0],e.y+v[1])
+                return d if k && k==d0-1 && edge?(e.x,e.y,d)
+              end
+              nil
+            end
+
+            # One step down the field. A blocked character retries every four frames;
+            # after RETRY frames it may side-step to an equally distant tile it did not
+            # just leave. keep: [kind,px,py,limit], tiles must stay near the player.
+            def self.descend(e,f,t,keep=nil)
+              n=clock
+              d0=f.at(e.x,e.y)
+              return :lost unless d0
+              return :arrived if d0==0
+              return :waiting if n<e.instance_variable_get(:@slnav_wait).to_i
+              dirs=order(e,t.x,t.y)
+              dirs.each do |d|
+                v=DELTA[d]
+                nx=e.x+v[0]
+                ny=e.y+v[1]
+                k=f.at(nx,ny)
+                next unless k && k==d0-1 && edge?(e.x,e.y,d)
+                next if keep && !keep_ok?(keep,nx,ny)
+                return :moved if try(e,d)
+              end
+              since=e.instance_variable_get(:@slnav_block)
+              if since && n-since>=RETRY
+                last=e.instance_variable_get(:@slnav_last)
+                dirs.each do |d|
+                  v=DELTA[d]
+                  nx=e.x+v[0]
+                  ny=e.y+v[1]
+                  k=f.at(nx,ny)
+                  next unless k && k==d0 && edge?(e.x,e.y,d)
+                  next if last && last==ny*@w+nx
+                  next if keep && !keep_ok?(keep,nx,ny)
+                  return :moved if try(e,d)
+                end
+              end
+              e.instance_variable_set(:@slnav_block,n) unless since
+              e.instance_variable_set(:@slnav_wait,n+4)
+              :blocked
+            end
+
+            # :tether keeps a companion within keep[3] steps of the player; :front
+            # keeps a following companion off the two tiles ahead of the player.
+            def self.keep_ok?(keep,x,y)
+              return dist(x,y,keep[1],keep[2])<keep[3] if keep[0]==:tether
+              dx,dy=DELTA[keep[3]] || DELTA[2]
+              a=x-keep[1]
+              b=y-keep[2]
+              !(cheb(x,y,keep[1],keep[2])<=2 && a*dx+b*dy>0 && a*dy-b*dx==0)
+            end
+
+            # Outside every field: the native approach, one axis then the other.
+            def self.toward(e,tx,ty)
+              return :arrived if e.x==tx && e.y==ty
+              o=order(e,tx,ty)
+              return :moved if try(e,o[0]) || try(e,o[1])
+              :blocked
+            end
+
+            # ---------------------------------------------------------------- monster
+
+            # An adjacent melee party member who stands in the way of the approach
+            # becomes the target.
+            def self.front_blocker(e,t,step)
+              return nil if SL411.sl529_no_companions? || dist(e.x,e.y,t.x,t.y)<=1
+              here=dist(e.x,e.y,t.x,t.y)
+              found=nil
+              free=false
+              DIRS.each do |d|
+                v=DELTA[d]
+                nx=e.x+v[0]
+                ny=e.y+v[1]
+                closer=dist(nx,ny,t.x,t.y)<here
+                next unless closer || d==step
+                a=nil
+                id=nil
+                party.each do |pair|
+                  m=pair[1]
+                  if m.x==nx && m.y==ny
+                    id=pair[0]
+                    a=m
+                    break
+                  end
+                end
+                if a.nil?
+                  free=true if closer && e.passable?(e.x,e.y,d)
+                  next
+                end
+                next if a.equal?(t) || !melee?(id)
+                next if id==1 && SL524.buff?(:hide)
+                next unless $game_map.passable?(e.x,e.y,d,e) &&
+                  $game_map.passable?(a.x,a.y,10-d,a)
+                return [id,a] if d==step
+                k=dist(a.x,a.y,t.x,t.y)
+                found=[id,a,k] if found.nil? || k<found[2] ||
+                  (k==found[2] && id<found[0])
+              end
+              return nil if found.nil? || free
+              [found[0],found[1]]
+            end
+
+            def self.sight?(e,t)
+              s=e.instance_variable_get(:@slnav_sight)
+              unless s
+                s=[nil,nil,nil,nil,false]
+                e.instance_variable_set(:@slnav_sight,s)
+              end
+              unless s[0]==e.x && s[1]==e.y && s[2]==t.x && s[3]==t.y
+                s[0]=e.x
+                s[1]=e.y
+                s[2]=t.x
+                s[3]=t.y
+                s[4]=SL411.clear_path?(e,t,e.x,e.y)
+              end
+              s[4]
+            end
+
+            def self.monster(e,t)
+              clock
+              f=nil
+              unless direction_to(e,t)
+                f=field(e,t)
+                step=f && downhill(e,f,t)
+                if b=front_blocker(e,t,step)
+                  id,t=b
+                  e.instance_variable_set(:@sl_target_actor_id,[id])
+                  e.instance_variable_set(:@sl620_target_epoch,nil)
+                  f=nil
+                end
+              end
+              if d=direction_to(e,t)
+                e.send(TURNS[d])
+                e.check_event_trigger_touch(t.x,t.y)
+                return
+              end
+              f||=field(e,t)
+              row=(SL49::SL529_RANGE_SWITCH[$game_map.map_id]||{})[e.id]
+              physical=row ? row[1] : 1
+              max_range=row ? [row[1],row[2],1].max : 1
+              # Attack range and patrol limits: no chase toward an impossible goal.
+              return unless coast_tile?(e,t.x,t.y,max_range)
+              z=dist(e.x,e.y,t.x,t.y)
+              if z>=2 && z<=max_range
+                spells=row ? SL49.sl529_spells($game_map.map_id,e.id) : nil
+                eligible=(physical>2 && z<=physical) ||
+                  (spells && spells.any?{|s|
+                    s[4]==0 && s[9]==0 && s[10]==0 && SL49.sl529_spell_range?(s,z)
+                  })
+                return if eligible && sight?(e,t)
+              end
+              return toward(e,t.x,t.y) unless f && f.at(e.x,e.y)
+              descend(e,f,t)
+            end
+
+            # -------------------------------------------------------------- companion
+
+            # Pursuit keeps the original combat ranges and the 12-tile tether.
+            def self.companion_attack(e,t,bow)
+              return if SL411.in_range?(e,t,bow)
+              p=$game_player
+              f=field(e,t)
+              return toward(e,t.x,t.y) unless f && f.at(e.x,e.y)
+              descend(e,f,t,[:tether,p.x,p.y,12])
+            end
+
+            def self.clear_follow(e)
+              e.instance_variable_set(:@slnav_lost,nil)
+            end
+
+            # Formation slots around the stopped player.
+            # Same role: horizontal +/-2. Melee with ranged leader: forward diagonal.
+            # Ranged with melee leader: rear diagonal. Lower ranks only for extra
+            # members or blocked terrain.
+            def self.slots(id,px,py,dir)
+              dx,dy=DELTA[dir] || DELTA[2]
+              f=melee?(id)==melee?(1) ? 0 : (melee?(id) ? 2 : -2)
+              result={}
+              add=lambda do |forward,side,rank|
+                x=px+dx*forward-dy*side
+                y=py+dy*forward+dx*side
+                key=[x,y]
+                result[key]=rank unless result.key?(key)
+              end
+              [-2,2].each{|s| add.call(f,s,0)}
+              [-2,-1,0,1,2].sort_by{|v|(v-f).abs}.each do |v|
+                next if v==f
+                [-2,2].each{|s| add.call(v,s,1+(v-f).abs)}
+              end
+              [-2,-1,0,1,2].sort_by{|v|(v-f).abs}.each do |v|
+                [-1,1].each{|s| add.call(v,s,6+(v-f).abs)}
+              end
+              add.call(-2,0,12)
+              add.call(-1,0,13)
+              result
+            end
+
+            def self.occupied?(e,x,y)
+              p=$game_player
+              return true if p.x==x && p.y==y
+              SL411.sl529_cell_events($game_map,x,y).each do |o|
+                next if o.equal?(e) || o.x!=x || o.y!=y
+                return true if !o.through || o.sl46_slot ||
+                  (o.instance_variable_get(:@sl_combat_event) && SL411.enemy(o.id))
+              end
+              false
+            end
+
+            # Breadth-first over the 17x17 square around the player; walking cost and
+            # route to each reachable slot, best eight by rank, cost, x, y.
+            def self.slot_routes(e,goals,px,py)
+              return [] if cheb(e.x,e.y,px,py)>FORM_RADIUS+1
+              queue=[[e.x,e.y]]
+              parent={}
+              depth={[e.x,e.y]=>0}
+              found=[]
+              pos=0
+              while pos<queue.length
+                x,y=queue[pos]
+                pos+=1
+                key=[x,y]
+                if goals.key?(key)
+                  route=[]
+                  k=key
+                  while r=parent[k]
+                    route<<r[1]
+                    k=r[0]
+                  end
+                  found<<[key,goals[key],depth[key],route.reverse]
+                  break if found.length==goals.length
+                end
+                DIRS.each do |d|
+                  v=DELTA[d]
+                  nx=x+v[0]
+                  ny=y+v[1]
+                  np=[nx,ny]
+                  next if cheb(nx,ny,px,py)>FORM_RADIUS || depth.key?(np)
+                  next unless edge?(x,y,d) && !occupied?(e,nx,ny)
+                  depth[np]=depth[key]+1
+                  parent[np]=[key,d]
+                  queue<<np
+                end
+              end
+              found.sort_by{|r|[r[1],r[2],r[0][0],r[0][1]]}.first(8)
+            end
+
+            # At most three members, nine choices each: prefer formation slots, then
+            # the smallest total walk.
+            def self.assign(rows,index=0,used={},chosen=[],best=[nil,nil])
+              if index==rows.length
+                score=[
+                  chosen.count{|r|r.nil?},
+                  chosen.compact.inject(0){|a,r|a+r[1]},
+                  chosen.compact.inject(0){|a,r|a+r[2]}
+                ]
+                if !best[0] || (score<=>best[0])<0
+                  best[0]=score
+                  best[1]=chosen.dup
+                end
+                return best
+              end
+              rows[index].each do |r|
+                next if used[r[0]]
+                used[r[0]]=true
+                chosen<<r
+                assign(rows,index+1,used,chosen,best)
+                chosen.pop
+                used.delete(r[0])
+              end
+              chosen<<nil
+              assign(rows,index+1,used,chosen,best)
+              chosen.pop
+              best
+            end
+
+            # Recomputed only when the stopped player's tile, facing or the members
+            # change, or after a blocked slot (rate-limited).
+            def self.formation
+              n=clock
+              return @form if @form_at==n
+              p=$game_player
+              members=SL411.combatants.reject{|id,e|
+                id==1 || e.move_route_forcing || SL411.target_for(e)
+              }
+              key=[p.x,p.y,p.direction,melee?(1),
+                members.map{|id,e|[id,e,$game_actors[id],melee?(id)]}]
+              changed=@form_key!=key
+              unless changed || (@form_dirty && n>=@form_retry &&
+                  members.none?{|_,e|e.moving?})
+                @form_at=n
+                return @form
+              end
+              return nil if @form_builds<=0
+              @form_builds-=1
+              @form_at=n
+              rows=members.map{|id,e| slot_routes(e,slots(id,p.x,p.y,p.direction),p.x,p.y)}
+              _,choices=assign(rows)
+              @serial+=1
+              @form={}
+              @form_key=key
+              @form_dirty=false
+              @form_retry=n+RETRY
+              members.each_with_index do |pair,i|
+                id,e=pair
+                r=choices[i]
+                next unless r
+                @form[e]=[r[0],r[3],@serial]
+              end
+              expected=members.group_by{|id,e|melee?(id)}.values.inject(0){|a,g|
+                a+[g.length,2].min
+              }
+              if choices.compact.count{|r|r[1]==0}<expected || choices.any?{|r|r.nil?}
+                @form_dirty=true
+                @form_retry=n+48
+              end
+              @form
+            end
+
+            # Walk the assigned route; a blocked step re-plans the formation.
+            def self.walk_slot(e,row)
+              n=clock
+              dest,route,serial=row
+              return :arrived if e.x==dest[0] && e.y==dest[1]
+              progress=e.instance_variable_get(:@slnav_form)
+              unless progress && progress[0]==serial
+                progress=[serial,0]
+                e.instance_variable_set(:@slnav_form,progress)
+              end
+              d=route[progress[1]]
+              if d && try(e,d)
+                progress[1]+=1
+                return :moved
+              end
+              @form_dirty=true
+              @form_retry=n+RETRY if @form_retry<n
+              :blocked
+            end
+
+            def self.follow(e,id)
+              n=clock
+              p=$game_player
+              px=p.x
+              py=p.y
+              if p.moving? || Input.dir4!=0
+                @form_key=@form=nil
+                @form_dirty=false
+              elsif cheb(e.x,e.y,px,py)<=FORM_RADIUS
+                f=formation
+                if f && row=f[e]
+                  result=walk_slot(e,row)
+                  clear_follow(e)
+                  return result
+                end
+              end
+              # Travelling: follow the player's current tile only.
+              overlap=(e.x==px && e.y==py) ||
+                SL411.members.any?{|sid,a|
+                  sid<id && a.sl46_slot && a.x==e.x && a.y==e.y
+                }
+              if !overlap && cheb(e.x,e.y,px,py)<=2
+                clear_follow(e)
+                return :arrived
+              end
+              if overlap
+                DIRS.each{|d| return :moved if try(e,d)}
+                return :blocked
+              end
+              f=field(e,p)
+              return :waiting unless f
+              if f.at(e.x,e.y)
+                clear_follow(e)
+                return descend(e,f,p,[:front,px,py,p.direction])
+              end
+              # No terrain route within the field for three seconds: warp.
+              since=e.instance_variable_get(:@slnav_lost)
+              unless since
+                e.instance_variable_set(:@slnav_lost,n)
+                return :blocked
+              end
+              return :teleport if n-since>=Graphics.frame_rate*FOLLOW_FAIL_SECONDS
+              :blocked
+            end
+
+            # One-off placement checks (teleport): enterable from (x,y) in direction d
+            # and not taken by the player, a solid character or a pending warp.
+            def self.open?(e,x,y,d,nx,ny)
+              clock
+              return false unless coast_tile?(e,nx,ny) && $game_map.valid?(nx,ny)
+              return false if occupied?(e,nx,ny)
+              SL411.members.each_value do |m|
+                w=m.instance_variable_get(:@sl_healer_teleport)
+                return false if w && !m.equal?(e) && w[0]==nx && w[1]==ny
+              end
+              return true if e.through && !e.sl46_slot
+              $game_map.passable?(x,y,d,e) && $game_map.passable?(nx,ny,10-d)
+            end
+
+          end
+          SL78_NAV
+
+          cat > "$w/patch78.rb" <<'SL78_PATCH'
           require 'zlib'
           require 'json'
+          require 'digest'
 
           path=ARGV.fetch(0)
-          out=ARGV.fetch(1)
+          nav_path=ARGV.fetch(1)
+          out=ARGV.fetch(2)
 
           rows=Marshal.load(File.binread(path))
 
@@ -185,201 +978,199 @@ jobs:
           texts=raw.map{|t|t.gsub("\r\n","\n")}
           before=texts.map(&:dup)
 
-          # V7.5 behaviour this build keeps; no measurement block.
+          nav=File.read(nav_path,encoding:'UTF-8')
+
+          raise 'nav module' unless nav.start_with?('# V7.8') &&
+            nav.scan(/^module SLNav$/).size==1 && nav.end_with?("\nend\n")
+
+          # V7.7 behaviour this build keeps.
 
           raise unless texts[7].scan('  def self.shown?(e)').size==1
-          raise if texts.any?{|t|t.include?('module SLPerf')}
+          raise unless texts.select{|t|t.include?(
+            "      best=[id,a,k] if best.nil? || k<best[2] || (k==best[2] && id<best[0])\n"
+          )}.size==1
 
-          # Every min_by/max_by in the scripts, for the record: the game's mruby
-          # compares the block results with < or >, which arrays do not have.
-
-          texts.each_with_index do |t,i|
-            t.each_line.with_index do |l,n|
-              puts "BY slot #{i} line #{n+1}: #{l.strip}" if l=~/\b(min|max|minmax)_by\b/
-            end
+          def one(t,a,b)
+            n=t.scan(a).size
+            raise "anchor count #{n}: #{a[0,100].inspect}" unless n==1
+            t.sub(a){b}
           end
 
-          # front_blocker: pick the nearest blocking companion, ties by the smaller
-          # id, by comparing numbers instead of [distance,id] arrays.
+          def segment(t,a,b,sha,name)
+            i=t.index(a)
+            raise "#{name} start" unless i && t.scan(a).size==1
+            j=t.index(b,i)
+            raise "#{name} end" unless j
+            s=t[i...j]
+            raise "#{name} changed #{Digest::SHA256.hexdigest(s)}" unless
+              Digest::SHA256.hexdigest(s)==sha
+            [i,j]
+          end
 
-          OLD=/blockers\.min_by\{\s*\|id,a\|\s*\[dist\(a\.x,a\.y,t\.x,t\.y\),id\]\s*\}/
+          # Slot 25: the whole SL534 module (V5.34 navigation and every later layer:
+          # shortest-prefix reuse, direct routes, search jobs, monster queue, the
+          # four-frame occupancy snapshot) becomes SLNav.
 
-          NEW="best=nil\n"+
-            "    blockers.each do |id,a|\n"+
-            "      k=dist(a.x,a.y,t.x,t.y)\n"+
-            "      best=[id,a,k] if best.nil? || k<best[2] || (k==best[2] && id<best[0])\n"+
+          t=texts[25]
+
+          i,j=segment(
+            t,
+            "# V5.34: called only by existing movement decisions.\nmodule SL534\n",
+            "class Game_Character\n",
+            '76e9e437a928dddaf857f226ef1c9f21ec7a1758b4c3feddac5a07096fb7ae63',
+            'SL534 module'
+          )
+
+          t=t[0,i]+nav+"\n"+t[j..-1]
+
+          # The companion chase keeps one path: the forced-route case used an older
+          # breadth-first search of its own.
+
+          i,j=segment(
+            t,
+            "      if companion_target && !@move_route_forcing\n",
+            "    if !companion_target && ((@event",
+            '582d4c72446f3c96677a5ea208b4e588eb9d295748f9ead810002adea0792cbd',
+            'companion chase'
+          )
+
+          t=t[0,i]+
+            "      if companion_target\n"+
+            "        SLNav.clear_follow(self)\n"+
+            "        return SLNav.companion_attack(self,companion_target,w[6]=='bow')\n"+
+            "      end\n"+
+            "  \n"+
             "    end\n"+
-            "    [best[0],best[1]]"
+            t[j..-1]
 
-          hits=texts.each_index.map{|i|[i,texts[i].scan(OLD).size]}.select{|i,n|n>0}
+          n=t.scan('SL534.').size
+          raise "slot 25 calls #{n}" unless n==6
+          t=t.gsub('SL534.','SLNav.')
+          texts[25]=t
 
-          puts "front_blocker selection found: #{hits.inspect}"
+          # Callers elsewhere: the same names on SLNav.
 
-          raise "front_blocker selection #{hits.inspect}" unless hits.size==1 && hits[0][1]==1
-
-          slot=hits[0][0]
-          t=texts[slot]
-          at=t.index(OLD)
-          head=t[0,at]
-          start=head.rindex('def self.front_blocker(e,t)')
-
-          raise 'selection is not inside front_blocker' unless
-            start && head[start..-1].scan(/^\s*def /).size==1
-
-          texts[slot]=t.sub(OLD){NEW}
-
-          # Self-test of the new selection with stand-in companions.
-
-          Pos=Struct.new(:x,:y)
-
-          def dist(x,y,tx,ty)
-            (x-tx).abs+(y-ty).abs
+          {7=>1,23=>2,26=>12}.each do |slot,count|
+            n=texts[slot].scan('SL534').size
+            raise "slot #{slot} SL534 #{n}" unless n==count
+            texts[slot]=texts[slot].gsub('SL534','SLNav')
           end
 
-          pick=lambda do |blockers,t|
-            eval(NEW)
+          # Slot 78: teleport placement checks each tile directly; no snapshot.
+
+          t=texts[78]
+
+          t=one(t,
+            "  def self.live_open?(world,e,x,y)\n",
+            "  def self.live_open?(e,x,y)\n")
+
+          t=one(t,
+            "      inside?($game_map.map_id,nx,ny) &&\n"+
+            "        world.tile(nx,ny,d,e) &&\n"+
+            "        world.tile(x,y,10-d,e) &&\n"+
+            "        world.open?(e,nx,ny,d,x,y)\n",
+            "      inside?($game_map.map_id,nx,ny) &&\n"+
+            "        $game_map.passable?(nx,ny,d,e) &&\n"+
+            "        $game_map.passable?(x,y,10-d,e) &&\n"+
+            "        SLNav.open?(e,nx,ny,d,x,y)\n")
+
+          t=one(t,
+            "    world=SL534::World.new($game_map)\n\n    used={}\n",
+            "    used={}\n")
+
+          t=one(t,
+            "          live_open?(world,e,r[0],r[1])\n",
+            "          live_open?(e,r[0],r[1])\n")
+
+          t=one(t,
+            "  def self.travel(id,mid,x,y,world=nil)\n",
+            "  def self.travel(id,mid,x,y)\n")
+
+          t=one(t,
+            "      return false unless live_open?(\n"+
+            "        world || SL534::World.new($game_map),\n"+
+            "        $game_player,x,y\n"+
+            "      )\n",
+            "      return false unless live_open?(\n"+
+            "        $game_player,x,y\n"+
+            "      )\n")
+
+          t=one(t,
+            "        world=SL534::World.new($game_map)\n\n        192.times do\n",
+            "        192.times do\n")
+
+          t=one(t,
+            "            travel(id,mid,x,y,world)\n",
+            "            travel(id,mid,x,y)\n")
+
+          t=one(t,
+            "      world=SL534::World.new($game_map)\n\n"+
+            "      unless SL65Scroll.live_open?(world,$game_player,x,y)\n",
+            "      unless SL65Scroll.live_open?($game_player,x,y)\n")
+
+          raise 'slot 78 world' if t.include?('world') || t.include?('SL534')
+
+          texts[78]=t
+
+          # Slot 21: the passability copy that only the snapshot used.
+
+          t=texts[21]
+
+          i,j=segment(
+            t,
+            "  \n  def sl534_path_passable?(x, y, d, self_event, events_at)\n",
+            "  #--------------------------------------------------------------------------\n  # ● 수풀 판정",
+            '638ea81f51a9b2c6ee0593c181d7c42b6cc089cf6e413c37e3127a066513b85e',
+            'sl534_path_passable?'
+          )
+
+          t=t[0,i]+t[j..-1]
+          texts[21]=t
+
+          texts.each_with_index do |x,k|
+            raise "SL534 left in #{k}" if x.include?('SL534')
+            raise "sl534 left in #{k}" if x.include?('sl534_')
+            raise "World left in #{k}" if x.include?('::World')
           end
 
-          t0=Pos.new(0,0)
-          far=Pos.new(3,0)
-          near1=Pos.new(1,1)
-          near2=Pos.new(0,2)
-
-          r=pick.call({4=>far,3=>near2,2=>near1},t0)
-          raise "pick #{r.inspect}" unless r==[2,near1]
-
-          r=pick.call({4=>far},t0)
-          raise "single #{r.inspect}" unless r==[4,far]
-
-          r=pick.call({5=>near2,9=>far,1=>near1},t0)
-          raise "tie #{r.inspect}" unless r==[1,near1]
-
-          puts 'PASS front_blocker selection self-test'
+          raise 'SLNav defined' unless texts.select{|x|x.include?("\nmodule SLNav\n")}.size==1
 
           changed=[]
 
-          texts.each_with_index do |text,i|
-            RubyVM::InstructionSequence.compile(text,"slot#{i}")
-            next if text==before[i]
-            changed<<i
-            o=raw[i].include?("\r\n") ? text.gsub("\n","\r\n") : text
-            rows[i][2]=Zlib::Deflate.deflate(o.b)
+          texts.each_with_index do |text,k|
+            RubyVM::InstructionSequence.compile(text,"slot#{k}")
+            next if text==before[k]
+            changed<<k
+            o=raw[k].include?("\r\n") ? text.gsub("\n","\r\n") : text
+            rows[k][2]=Zlib::Deflate.deflate(o.b)
           end
 
-          raise "Unexpected modified slots #{changed}" unless changed==[slot]
+          raise "Unexpected modified slots #{changed}" unless changed==[7,21,23,25,26,78]
 
           File.binwrite(path,Marshal.dump(rows))
 
           check=Marshal.load(File.binread(path))
 
-          check.each_with_index do |r,i|
-            raise unless r[0]==rows[i][0] && r[1]==rows[i][1]
+          check.each_with_index do |r,k|
+            raise unless r[0]==rows[k][0] && r[1]==rows[k][1]
             x=Zlib.inflate(r[2]).force_encoding('UTF-8').gsub("\r\n","\n")
-            raise "slot #{i} round trip" unless x==texts[i]
+            raise "slot #{k} round trip" unless x==texts[k]
           end
 
-          File.write(out,JSON.generate(slot:slot))
+          File.write(out,JSON.generate(slots:changed,
+            removed_lines:before.sum{|x|x.lines.size}-texts.sum{|x|x.lines.size}))
 
-          puts "PASS front_blocker fixed in slot #{slot}"
-          puts "PASS modified script slots #{changed.inspect}"
-          SL77_PATCH
+          puts "PASS navigation replaced; slots #{changed.inspect}"
+          puts "PASS lines before #{before.sum{|x|x.lines.size}} after #{texts.sum{|x|x.lines.size}}"
+          SL78_PATCH
 
-          ruby "$w/patch77.rb" \
+          ruby "$w/patch78.rb" \
             "$w/site/knight/gameasync/Data/Scripts.rxdata" \
-            "$w/patch77.json" \
+            "$w/nav78.rb" \
+            "$w/patch78.json" \
             | tee "$w/diagnostics/patch.txt"
 
-          cat > "$w/sl-render.js" <<'SL77_RENDER'
-          function renderSlError(){
-              var p=document.getElementById('slerr');
-              if(!p){
-                p=document.createElement('div');p.id='slerr';
-                p.style='position:fixed;z-index:2147483646;box-sizing:border-box;padding:5px 7px;border:1px solid #d33;border-radius:0;background:rgba(0,0,0,.90);color:#ffd0d0;font:12px/14px monospace;text-align:left;text-overflow:ellipsis;pointer-events:auto;cursor:pointer';
-                p.onclick=function(){p.dataset.expanded=p.dataset.expanded==='1'?'0':'1';renderSlError();if(p.dataset.expanded==='1')p.scrollTop=p.scrollHeight;};
-                (document.getElementById('main')||document.body).appendChild(p);
-              }
-              if(slLastError&&slLastError!==slLoggedError){slLoggedError=slLastError;slLogLine(slLastError);}
-              var top=p.scrollTop;
-              p.style.borderColor=slLastError?'#d33':'#666';
-              p.style.color=slLastError?'#ffd0d0':'#ddd';
-              if(p.dataset.expanded==='1'){
-                // Open: over the game screen.
-                var c=document.getElementById('canvas'),g=c&&c.getBoundingClientRect();
-                if(g&&g.width>0){p.style.left=g.left+'px';p.style.top=g.top+'px';p.style.width=g.width+'px';p.style.height=g.height+'px';}
-                else{p.style.left='0';p.style.top='0';p.style.width='100%';p.style.height='60vh';}
-                p.style.right='auto';p.style.bottom='auto';p.style.maxHeight='';p.style.whiteSpace='pre-wrap';p.style.overflow='auto';p.style.wordBreak='break-word';
-                var all=slLogLines.concat(slLastError?['',slLastError].concat(slErrorTrace):[],['',slStatus]).join('\n');
-                p.textContent=all;
-                // Copy: the whole log to the clipboard.
-                var cb=document.createElement('button');
-                cb.textContent='복사';
-                cb.style='position:sticky;top:0;float:right;font:12px monospace;padding:2px 8px';
-                cb.onclick=function(e){e.stopPropagation();slLogCopy(all,cb);};
-                p.insertBefore(cb,p.firstChild);
-              }else{
-                // Closed: the reserved strip at the bottom edge.
-                p.style.left='0';p.style.right='30px';p.style.bottom='0';p.style.top='auto';p.style.width='auto';
-                p.style.height='26px';p.style.maxHeight='';p.style.whiteSpace='nowrap';p.style.overflow='hidden';
-                p.textContent=[slStatus,slLastError?slLastError+'  [TAP:DETAILS]':slMessage].filter(Boolean).join('  |  ');
-              }
-              if(slAction&&!slLastError){
-                var b=document.createElement('button'),a=slAction;
-                b.textContent=a.textContent;
-                b.style='margin-left:8px;font:12px monospace;padding:0 6px';
-                b.onclick=function(e){e.stopPropagation();a.click();};
-                p.appendChild(b);
-              }
-              p.style.display=slLastError||slMessage||slStatus||slLogLines.length?'':'none';
-              p.scrollTop=top;
-            }
-            function slLogCopy(text,b){
-              function done(ok){b.textContent=ok?'복사됨':'복사 실패';}
-              function legacy(){
-                try{
-                  var ta=document.createElement('textarea');
-                  ta.value=text;ta.setAttribute('readonly','');
-                  ta.style='position:fixed;left:-9999px;top:0';
-                  document.body.appendChild(ta);
-                  ta.select();ta.setSelectionRange(0,text.length);
-                  var ok=document.execCommand('copy');
-                  document.body.removeChild(ta);
-                  done(ok);
-                }catch(e){done(false);}
-              }
-              try{
-                if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).then(function(){done(true);},legacy);
-                else legacy();
-              }catch(e){legacy();}
-            }
-            // One standing bottom log: loading, map, runtime traces and errors;
-            // tap for the full log.
-            var slMessage='',slStatus='',slLogLines=[],slLogKey='',slLogLast='',slLoggedError='',slAction=null;
-            function slLogLine(t,key){
-              if(!key&&t===slLogLast)return;
-              slLogLast=t;
-              var d=new Date(),line=('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)+':'+('0'+d.getSeconds()).slice(-2)+' '+t;
-              if(key&&key===slLogKey&&slLogLines.length)slLogLines[slLogLines.length-1]=line;
-              else{slLogLines.push(line);if(slLogLines.length>500)slLogLines.shift();}
-              slLogKey=key||'';
-              var p=document.getElementById('slerr');
-              if(p&&p.dataset.expanded==='1')renderSlError();
-            }
-            window.slLog={
-              message:function(t,action,key){
-                t=String(t||'');
-                if(t===slMessage&&(action||null)===slAction)return;
-                if(t&&t!==slMessage)slLogLine(t,key);
-                slMessage=t;slAction=action||null;
-                renderSlError();
-              },
-              status:function(t){
-                slStatus=String(t||'');
-                renderSlError();
-              }
-            };
-          SL77_RENDER
-
-          cat > "$w/finish.py" <<'SL77_FINISH'
+          cat > "$w/finish.py" <<'SL78_FINISH'
           from pathlib import Path
           import hashlib
           import json
@@ -427,14 +1218,10 @@ jobs:
 
 
           old = get(s / 'inventory/runtime-v71.json')
-          slot = get(w / 'patch77.json')['slot']
-          render = text(w / 'sl-render.js')
+          patch = get(w / 'patch78.json')
+          slots_changed = patch['slots']
 
-          assert '</' not in render
-
-
-          def sha_text(x):
-              return hashlib.sha256(x.encode('utf-8')).hexdigest()
+          assert slots_changed == [7, 21, 23, 25, 26, 78]
 
 
           d = site / 'knight/gameasync/Data'
@@ -462,33 +1249,19 @@ jobs:
 
           t = text(loader)
 
-          assert t.count("var version='V7.6';") == 1
+          assert t.count("var version='V7.7';") == 1
 
-          t = t.replace("var version='V7.6';", "var version='V7.7';")
+          t = t.replace("var version='V7.7';", "var version='V7.8';")
 
           write(loader, t)
 
           t = text(html)
 
-          assert t.count('V7.6') == 5
-          assert t.count("var VERSION='V7.6';") == 1
+          assert t.count('V7.7') == 5
+          assert t.count("var VERSION='V7.7';") == 1
           assert t.count('<script id="sl-log-v76">') == 1
 
-          t = t.replace('V7.6', 'V7.7')
-
-          # Log box renderer: copy button on the open log.
-
-          i = t.index('function renderSlError(){')
-          j = t.index('function err(t){')
-
-          assert t.count('function renderSlError(){') == 1
-          assert t.count('function err(t){') == 1
-          assert i < j
-          assert sha_text(t[i:j]) == (
-              '4aa29daa1e5cd5e6e626fa2f1aa081dcb32a26a3db03eb82baee3ae66483b74d'
-          )
-
-          t = t[:i] + render + '  ' + t[j:]
+          t = t.replace('V7.7', 'V7.8')
 
           rel = dpad.relative_to(site).as_posix()
           assert t.count('&h=' + old[rel][:16]) == 1, rel
@@ -536,9 +1309,9 @@ jobs:
 
           slots = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
 
-          assert slots == [slot], slots
+          assert slots == slots_changed, slots
 
-          hist = s / 'library/history/v77-before-blocker'
+          hist = s / 'library/history/v78-before-nav'
           hist.mkdir()
 
           shutil.copyfile(
@@ -546,7 +1319,7 @@ jobs:
               hist / 'function-index.json'
           )
 
-          put(hist / 'runtime-v76.json', old)
+          put(hist / 'runtime-v77.json', old)
 
           funcs = {}
 
@@ -571,39 +1344,42 @@ jobs:
           put(s / 'inventory/runtime-v71.json', new)
 
           report = dict(
-              version='V7.7',
-              baseline=50993264017,
+              version='V7.8',
+              baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
               changed_script_slots=slots,
-              fixed='front_blocker: nearest blocking companion picked by numbers, '
-                    'not by comparing [distance,id] arrays (mruby NoMethodError <)',
-              log_copy_button=True,
+              navigation='SL534 (V5.34 search and later layers) replaced by SLNav: '
+                         'shared distance fields per chased character, rebuilt only '
+                         'when that character changes tile; terrain masks; no '
+                         'occupancy snapshot; no per-monster search state',
+              removed_script_lines=patch['removed_lines'],
               mobile_gameplay_verified=False
           )
 
-          put(s / 'inventory/verification-v77.json', report)
-          put(w / 'diagnostics/verification-v77.json', report)
+          put(s / 'inventory/verification-v78.json', report)
+          put(w / 'diagnostics/verification-v78.json', report)
 
-          dst = s / 'tools/v77-blocker'
+          dst = s / 'tools/v78-nav'
           dst.mkdir()
 
-          for n in ('patch77.rb', 'sl-render.js', 'finish.py'):
+          for n in ('nav78.rb', 'patch78.rb', 'finish.py'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
               f.write(
-                  '\n## V7.7 front_blocker fix, log copy\n'
-                  'front_blocker picked the nearest blocking companion with min_by '
-                  'over [distance,id] arrays; the game mruby cannot compare arrays, '
-                  'so two or more blockers raised NoMethodError every frame until the '
-                  'engine failed. The pick now compares distance, then id, as numbers. '
-                  'The open log has a copy button.\n'
+                  '\n## V7.8 navigation rebuilt\n'
+                  'SL534 and its later layers (shortest-prefix reuse, direct routes, '
+                  'search jobs, monster queue, four-frame occupancy snapshot) are '
+                  'replaced by SLNav. Each chased character owns one distance field '
+                  'over the terrain, rebuilt only when it changes tile; monsters and '
+                  'companions step down it with the native step check. No search '
+                  'state is kept per monster.\n'
               )
 
           print('PASS organized source synchronized; changed slots', slots)
-          SL77_FINISH
+          SL78_FINISH
 
-          python3 "$w/finish.py" "$w" \
+          python3 "$w/finish.py" "$w" "${{ steps.base.outputs.run }}" \
             | tee "$w/diagnostics/sync.txt"
 
       - name: Verify all scripts and resource loaders
@@ -673,14 +1449,19 @@ jobs:
 
           raise 'measurement block present' if texts.any?{|x|x.include?('module SLPerf')}
 
-          fixed=texts.each_index.select{|i|texts[i].include?(
-            "      best=[id,a,k] if best.nil? || k<best[2] || (k==best[2] && id<best[0])\n"
-          )}
-          raise "front_blocker fix slots #{fixed.inspect}" unless fixed.size==1
-          raise 'front_blocker array min_by left' if
-            texts.any?{|x|x=~/blockers\.min_by\{\s*\|id,a\|\s*\[dist/}
+          nav=texts.each_index.select{|i|texts[i].include?("\nmodule SLNav\n")}
+          raise "SLNav slots #{nav.inspect}" unless nav==[25]
+          raise 'SLNav field division' unless texts[25].include?("        ly=i.div(s)\n")
+          texts.each_with_index do |x,i|
+            raise "SL534 left in #{i}" if x.include?('SL534')
+            raise "sl534 left in #{i}" if x.include?('sl534_')
+            raise "World left in #{i}" if x.include?('::World')
+          end
+          raise 'old companion search left' if texts[25].include?('queue=[[@x,@y,nil]]')
+          raise 'array min_by in SLNav' if
+            texts[25][/module SLNav.*?\nend\n/m]=~/min_by|max_by/
 
-          puts 'PASS runtime structure'
+          puts 'PASS runtime structure and SLNav'
           puts 'PASS all 137 Ruby scripts'
           RUBY_EOF
 
@@ -697,13 +1478,11 @@ jobs:
           w=Path(sys.argv[1])
 
           t=(w/'site/knight/index.html').read_text(encoding='utf-8')
-          r=(w/'sl-render.js').read_text(encoding='utf-8')
 
-          assert 'V7.6' not in t
-          assert t.count('V7.7')==5
-          assert t.count("var VERSION='V7.7';")==1
+          assert 'V7.7' not in t
+          assert t.count('V7.8')==5
+          assert t.count("var VERSION='V7.8';")==1
           assert t.count('<script id="sl-log-v76">')==1
-          assert t.count(r+'  function err(t){')==1
           assert t.count("cb.textContent='복사';")==1
           assert t.count('if(/^SL(?!(?:AUDIO|HOT|SKILL)[|\\s])[0-9A-Z_]+/.test(t))slLogLine(t);')==1
           assert t.count('window.viewportBox=function(){')==1
@@ -711,9 +1490,9 @@ jobs:
 
           l=(w/'site/knight/js/sl-assets-v229r115.js').read_text(encoding='utf-8')
 
-          assert l.count("var version='V7.7';")==1
+          assert l.count("var version='V7.8';")==1
 
-          print('PASS log copy, page and loader version V7.7')
+          print('PASS page and loader version V7.8')
           PYTHON_EOF
 
           python3 - "$w" <<'PYTHON_EOF'
