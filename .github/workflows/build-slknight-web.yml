@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.12 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.13 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Find the V7.11 run
+      - name: Find the V7.12 run
         id: base
         shell: bash
         env:
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
 
           ids=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=2d558816474b7395535f4d99eed60cd714bcc7f9&status=success&per_page=100" \
+            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=637e401ec008b05a69ef4f556f0f6c125bb2f127&status=success&per_page=100" \
             --jq '.workflow_runs[].id')
 
           echo "$ids"
@@ -42,7 +42,7 @@ jobs:
 
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
-          echo "PASS V7.11 run $run"
+          echo "PASS V7.12 run $run"
 
       - uses: actions/download-artifact@v4
         with:
@@ -62,7 +62,7 @@ jobs:
           path: /tmp/sl71/baseline
 
 
-      - name: Prepare exact V7.11 baseline
+      - name: Prepare exact V7.12 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -179,25 +179,28 @@ jobs:
               'tools/v710-chunklog/finish.py',
               'inventory/verification-v711.json',
               'tools/v711-share/share711.rb',
-              'tools/v711-share/finish.py'
+              'tools/v711-share/finish.py',
+              'inventory/verification-v712.json',
+              'tools/v712-gc/patch712.rb',
+              'tools/v712-gc/finish.py'
           ):
               assert (w/'source'/name).is_file(),name
 
-          assert (w/'source/library/history/v711-before-share').is_dir()
-          assert not (w/'source/library/history/v712-before-gc').exists()
-          assert not (w/'source/tools/v712-gc').exists()
+          assert (w/'source/library/history/v712-before-gc').is_dir()
+          assert not (w/'source/library/history/v713-before-refreshlog').exists()
+          assert not (w/'source/tools/v713-refreshlog').exists()
 
           html=(site/'knight/index.html').read_text(encoding='utf-8')
 
-          assert html.count("var VERSION='V7.11';")==1
+          assert html.count("var VERSION='V7.12';")==1
           assert html.count('<script id="sl-log-v76">')==1
 
-          print('PASS exact V7.11 baseline')
+          print('PASS exact V7.12 baseline')
           print('PASS all 137 archived scripts')
           PYTHON_EOF
 
 
-      - name: Switch GC mode and log the heap
+      - name: Restore GC mode and log full map refreshes
         shell: bash
         env:
           BASE_RUN: ${{ steps.base.outputs.run }}
@@ -206,13 +209,14 @@ jobs:
 
           w=/tmp/sl71
 
-          cat > "$w/patch712.rb" <<'SL712_PATCH'
+          cat > "$w/patch713.rb" <<'SL713_PATCH'
           require 'zlib'
           require 'json'
 
-          # V7.12: garbage collection in small steps every frame instead of long
-          # pauses, one SLGC line saying the mode took effect, and SLHEAP lines
-          # (what the live heap is made of) at map ready and when the menu opens.
+          # V7.13: GC back to the default (generational) mode, the V7.12 SLGC and
+          # SLHEAP code removed, and one SLREFRESH line each time the whole map is
+          # refreshed: its time, the time spent refreshing events, the rest, and
+          # where the first full refresh request came from.
 
           path=ARGV.fetch(0)
           out=ARGV.fetch(1)
@@ -240,18 +244,25 @@ jobs:
             texts[i]=raw[i].gsub("\r\n","\n")
           end
 
-          # V7.11 state this build keeps.
+          # Removes text V7.12 inserted, with the line endings it was inserted with.
+          def drop(raw,texts,i,a)
+            raise "remove #{i} #{texts[i].scan(a).size}" unless texts[i].scan(a).size==1
+            eol=["\n","\r\n"].find{|e|raw[i].scan(a.gsub("\n",e)).size==1}
+            raise "remove ending #{i}" unless eol
+            raw[i]=raw[i].sub(a.gsub("\n",eol),'')
+            texts[i]=raw[i].gsub("\r\n","\n")
+          end
+
+          # V7.12 state.
 
           raise unless texts.select{|t|t.include?("\nmodule SLNav\n")}.size==1
           raise unless texts[21].include?("    puts('SL71CHUNK|'")
-          raise if texts.any?{|t|t.include?('SLGC') || t.include?('SLHEAP') || t.include?('generational_mode')}
+          raise unless texts.select{|t|t.include?('GC.generational_mode=false')}.size==1
+          raise if texts.any?{|t|t.include?('SLREFRESH') || t.include?('sl713')}
 
-          # Slot 136: heap log method, menu hook, GC mode before the title scene.
+          # Undo V7.12 in slots 136 and 78.
 
-          a="$prev_scene=nil\n"
-          raise unless texts[136].start_with?(a)
-
-          edit(raw,texts,136,a,'',
+          drop(raw,texts,136,
             "# V7.12: what the live heap is made of. Called only at map ready and\n"+
             "# when the menu opens; each call pauses once while it counts.\n"+
             "def sl_heap_log(tag)\n"+
@@ -271,11 +282,9 @@ jobs:
             "end\n"
           )
 
-          a="        puts('SLFRAME|'+name);$sl_last_scene_name=name\n"
-          edit(raw,texts,136,a,'',"        sl_heap_log('menu') if name=='Scene_Menu'\n")
+          drop(raw,texts,136,"        sl_heap_log('menu') if name=='Scene_Menu'\n")
 
-          a="begin\n  Graphics.frame_rate = 50\n"
-          edit(raw,texts,136,a,
+          drop(raw,texts,136,
             "# V7.12: collect garbage a little every frame instead of in long pauses.\n"+
             "begin\n"+
             "  GC.generational_mode=false\n"+
@@ -283,13 +292,44 @@ jobs:
             "  puts('SLGC|'+(GC.generational_mode ? 'generational' : 'incremental')+'|step '+GC.step_ratio.to_s)\n"+
             "rescue Exception=>e\n"+
             "  puts('SLGC|error '+e.class.to_s+' '+e.message.to_s)\n"+
-            "end\n",''
+            "end\n"
           )
 
-          # Slot 78: heap log right after the map ready line.
+          drop(raw,texts,78,"        sl_heap_log('map'+@sl523_presented_map.to_s)\n")
 
-          a="        puts(\"SL523|MAP_READY|\"+@sl523_presented_map.to_s)\n"
-          edit(raw,texts,78,a,'',"        sl_heap_log('map'+@sl523_presented_map.to_s)\n")
+          raise 'V7.12 code left' if texts.any?{|t|
+            t.include?('SLGC') || t.include?('SLHEAP') || t.include?('sl_heap_log') ||
+            t.include?('generational_mode') || t.include?('step_ratio') || t.include?('ObjectSpace')
+          }
+
+          # Slot 21: SLREFRESH on every full map refresh.
+
+          edit(raw,texts,21,"  def refresh(request=true)\n",
+            "  # V7.13 measurement: where the first full refresh request since the last\n"+
+            "  # refresh came from. Read only when the request is made.\n"+
+            "  def need_refresh=(v)\n"+
+            "    @sl713_cause=(caller(1,1)[0].to_s rescue '?') if v==true && @sl713_cause.nil?\n"+
+            "    @need_refresh=v\n"+
+            "  end\n",
+            ''
+          )
+
+          edit(raw,texts,21,"      @need_refresh=false\n      return\n    end\n",'',
+            "    sl713_t=Time.now\n"
+          )
+
+          edit(raw,texts,21,"      @events.each_value do |event|\n        event.refresh\n      end\n",'',
+            "      sl713_t1=Time.now\n"
+          )
+
+          edit(raw,texts,21,"    @need_refresh = false\n    SL71Sense.refresh_targets if @map_id==47\n",'',
+            "    sl713_t2=Time.now\n"+
+            "    puts('SLREFRESH|full|'+((sl713_t2-sl713_t)*1000).to_i.to_s+'ms|events '+\n"+
+            "      (sl713_t1 ? ((sl713_t1-sl713_t)*1000).to_i.to_s+'ms' : '-')+'|rest '+\n"+
+            "      (sl713_t1 ? ((sl713_t2-sl713_t1)*1000).to_i.to_s+'ms' : '-')+'|ev '+\n"+
+            "      @events.size.to_s+'|'+(@sl713_cause || 'setup').to_s)\n"+
+            "    @sl713_cause=nil\n"
+          )
 
           changed=[]
 
@@ -300,7 +340,7 @@ jobs:
             rows[i][2]=Zlib::Deflate.deflate(raw[i].b)
           end
 
-          raise "Unexpected modified slots #{changed}" unless changed==[78,136]
+          raise "Unexpected modified slots #{changed}" unless changed==[21,78,136]
 
           File.binwrite(path,Marshal.dump(rows))
 
@@ -314,15 +354,15 @@ jobs:
 
           File.write(out,JSON.generate(slots:changed))
 
-          puts 'PASS incremental GC, SLGC line and SLHEAP log in slots 78 and 136'
-          SL712_PATCH
+          puts 'PASS GC default restored, SLGC and SLHEAP removed, SLREFRESH in slot 21'
+          SL713_PATCH
 
-          ruby "$w/patch712.rb" \
+          ruby "$w/patch713.rb" \
             "$w/site/knight/gameasync/Data/Scripts.rxdata" \
-            "$w/patch712.json" \
+            "$w/patch713.json" \
             | tee "$w/diagnostics/patch.txt"
 
-          cat > "$w/finish.py" <<'SL712_FINISH'
+          cat > "$w/finish.py" <<'SL713_FINISH'
           from pathlib import Path
           import hashlib
           import json
@@ -371,7 +411,7 @@ jobs:
 
           old = get(s / 'inventory/runtime-v71.json')
 
-          assert get(w / 'patch712.json')['slots'] == [78, 136]
+          assert get(w / 'patch713.json')['slots'] == [21, 78, 136]
 
 
           d = site / 'knight/gameasync/Data'
@@ -399,18 +439,18 @@ jobs:
 
           t = text(loader)
 
-          assert t.count("var version='V7.11';") == 1
+          assert t.count("var version='V7.12';") == 1
 
-          t = t.replace("var version='V7.11';", "var version='V7.12';")
+          t = t.replace("var version='V7.12';", "var version='V7.13';")
 
           write(loader, t)
 
           t = text(html)
 
-          assert t.count('V7.11') == 5
-          assert t.count("var VERSION='V7.11';") == 1
+          assert t.count('V7.12') == 5
+          assert t.count("var VERSION='V7.12';") == 1
 
-          t = t.replace('V7.11', 'V7.12')
+          t = t.replace('V7.12', 'V7.13')
 
           rel = dpad.relative_to(site).as_posix()
           assert t.count('&h=' + old[rel][:16]) == 1, rel
@@ -458,11 +498,11 @@ jobs:
 
           slots = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
 
-          assert slots == [78, 136], slots
+          assert slots == [21, 78, 136], slots
 
           assert get(s / 'data/manifest.json') == get(r / 'data/manifest.json')
 
-          hist = s / 'library/history/v712-before-gc'
+          hist = s / 'library/history/v713-before-refreshlog'
           hist.mkdir()
 
           shutil.copyfile(
@@ -470,7 +510,7 @@ jobs:
               hist / 'function-index.json'
           )
 
-          put(hist / 'runtime-v711.json', old)
+          put(hist / 'runtime-v712.json', old)
 
           funcs = {}
 
@@ -495,36 +535,36 @@ jobs:
           put(s / 'inventory/runtime-v71.json', new)
 
           report = dict(
-              version='V7.12',
+              version='V7.13',
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
               changed_script_slots=slots,
-              gc='incremental mode, step_ratio 100, set once before the title scene',
-              log='SLGC line once at start; SLHEAP lines at map ready and when the '
-                  'menu opens (object counts by type and top classes)',
+              gc='default generational mode again; V7.12 SLGC and SLHEAP code removed '
+                 '(slots 78 and 136 back to their V7.11 text)',
+              log='SLREFRESH line on each full map refresh: total, event refresh and '
+                  'rest in ms, event count, and the caller of the first full request',
               mobile_gameplay_verified=False
           )
 
-          put(s / 'inventory/verification-v712.json', report)
-          put(w / 'diagnostics/verification-v712.json', report)
+          put(s / 'inventory/verification-v713.json', report)
+          put(w / 'diagnostics/verification-v713.json', report)
 
-          dst = s / 'tools/v712-gc'
+          dst = s / 'tools/v713-refreshlog'
           dst.mkdir()
 
-          for n in ('patch712.rb', 'finish.py'):
+          for n in ('patch713.rb', 'finish.py'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
               f.write(
-                  '\n## V7.12 incremental GC and heap log\n'
-                  'Slot 136 switches mruby GC to incremental mode (step_ratio 100) once '
-                  'before the title scene and prints SLGC. SLHEAP lines (object counts '
-                  'by type, top classes) print at map ready (slot 78) and when '
-                  'Scene_Menu opens (slot 136).\n'
+                  '\n## V7.13 map refresh log\n'
+                  'GC is back to the default mode and the V7.12 heap log is gone. '
+                  'Each full Game_Map refresh prints SLREFRESH with its time, the '
+                  'event refresh time, the rest, and where the first request came from.\n'
               )
 
           print('PASS organized source synchronized; changed slots', slots)
-          SL712_FINISH
+          SL713_FINISH
 
           python3 "$w/finish.py" "$w" "$BASE_RUN" \
             | tee "$w/diagnostics/sync.txt"
@@ -611,19 +651,21 @@ jobs:
           raise 'chunk log line' unless texts.select{|x|x.include?("    puts('SL71CHUNK|'")}.size==1 &&
             texts[21].include?("    puts('SL71CHUNK|'")
 
-          raise 'GC mode' unless texts.select{|x|x.include?('GC.generational_mode=false')}.size==1 &&
-            texts[136].include?("begin\n  GC.generational_mode=false\n  GC.step_ratio=100\n")
-          raise 'GC after title' unless
-            texts[136].index('GC.generational_mode=false')<texts[136].index('$scene = Scene_Title.new')
-          raise 'heap log method' unless texts.select{|x|x.include?('def sl_heap_log(tag)')}.size==1 &&
-            texts[136].include?('def sl_heap_log(tag)')
-          raise 'menu heap log' unless
-            texts[136].include?("        sl_heap_log('menu') if name=='Scene_Menu'\n")
-          raise 'map heap log' unless
-            texts[78].include?("        sl_heap_log('map'+@sl523_presented_map.to_s)\n")
-          raise 'heap log calls' unless texts.join.scan('sl_heap_log(').size==3
+          raise 'V7.12 GC or heap code left' if texts.any?{|x|
+            x.include?('generational_mode') || x.include?('step_ratio') ||
+            x.include?('SLGC') || x.include?('SLHEAP') ||
+            x.include?('sl_heap_log') || x.include?('ObjectSpace')
+          }
+          raise 'refresh request hook' unless texts.select{|x|x.include?('def need_refresh=(v)')}.size==1 &&
+            texts[21].include?("  def need_refresh=(v)\n    @sl713_cause=")
+          raise 'refresh log' unless texts.select{|x|x.include?("puts('SLREFRESH|full|'")}.size==1 &&
+            texts[21].include?("    sl713_t=Time.now\n") &&
+            texts[21].include?("      sl713_t1=Time.now\n") &&
+            texts[21].include?("    @sl713_cause=nil\n")
+          raise 'refresh hook order' unless
+            texts[21].index('attr_accessor :need_refresh')<texts[21].index('def need_refresh=(v)')
 
-          puts 'PASS incremental GC and heap log'
+          puts 'PASS GC default and SLREFRESH log'
 
           puts 'PASS runtime structure and SLNav'
           puts 'PASS all 137 Ruby scripts'
@@ -663,9 +705,9 @@ jobs:
 
           t=(w/'site/knight/index.html').read_text(encoding='utf-8')
 
-          assert 'V7.11' not in t
-          assert t.count('V7.12')==5
-          assert t.count("var VERSION='V7.12';")==1
+          assert 'V7.12' not in t
+          assert t.count('V7.13')==5
+          assert t.count("var VERSION='V7.13';")==1
           assert t.count("recent.push([performance.now(),name+(n>1?'#'+n:'')]);")==1
           assert t.count("if(o.length)t+='|open '")==1
           assert t.count('<script id="sl-log-v76">')==1
@@ -676,9 +718,9 @@ jobs:
 
           l=(w/'site/knight/js/sl-assets-v229r115.js').read_text(encoding='utf-8')
 
-          assert l.count("var version='V7.12';")==1
+          assert l.count("var version='V7.13';")==1
 
-          print('PASS page and loader version V7.12')
+          print('PASS page and loader version V7.13')
           PYTHON_EOF
 
           python3 - "$w" <<'PYTHON_EOF'
