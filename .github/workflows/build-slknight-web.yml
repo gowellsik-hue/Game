@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.11 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.12 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Find the V7.10 run
+      - name: Find the V7.11 run
         id: base
         shell: bash
         env:
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
 
           ids=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=a9995502a13854139dcae44e8c9fe86de9e4bccc&status=success&per_page=100" \
+            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=2d558816474b7395535f4d99eed60cd714bcc7f9&status=success&per_page=100" \
             --jq '.workflow_runs[].id')
 
           echo "$ids"
@@ -42,7 +42,7 @@ jobs:
 
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
-          echo "PASS V7.10 run $run"
+          echo "PASS V7.11 run $run"
 
       - uses: actions/download-artifact@v4
         with:
@@ -62,7 +62,7 @@ jobs:
           path: /tmp/sl71/baseline
 
 
-      - name: Prepare exact V7.10 baseline
+      - name: Prepare exact V7.11 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -122,16 +122,20 @@ jobs:
           pins={
               pre+'MonsterStats.rxdata':
                   '21ec709a5230da389911b400bf779db7670dcac11684411cea3e34eb450afe0f',
-              pre+'Map047.rxdata':
-                  '519266d62966fa072b27778110b516aa52bdb94e7a3d756a32f86faf9646bc25',
-              pre+'CommonEvents.rxdata':
-                  '2aa4ba97842abdb56ea39da4f468b15ca5d3fc9737957af6269c9f38d33cd548',
               'knight/js/dpad.js':
                   '3029803c94ec8e66a3e78dffac7e34a9cc1c9b8842db1d5028156910f201924e'
           }
 
           for name,value in pins.items():
               assert actual[name]==value,name
+
+          shared=json.loads(
+              (w/'source/inventory/verification-v711.json').read_text()
+          )['shared_data']
+
+          for n in ('Map047','CommonEvents'):
+              name=pre+n+'.rxdata'
+              assert actual[name]==shared[name.split('/')[-1]]['sha256'],name
 
           manifest=json.loads(
               (w/'source/ruby/manifest.json').read_text()
@@ -172,25 +176,28 @@ jobs:
               'inventory/verification-v79.json',
               'tools/v79-drops/finish.py',
               'inventory/verification-v710.json',
-              'tools/v710-chunklog/finish.py'
+              'tools/v710-chunklog/finish.py',
+              'inventory/verification-v711.json',
+              'tools/v711-share/share711.rb',
+              'tools/v711-share/finish.py'
           ):
               assert (w/'source'/name).is_file(),name
 
-          assert (w/'source/library/history/v710-before-chunklog').is_dir()
-          assert not (w/'source/library/history/v711-before-share').exists()
-          assert not (w/'source/tools/v711-share').exists()
+          assert (w/'source/library/history/v711-before-share').is_dir()
+          assert not (w/'source/library/history/v712-before-gc').exists()
+          assert not (w/'source/tools/v712-gc').exists()
 
           html=(site/'knight/index.html').read_text(encoding='utf-8')
 
-          assert html.count("var VERSION='V7.10';")==1
+          assert html.count("var VERSION='V7.11';")==1
           assert html.count('<script id="sl-log-v76">')==1
 
-          print('PASS exact V7.10 baseline')
+          print('PASS exact V7.11 baseline')
           print('PASS all 137 archived scripts')
           PYTHON_EOF
 
 
-      - name: Share identical event data
+      - name: Switch GC mode and log the heap
         shell: bash
         env:
           BASE_RUN: ${{ steps.base.outputs.run }}
@@ -198,197 +205,124 @@ jobs:
           set -euo pipefail
 
           w=/tmp/sl71
-          d="$w/site/knight/gameasync/Data"
-          pre=MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO
 
-          cat > "$w/share711.rb" <<'SL711_SHARE'
-          require 'digest'
+          cat > "$w/patch712.rb" <<'SL712_PATCH'
+          require 'zlib'
           require 'json'
 
-          # V7.11: identical event command data in Map047 and CommonEvents is
-          # stored once and shared. Every event keeps its own pages and its own
-          # list; only the commands, strings, routes and graphics inside them are
-          # shared. Nothing the game reads changes.
+          # V7.12: garbage collection in small steps every frame instead of long
+          # pauses, one SLGC line saying the mode took effect, and SLHEAP lines
+          # (what the live heap is made of) at map ready and when the menu opens.
 
-          module RPG
-            %w[
-              Map Event EventCommand MoveRoute
-              MoveCommand AudioFile CommonEvent Troop
-            ].each{|n|const_set(n,Class.new)}
+          path=ARGV.fetch(0)
+          out=ARGV.fetch(1)
 
-            Event.const_set(:Page,Class.new)
-            Event::Page.const_set(:Condition,Class.new)
-            Event::Page.const_set(:Graphic,Class.new)
+          rows=Marshal.load(File.binread(path))
+
+          raise unless rows.size==137
+
+          raw=rows.map do |r|
+            Zlib.inflate(r[2]).force_encoding('UTF-8')
           end
 
-          %w[Table Tone Color].each do |n|
-            Object.const_set(n,Class.new do
-              def self._load(raw)
-                o=allocate
-                o.instance_variable_set(:@raw,raw)
-                o
-              end
+          texts=raw.map{|t|t.gsub("\r\n","\n")}
+          before=texts.map(&:dup)
 
-              def _dump(depth)
-                @raw
-              end
-            end)
+          # Edits go into the stored text with the line endings found at the
+          # anchor, so untouched lines keep their bytes.
+          def edit(raw,texts,i,a,before_text,after_text)
+            raise "anchor #{i} #{texts[i].scan(a).size}" unless texts[i].scan(a).size==1
+            raise "anchor elsewhere #{a}" unless texts.select{|t|t.include?(a)}.size==1
+            eol=["\n","\r\n"].find{|e|raw[i].scan(a.gsub("\n",e)).size==1}
+            raise "anchor ending #{i}" unless eol
+            ra=a.gsub("\n",eol)
+            raw[i]=raw[i].sub(ra){before_text.gsub("\n",eol)+ra+after_text.gsub("\n",eol)}
+            texts[i]=raw[i].gsub("\r\n","\n")
           end
 
-          def plain?(x)
-            x.nil? || x==true || x==false ||
-              x.is_a?(Integer) || x.is_a?(Float) || x.is_a?(Symbol)
+          # V7.11 state this build keeps.
+
+          raise unless texts.select{|t|t.include?("\nmodule SLNav\n")}.size==1
+          raise unless texts[21].include?("    puts('SL71CHUNK|'")
+          raise if texts.any?{|t|t.include?('SLGC') || t.include?('SLHEAP') || t.include?('generational_mode')}
+
+          # Slot 136: heap log method, menu hook, GC mode before the title scene.
+
+          a="$prev_scene=nil\n"
+          raise unless texts[136].start_with?(a)
+
+          edit(raw,texts,136,a,'',
+            "# V7.12: what the live heap is made of. Called only at map ready and\n"+
+            "# when the menu opens; each call pauses once while it counts.\n"+
+            "def sl_heap_log(tag)\n"+
+            "  t=Time.now\n"+
+            "  c=ObjectSpace.count_objects\n"+
+            "  by=Hash.new(0)\n"+
+            "  ObjectSpace.each_object{|o|by[o.class]+=1}\n"+
+            "  top=by.to_a.sort{|x,y|y[1]<=>x[1]}[0,12].map{|k,v|k.to_s+':'+v.to_s}.join(',')\n"+
+            "  puts('SLHEAP|'+tag+'|total '+c[:TOTAL].to_i.to_s+'|free '+c[:FREE].to_i.to_s+\n"+
+            "    '|str '+c[:T_STRING].to_i.to_s+'|ary '+c[:T_ARRAY].to_i.to_s+\n"+
+            "    '|obj '+c[:T_OBJECT].to_i.to_s+'|hash '+c[:T_HASH].to_i.to_s+\n"+
+            "    '|proc '+c[:T_PROC].to_i.to_s+'|env '+c[:T_ENV].to_i.to_s+\n"+
+            "    '|data '+c[:T_DATA].to_i.to_s+'|'+((Time.now-t)*1000).to_i.to_s+'ms')\n"+
+            "  puts('SLHEAP|'+tag+'|top '+top)\n"+
+            "rescue Exception=>e\n"+
+            "  puts('SLHEAP|'+tag+'|error '+e.class.to_s+' '+e.message.to_s)\n"+
+            "end\n"
+          )
+
+          a="        puts('SLFRAME|'+name);$sl_last_scene_name=name\n"
+          edit(raw,texts,136,a,'',"        sl_heap_log('menu') if name=='Scene_Menu'\n")
+
+          a="begin\n  Graphics.frame_rate = 50\n"
+          edit(raw,texts,136,a,
+            "# V7.12: collect garbage a little every frame instead of in long pauses.\n"+
+            "begin\n"+
+            "  GC.generational_mode=false\n"+
+            "  GC.step_ratio=100\n"+
+            "  puts('SLGC|'+(GC.generational_mode ? 'generational' : 'incremental')+'|step '+GC.step_ratio.to_s)\n"+
+            "rescue Exception=>e\n"+
+            "  puts('SLGC|error '+e.class.to_s+' '+e.message.to_s)\n"+
+            "end\n",''
+          )
+
+          # Slot 78: heap log right after the map ready line.
+
+          a="        puts(\"SL523|MAP_READY|\"+@sl523_presented_map.to_s)\n"
+          edit(raw,texts,78,a,'',"        sl_heap_log('map'+@sl523_presented_map.to_s)\n")
+
+          changed=[]
+
+          texts.each_with_index do |text,i|
+            RubyVM::InstructionSequence.compile(text,"slot#{i}")
+            next if text==before[i]
+            changed<<i
+            rows[i][2]=Zlib::Deflate.deflate(raw[i].b)
           end
 
-          def key(x)
-            plain?(x) ? [x.class.name,x] : [:o,x.object_id]
+          raise "Unexpected modified slots #{changed}" unless changed==[78,136]
+
+          File.binwrite(path,Marshal.dump(rows))
+
+          check=Marshal.load(File.binread(path))
+
+          check.each_with_index do |r,i|
+            raise unless r[0]==rows[i][0] && r[1]==rows[i][1]
+            x=Zlib.inflate(r[2]).force_encoding('UTF-8').gsub("\r\n","\n")
+            raise "slot #{i} round trip" unless x==texts[i]
           end
 
-          class Share
-            def initialize
-              @pool={}
-            end
+          File.write(out,JSON.generate(slots:changed))
 
-            def canon(o)
-              return o if plain?(o)
-              case o
-              when String
-                raise 'string with ivars' unless o.instance_variables.empty?
-                @pool[[:s,o.encoding.name,o.b]]||=o
-              when Array
-                o.map!{|x|canon(x)}
-                @pool[[:a]+o.map{|x|key(x)}]||=o
-              when Hash
-                raise 'hash inside event data'
-              when Table,Tone,Color
-                o
-              else
-                o.instance_variables.each do |v|
-                  o.instance_variable_set(v,canon(o.instance_variable_get(v)))
-                end
-                @pool[[o.class.name]+o.instance_variables.map{|v|[v,key(o.instance_variable_get(v))]}]||=o
-              end
-            end
+          puts 'PASS incremental GC, SLGC line and SLHEAP log in slots 78 and 136'
+          SL712_PATCH
 
-            # The object itself stays unique; what it holds is shared.
-            def inside(o)
-              if o.is_a?(Array)
-                o.map!{|x|canon(x)}
-              else
-                o.instance_variables.each do |v|
-                  o.instance_variable_set(v,canon(o.instance_variable_get(v)))
-                end
-              end
-            end
-          end
+          ruby "$w/patch712.rb" \
+            "$w/site/knight/gameasync/Data/Scripts.rxdata" \
+            "$w/patch712.json" \
+            | tee "$w/diagnostics/patch.txt"
 
-          # Tree digest: every reference is walked, so shared and copied data
-          # give the same digest only when every value at every place is equal.
-          def tree(o,d)
-            case o
-            when nil,true,false then d<<o.inspect<<"\n"
-            when Integer,Float,Symbol then d<<o.class.name<<' '<<o.inspect<<"\n"
-            when String then d<<'S '<<o.encoding.name<<' '<<o.bytesize.to_s<<' '<<o.b<<"\n"
-            when Array
-              d<<'A '<<o.size.to_s<<"\n"
-              o.each{|x|tree(x,d)}
-            when Hash
-              d<<'H '<<o.size.to_s<<"\n"
-              o.each{|k,v|tree(k,d);tree(v,d)}
-            else
-              d<<'O '<<o.class.name<<' '<<o.instance_variables.size.to_s<<"\n"
-              o.instance_variables.each{|v|d<<v.to_s<<"\n";tree(o.instance_variable_get(v),d)}
-            end
-          end
-
-          def digest(o)
-            d=Digest::SHA256.new
-            tree(o,d)
-            d.hexdigest
-          end
-
-          def objects(o)
-            seen={}.compare_by_identity
-            st=[o]
-            until st.empty?
-              x=st.pop
-              next if plain?(x) || seen[x]
-              seen[x]=true
-              case x
-              when Array then st.concat(x)
-              when Hash then x.each{|k,v|st<<k<<v}
-              when String
-              else x.instance_variables.each{|v|st<<x.instance_variable_get(v)}
-              end
-            end
-            seen.size
-          end
-
-          def pages_of(m)
-            m.instance_variable_get(:@events).values.map{|e|e.instance_variable_get(:@pages)}
-          end
-
-          def lists_of(c)
-            c.compact.map{|e|e.instance_variable_get(:@list)}
-          end
-
-          report={}
-
-          ARGV.each do |path|
-            raw=File.binread(path)
-            obj=Marshal.load(raw)
-            before=digest(obj)
-            count=objects(obj)
-            s=Share.new
-
-            if obj.is_a?(RPG::Map)
-              kind='map'
-              pages_of(obj).each{|ps|ps.each{|pg|s.inside(pg)}}
-              tops=pages_of(obj).flat_map{|ps|[ps]+ps}
-            elsif obj.is_a?(Array) && obj.compact.all?{|e|e.is_a?(RPG::CommonEvent)}
-              kind='common'
-              lists_of(obj).each{|l|s.inside(l)}
-              tops=lists_of(obj)
-            else
-              raise "unexpected data #{path}"
-            end
-
-            raise 'shared page or list' unless
-              tops.map(&:object_id).uniq.size==tops.size
-
-            out=Marshal.dump(obj)
-            back=Marshal.load(out)
-
-            raise "content changed #{path}" unless digest(back)==before
-            raise "round trip #{path}" unless Marshal.dump(back)==out
-
-            shared=objects(back)
-            raise "too little shared #{path}" unless shared*2<count
-
-            File.binwrite(path,out)
-
-            report[File.basename(path)]={
-              'kind'=>kind,
-              'objects_before'=>count,
-              'objects_after'=>shared,
-              'bytes_before'=>raw.bytesize,
-              'bytes_after'=>out.bytesize,
-              'content_sha256'=>before,
-              'sha256'=>Digest::SHA256.hexdigest(out)
-            }
-
-            puts "PASS #{File.basename(path)} objects #{count} -> #{shared}, bytes #{raw.bytesize} -> #{out.bytesize}, content unchanged"
-          end
-
-          File.write(ENV.fetch('SL711_REPORT'),JSON.pretty_generate(report))
-          SL711_SHARE
-
-          SL711_REPORT="$w/share711.json" ruby "$w/share711.rb" \
-            "$d/${pre}Map047.rxdata" \
-            "$d/${pre}CommonEvents.rxdata" \
-            | tee "$w/diagnostics/share.txt"
-
-          cat > "$w/finish.py" <<'SL711_FINISH'
+          cat > "$w/finish.py" <<'SL712_FINISH'
           from pathlib import Path
           import hashlib
           import json
@@ -436,33 +370,28 @@ jobs:
 
 
           old = get(s / 'inventory/runtime-v71.json')
-          shared = get(w / 'share711.json')
 
-          pre = 'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-          names = [pre + 'Map047.rxdata', pre + 'CommonEvents.rxdata']
+          assert get(w / 'patch712.json')['slots'] == [78, 136]
 
-          assert sorted(shared) == sorted(names)
 
           d = site / 'knight/gameasync/Data'
+          scripts = d / 'Scripts.rxdata'
           mapping = site / 'knight/gameasync/mapping.js'
           loader = site / 'knight/js/sl-assets-v229r115.js'
           html = site / 'knight/index.html'
           dpad = site / 'knight/js/dpad.js'
 
-          for n in names:
-              assert h(d / n) == shared[n]['sha256'], n
-
-          # Cache keys of the two changed data files.
+          # Cache key of the changed Scripts.rxdata.
 
           t = text(mapping)
 
-          for n in names:
-              t, count = re.subn(
-                  r'("Data/' + re.escape(n) + r'\?h=)[0-9a-f]{32}(")',
-                  lambda x: x[1] + hashlib.md5((d / n).read_bytes()).hexdigest() + x[2],
-                  t
-              )
-              assert count == 1, n
+          t, count = re.subn(
+              r'("Data/Scripts\.rxdata\?h=)[0-9a-f]{32}(")',
+              lambda x: x[1] + hashlib.md5(scripts.read_bytes()).hexdigest() + x[2],
+              t
+          )
+
+          assert count == 1
 
           write(mapping, t)
 
@@ -470,18 +399,18 @@ jobs:
 
           t = text(loader)
 
-          assert t.count("var version='V7.10';") == 1
+          assert t.count("var version='V7.11';") == 1
 
-          t = t.replace("var version='V7.10';", "var version='V7.11';")
+          t = t.replace("var version='V7.11';", "var version='V7.12';")
 
           write(loader, t)
 
           t = text(html)
 
-          assert t.count('V7.10') == 5
-          assert t.count("var VERSION='V7.10';") == 1
+          assert t.count('V7.11') == 5
+          assert t.count("var VERSION='V7.11';") == 1
 
-          t = t.replace('V7.10', 'V7.11')
+          t = t.replace('V7.11', 'V7.12')
 
           rel = dpad.relative_to(site).as_posix()
           assert t.count('&h=' + old[rel][:16]) == 1, rel
@@ -500,8 +429,7 @@ jobs:
           assert new.keys() == old.keys()
 
           changed = {
-              'knight/gameasync/Data/' + names[0],
-              'knight/gameasync/Data/' + names[1],
+              'knight/gameasync/Data/Scripts.rxdata',
               'knight/gameasync/mapping.js',
               'knight/js/sl-assets-v229r115.js',
               'knight/index.html'
@@ -509,7 +437,7 @@ jobs:
 
           assert {k for k in old if old[k] != new[k]} == changed
 
-          print('PASS exact 5 changed runtime files')
+          print('PASS exact 4 changed runtime files')
 
           # Organized source.
 
@@ -527,26 +455,38 @@ jobs:
           b = get(r / 'ruby/manifest.json')['scripts']
 
           assert len(a) == len(b) == 137
-          assert a == b
 
-          x = get(s / 'data/manifest.json')
-          y = get(r / 'data/manifest.json')
+          slots = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
 
-          assert [row['name'] for row in x] == [row['name'] for row in y]
+          assert slots == [78, 136], slots
 
-          rows = [row_x['name'] for row_x, row_y in zip(x, y) if row_x != row_y]
+          assert get(s / 'data/manifest.json') == get(r / 'data/manifest.json')
 
-          assert sorted(rows) == sorted(names), rows
-
-          for row in y:
-              if row['name'] in names:
-                  assert row['sha256'] == shared[row['name']]['sha256']
-
-          hist = s / 'library/history/v711-before-share'
+          hist = s / 'library/history/v712-before-gc'
           hist.mkdir()
 
-          put(hist / 'runtime-v710.json', old)
-          put(hist / 'data-manifest-v710.json', x)
+          shutil.copyfile(
+              s / 'library/function-index.json',
+              hist / 'function-index.json'
+          )
+
+          put(hist / 'runtime-v711.json', old)
+
+          funcs = {}
+
+          for z in b:
+              for method in z['methods']:
+                  funcs.setdefault(method['category'], []).append(
+                      dict(
+                          slot=z['slot'],
+                          owner=method['owner'],
+                          name=method['name'],
+                          first_line=method['first_line'],
+                          last_line=method['last_line']
+                      )
+                  )
+
+          put(s / 'library/function-index.json', funcs)
 
           for n in ('ruby', 'data', 'web'):
               shutil.rmtree(s / n)
@@ -555,37 +495,36 @@ jobs:
           put(s / 'inventory/runtime-v71.json', new)
 
           report = dict(
-              version='V7.11',
+              version='V7.12',
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
-              changed_script_slots=[],
-              shared_data=shared,
-              note='Identical commands, strings, routes and graphics inside Map047 '
-                   'events and common events are stored once. Each event keeps its own '
-                   'pages and list; the content of every file is unchanged.',
+              changed_script_slots=slots,
+              gc='incremental mode, step_ratio 100, set once before the title scene',
+              log='SLGC line once at start; SLHEAP lines at map ready and when the '
+                  'menu opens (object counts by type and top classes)',
               mobile_gameplay_verified=False
           )
 
-          put(s / 'inventory/verification-v711.json', report)
-          put(w / 'diagnostics/verification-v711.json', report)
+          put(s / 'inventory/verification-v712.json', report)
+          put(w / 'diagnostics/verification-v712.json', report)
 
-          dst = s / 'tools/v711-share'
+          dst = s / 'tools/v712-gc'
           dst.mkdir()
 
-          for n in ('share711.rb', 'finish.py'):
+          for n in ('patch712.rb', 'finish.py'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
               f.write(
-                  '\n## V7.11 shared event data\n'
-                  'Map047 events and common events store identical commands, strings, '
-                  'routes and graphics once (Marshal object links). Content is unchanged; '
-                  'the live object count the garbage collector walks is much smaller. '
-                  'Editing an embedded script field now edits every event that shares it.\n'
+                  '\n## V7.12 incremental GC and heap log\n'
+                  'Slot 136 switches mruby GC to incremental mode (step_ratio 100) once '
+                  'before the title scene and prints SLGC. SLHEAP lines (object counts '
+                  'by type, top classes) print at map ready (slot 78) and when '
+                  'Scene_Menu opens (slot 136).\n'
               )
 
-          print('PASS organized source synchronized; data records changed', sorted(rows))
-          SL711_FINISH
+          print('PASS organized source synchronized; changed slots', slots)
+          SL712_FINISH
 
           python3 "$w/finish.py" "$w" "$BASE_RUN" \
             | tee "$w/diagnostics/sync.txt"
@@ -672,157 +611,43 @@ jobs:
           raise 'chunk log line' unless texts.select{|x|x.include?("    puts('SL71CHUNK|'")}.size==1 &&
             texts[21].include?("    puts('SL71CHUNK|'")
 
+          raise 'GC mode' unless texts.select{|x|x.include?('GC.generational_mode=false')}.size==1 &&
+            texts[136].include?("begin\n  GC.generational_mode=false\n  GC.step_ratio=100\n")
+          raise 'GC after title' unless
+            texts[136].index('GC.generational_mode=false')<texts[136].index('$scene = Scene_Title.new')
+          raise 'heap log method' unless texts.select{|x|x.include?('def sl_heap_log(tag)')}.size==1 &&
+            texts[136].include?('def sl_heap_log(tag)')
+          raise 'menu heap log' unless
+            texts[136].include?("        sl_heap_log('menu') if name=='Scene_Menu'\n")
+          raise 'map heap log' unless
+            texts[78].include?("        sl_heap_log('map'+@sl523_presented_map.to_s)\n")
+          raise 'heap log calls' unless texts.join.scan('sl_heap_log(').size==3
+
+          puts 'PASS incremental GC and heap log'
+
           puts 'PASS runtime structure and SLNav'
           puts 'PASS all 137 Ruby scripts'
           RUBY_EOF
 
           python3 - "$w" <<'PYTHON_EOF'
           from pathlib import Path
+          import hashlib
+          import json
           import sys
-          import tarfile
 
           w=Path(sys.argv[1])
-          out=w/'original'
-          out.mkdir()
 
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-          want={pre+'Map047.rxdata',pre+'CommonEvents.rxdata'}
+          shared=json.loads(
+              (w/'source/inventory/verification-v711.json').read_text()
+          )['shared_data']
 
-          with tarfile.open(w/'base-pages/artifact.tar') as tar:
-              rows=[
-                  m for m in tar.getmembers()
-                  if m.isfile() and
-                  m.name.lstrip('./')=='knight/gameasync/Data/'+Path(m.name).name and
-                  Path(m.name).name in want
-              ]
-              assert sorted(Path(m.name).name for m in rows)==sorted(want)
-              for m in rows:
-                  (out/Path(m.name).name).write_bytes(tar.extractfile(m).read())
+          d=w/'site/knight/gameasync/Data'
 
-          print('PASS V7.10 Map047 and CommonEvents taken from the baseline')
+          for name,row in shared.items():
+              assert hashlib.sha256((d/name).read_bytes()).hexdigest()==row['sha256'],name
+
+          print('PASS V7.11 shared Map047 and CommonEvents unchanged')
           PYTHON_EOF
-
-          cat > "$w/verify711.rb" <<'SL711_VERIFY'
-          # V7.11 check: the shipped Map047 and CommonEvents hold exactly the
-          # V7.10 content, every place compared, and share most of it.
-
-          module RPG
-            %w[
-              Map Event EventCommand MoveRoute
-              MoveCommand AudioFile CommonEvent Troop
-            ].each{|n|const_set(n,Class.new)}
-            Event.const_set(:Page,Class.new)
-            Event::Page.const_set(:Condition,Class.new)
-            Event::Page.const_set(:Graphic,Class.new)
-          end
-
-          %w[Table Tone Color].each do |n|
-            Object.const_set(n,Class.new do
-              def self._load(raw)
-                o=allocate
-                o.instance_variable_set(:@raw,raw)
-                o
-              end
-            end)
-          end
-
-          def plain?(x)
-            x.nil? || x==true || x==false ||
-              x.is_a?(Integer) || x.is_a?(Float) || x.is_a?(Symbol)
-          end
-
-          def same(a,b)
-            st=[[a,b]]
-            n=0
-            until st.empty?
-              x,y=st.pop
-              n+=1
-              raise "class #{x.class} #{y.class}" unless x.class==y.class
-              if plain?(x)
-                raise "value #{x.inspect} #{y.inspect}" unless x.eql?(y)
-              elsif x.is_a?(String)
-                raise 'string' unless x.encoding==y.encoding && x.b==y.b
-              elsif x.is_a?(Array)
-                raise 'array size' unless x.size==y.size
-                x.each_index{|i|st<<[x[i],y[i]]}
-              elsif x.is_a?(Hash)
-                raise 'hash keys' unless x.keys==y.keys
-                x.each{|k,v|st<<[v,y[k]]}
-              else
-                raise 'fields' unless x.instance_variables==y.instance_variables
-                x.instance_variables.each do |v|
-                  st<<[x.instance_variable_get(v),y.instance_variable_get(v)]
-                end
-              end
-            end
-            n
-          end
-
-          def objects(o)
-            seen={}.compare_by_identity
-            st=[o]
-            until st.empty?
-              x=st.pop
-              next if plain?(x) || seen[x]
-              seen[x]=true
-              case x
-              when Array then st.concat(x)
-              when Hash then x.each{|k,v|st<<k<<v}
-              when String
-              else x.instance_variables.each{|v|st<<x.instance_variable_get(v)}
-              end
-            end
-            seen.size
-          end
-
-          # Text found by walking every place, as the game reads it.
-          def scan(o,words)
-            c=Hash.new(0)
-            st=[o]
-            until st.empty?
-              x=st.pop
-              next if plain?(x)
-              case x
-              when String then words.each{|w|c[w]+=x.b.scan(w.b).size}
-              when Array then st.concat(x)
-              when Hash then x.each{|k,v|st<<k<<v}
-              else x.instance_variables.each{|v|st<<x.instance_variable_get(v)}
-              end
-            end
-            c
-          end
-
-          old_dir,new_dir=ARGV
-          pre='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
-
-          %w[Map047 CommonEvents].each do |n|
-            name=pre+n+'.rxdata'
-            a=Marshal.load(File.binread(File.join(old_dir,name)))
-            b=Marshal.load(File.binread(File.join(new_dir,name)))
-            nodes=same(a,b)
-            x=objects(a)
-            y=objects(b)
-            raise "#{n} not shared" unless y*2<x
-            if n=='Map047'
-              b.instance_variable_get(:@events).each_value do |e|
-                ps=e.instance_variable_get(:@pages)
-                raise 'merged pages' unless ps.map(&:object_id).uniq.size==ps.size
-              end
-            else
-              words=['.each do |kind,id|','rand(1000000)<','if rand(100000)<','+rand(21))']
-              c=scan(b,words)
-              raise "loot #{c}" unless c[words[0]]==0 && c[words[1]]==312 &&
-                c[words[2]]==908 && c[words[3]]==2
-              puts 'PASS loot events: test grant gone, 103 L1J drops'
-            end
-            puts "PASS #{n}: #{nodes} places equal to V7.10, objects #{x} -> #{y}"
-          end
-          SL711_VERIFY
-
-          ruby "$w/verify711.rb" \
-            "$w/original" \
-            "$w/site/knight/gameasync/Data" \
-            | tee "$w/diagnostics/shared-check.txt"
 
           node --check \
             "$w/site/knight/gameasync/mapping.js"
@@ -838,9 +663,9 @@ jobs:
 
           t=(w/'site/knight/index.html').read_text(encoding='utf-8')
 
-          assert 'V7.10' not in t
-          assert t.count('V7.11')==5
-          assert t.count("var VERSION='V7.11';")==1
+          assert 'V7.11' not in t
+          assert t.count('V7.12')==5
+          assert t.count("var VERSION='V7.12';")==1
           assert t.count("recent.push([performance.now(),name+(n>1?'#'+n:'')]);")==1
           assert t.count("if(o.length)t+='|open '")==1
           assert t.count('<script id="sl-log-v76">')==1
@@ -851,9 +676,9 @@ jobs:
 
           l=(w/'site/knight/js/sl-assets-v229r115.js').read_text(encoding='utf-8')
 
-          assert l.count("var version='V7.11';")==1
+          assert l.count("var version='V7.12';")==1
 
-          print('PASS page and loader version V7.11')
+          print('PASS page and loader version V7.12')
           PYTHON_EOF
 
           python3 - "$w" <<'PYTHON_EOF'
