@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.13 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.14 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Find the V7.12 run
+      - name: Find the V7.13 run
         id: base
         shell: bash
         env:
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
 
           ids=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=637e401ec008b05a69ef4f556f0f6c125bb2f127&status=success&per_page=100" \
+            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=0990a3afcd1b82f1e6bca992572cafd57d476081&status=success&per_page=100" \
             --jq '.workflow_runs[].id')
 
           echo "$ids"
@@ -42,7 +42,7 @@ jobs:
 
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
-          echo "PASS V7.12 run $run"
+          echo "PASS V7.13 run $run"
 
       - uses: actions/download-artifact@v4
         with:
@@ -62,7 +62,7 @@ jobs:
           path: /tmp/sl71/baseline
 
 
-      - name: Prepare exact V7.12 baseline
+      - name: Prepare exact V7.13 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -182,25 +182,28 @@ jobs:
               'tools/v711-share/finish.py',
               'inventory/verification-v712.json',
               'tools/v712-gc/patch712.rb',
-              'tools/v712-gc/finish.py'
+              'tools/v712-gc/finish.py',
+              'inventory/verification-v713.json',
+              'tools/v713-refreshlog/patch713.rb',
+              'tools/v713-refreshlog/finish.py'
           ):
               assert (w/'source'/name).is_file(),name
 
-          assert (w/'source/library/history/v712-before-gc').is_dir()
-          assert not (w/'source/library/history/v713-before-refreshlog').exists()
-          assert not (w/'source/tools/v713-refreshlog').exists()
+          assert (w/'source/library/history/v713-before-refreshlog').is_dir()
+          assert not (w/'source/library/history/v714-before-targeted').exists()
+          assert not (w/'source/tools/v714-refresh').exists()
 
           html=(site/'knight/index.html').read_text(encoding='utf-8')
 
-          assert html.count("var VERSION='V7.12';")==1
+          assert html.count("var VERSION='V7.13';")==1
           assert html.count('<script id="sl-log-v76">')==1
 
-          print('PASS exact V7.12 baseline')
+          print('PASS exact V7.13 baseline')
           print('PASS all 137 archived scripts')
           PYTHON_EOF
 
 
-      - name: Restore GC mode and log full map refreshes
+      - name: Targeted refresh and companions on load
         shell: bash
         env:
           BASE_RUN: ${{ steps.base.outputs.run }}
@@ -209,14 +212,20 @@ jobs:
 
           w=/tmp/sl71
 
-          cat > "$w/patch713.rb" <<'SL713_PATCH'
+          cat > "$w/patch714.rb" <<'SL714_PATCH'
           require 'zlib'
           require 'json'
 
-          # V7.13: GC back to the default (generational) mode, the V7.12 SLGC and
-          # SLHEAP code removed, and one SLREFRESH line each time the whole map is
-          # refreshed: its time, the time spent refreshing events, the rest, and
-          # where the first full refresh request came from.
+          # V7.14:
+          # 1. A changed switch or variable refreshes only the events and parallel
+          #    common events that read it, from a table built once per map setup.
+          #    The switch command, the variable command and the move route switch
+          #    commands report what they changed instead of refreshing everything.
+          #    Other full refresh requests are unchanged.
+          # 2. After loading a save, living party companions are placed around the
+          #    player, as after a teleport scroll.
+          # 3. SLREFRESH prints a full refresh only when it takes 15 ms or more,
+          #    and a summary line every 500 frames.
 
           path=ARGV.fetch(0)
           out=ARGV.fetch(1)
@@ -232,103 +241,224 @@ jobs:
           texts=raw.map{|t|t.gsub("\r\n","\n")}
           before=texts.map(&:dup)
 
-          # Edits go into the stored text with the line endings found at the
-          # anchor, so untouched lines keep their bytes.
-          def edit(raw,texts,i,a,before_text,after_text)
+          def find_eol(raw,texts,i,a)
             raise "anchor #{i} #{texts[i].scan(a).size}" unless texts[i].scan(a).size==1
             raise "anchor elsewhere #{a}" unless texts.select{|t|t.include?(a)}.size==1
             eol=["\n","\r\n"].find{|e|raw[i].scan(a.gsub("\n",e)).size==1}
             raise "anchor ending #{i}" unless eol
+            eol
+          end
+
+          # Inserts around an anchor, with the line endings found at the anchor.
+          def edit(raw,texts,i,a,before_text,after_text)
+            eol=find_eol(raw,texts,i,a)
             ra=a.gsub("\n",eol)
             raw[i]=raw[i].sub(ra){before_text.gsub("\n",eol)+ra+after_text.gsub("\n",eol)}
             texts[i]=raw[i].gsub("\r\n","\n")
           end
 
-          # Removes text V7.12 inserted, with the line endings it was inserted with.
-          def drop(raw,texts,i,a)
-            raise "remove #{i} #{texts[i].scan(a).size}" unless texts[i].scan(a).size==1
-            eol=["\n","\r\n"].find{|e|raw[i].scan(a.gsub("\n",e)).size==1}
-            raise "remove ending #{i}" unless eol
-            raw[i]=raw[i].sub(a.gsub("\n",eol),'')
+          # Replaces an anchor, with the line endings found at the anchor.
+          def swap(raw,texts,i,a,b)
+            eol=find_eol(raw,texts,i,a)
+            raw[i]=raw[i].sub(a.gsub("\n",eol)){b.gsub("\n",eol)}
             texts[i]=raw[i].gsub("\r\n","\n")
           end
 
-          # V7.12 state.
+          # V7.13 state.
 
           raise unless texts.select{|t|t.include?("\nmodule SLNav\n")}.size==1
-          raise unless texts[21].include?("    puts('SL71CHUNK|'")
-          raise unless texts.select{|t|t.include?('GC.generational_mode=false')}.size==1
-          raise if texts.any?{|t|t.include?('SLREFRESH') || t.include?('sl713')}
+          raise unless texts.select{|t|t.include?("puts('SLREFRESH|full|'")}.size==1
+          raise if texts.any?{|t|t.include?('generational_mode') || t.include?('SLHEAP')}
+          raise if texts.any?{|t|t.include?('sl714')}
 
-          # Undo V7.12 in slots 136 and 78.
-
-          drop(raw,texts,136,
-            "# V7.12: what the live heap is made of. Called only at map ready and\n"+
-            "# when the menu opens; each call pauses once while it counts.\n"+
-            "def sl_heap_log(tag)\n"+
-            "  t=Time.now\n"+
-            "  c=ObjectSpace.count_objects\n"+
-            "  by=Hash.new(0)\n"+
-            "  ObjectSpace.each_object{|o|by[o.class]+=1}\n"+
-            "  top=by.to_a.sort{|x,y|y[1]<=>x[1]}[0,12].map{|k,v|k.to_s+':'+v.to_s}.join(',')\n"+
-            "  puts('SLHEAP|'+tag+'|total '+c[:TOTAL].to_i.to_s+'|free '+c[:FREE].to_i.to_s+\n"+
-            "    '|str '+c[:T_STRING].to_i.to_s+'|ary '+c[:T_ARRAY].to_i.to_s+\n"+
-            "    '|obj '+c[:T_OBJECT].to_i.to_s+'|hash '+c[:T_HASH].to_i.to_s+\n"+
-            "    '|proc '+c[:T_PROC].to_i.to_s+'|env '+c[:T_ENV].to_i.to_s+\n"+
-            "    '|data '+c[:T_DATA].to_i.to_s+'|'+((Time.now-t)*1000).to_i.to_s+'ms')\n"+
-            "  puts('SLHEAP|'+tag+'|top '+top)\n"+
-            "rescue Exception=>e\n"+
-            "  puts('SLHEAP|'+tag+'|error '+e.class.to_s+' '+e.message.to_s)\n"+
-            "end\n"
-          )
-
-          drop(raw,texts,136,"        sl_heap_log('menu') if name=='Scene_Menu'\n")
-
-          drop(raw,texts,136,
-            "# V7.12: collect garbage a little every frame instead of in long pauses.\n"+
-            "begin\n"+
-            "  GC.generational_mode=false\n"+
-            "  GC.step_ratio=100\n"+
-            "  puts('SLGC|'+(GC.generational_mode ? 'generational' : 'incremental')+'|step '+GC.step_ratio.to_s)\n"+
-            "rescue Exception=>e\n"+
-            "  puts('SLGC|error '+e.class.to_s+' '+e.message.to_s)\n"+
-            "end\n"
-          )
-
-          drop(raw,texts,78,"        sl_heap_log('map'+@sl523_presented_map.to_s)\n")
-
-          raise 'V7.12 code left' if texts.any?{|t|
-            t.include?('SLGC') || t.include?('SLHEAP') || t.include?('sl_heap_log') ||
-            t.include?('generational_mode') || t.include?('step_ratio') || t.include?('ObjectSpace')
-          }
-
-          # Slot 21: SLREFRESH on every full map refresh.
+          # Slot 21: dependency table, change reports, partial refresh.
 
           edit(raw,texts,21,"  def refresh(request=true)\n",
-            "  # V7.13 measurement: where the first full refresh request since the last\n"+
-            "  # refresh came from. Read only when the request is made.\n"+
-            "  def need_refresh=(v)\n"+
-            "    @sl713_cause=(caller(1,1)[0].to_s rescue '?') if v==true && @sl713_cause.nil?\n"+
-            "    @need_refresh=v\n"+
-            "  end\n",
+            "  # V7.14: which events and parallel common events can change when a\n"+
+            "  # switch or variable changes. Built once per map from every event of\n"+
+            "  # the map: page conditions, the monster HP variable read by\n"+
+            "  # SLV541.observe and SL620, and switch 185 for the healer.\n"+
+            "  def sl714_build\n"+
+            "    @sl714_sw={}\n"+
+            "    @sl714_var={}\n"+
+            "    @sl714_healer=[]\n"+
+            "    @sl714_dirty={}\n"+
+            "    @sl714_ce={}\n"+
+            "    @sl714_n=[0,0,0,0]\n"+
+            "    @sl714_log_at=nil\n"+
+            "    @sl714_sense_at=0\n"+
+            "    @map.events.each do |id,o|\n"+
+            "      o.pages.each do |pg|\n"+
+            "        c=pg.condition\n"+
+            "        (@sl714_sw[c.switch1_id]||=[])<<id if c.switch1_valid\n"+
+            "        (@sl714_sw[c.switch2_id]||=[])<<id if c.switch2_valid\n"+
+            "        (@sl714_var[c.variable_id]||=[])<<id if c.variable_valid\n"+
+            "      end\n"+
+            "      info=SLV541.stat(@map_id,id)\n"+
+            "      (@sl714_var[info[6]]||=[])<<id if info && info[6]\n"+
+            "      if o.name=='[ID힐러 마법사]'\n"+
+            "        (@sl714_sw[185]||=[])<<id\n"+
+            "        @sl714_healer<<id\n"+
+            "      end\n"+
+            "    end\n"+
+            "    @sl714_sw.each_value{|a|a.uniq!}\n"+
+            "    @sl714_var.each_value{|a|a.uniq!}\n"+
+            "  end\n"+
+            "\n"+
+            "  # V7.14: a switch (kind :sw) or variable (kind :var) range changed.\n"+
+            "  # Marks what reads it; nothing is refreshed here.\n"+
+            "  def sl714_changed(kind,ids)\n"+
+            "    return if @need_refresh==true\n"+
+            "    if @sl714_sw.nil? || ids.last-ids.first>63\n"+
+            "      self.need_refresh=true\n"+
+            "      return\n"+
+            "    end\n"+
+            "    table=kind==:sw ? @sl714_sw : @sl714_var\n"+
+            "    hit=false\n"+
+            "    ids.each do |i|\n"+
+            "      list=table[i]\n"+
+            "      if list\n"+
+            "        list.each{|id|@sl714_dirty[id]=true}\n"+
+            "        hit=true\n"+
+            "      end\n"+
+            "      next unless kind==:sw\n"+
+            "      ces=sl526_parallel_for_switch(i)\n"+
+            "      unless ces.empty?\n"+
+            "        ces.each{|ce|@sl714_ce[ce]=true}\n"+
+            "        hit=true\n"+
+            "      end\n"+
+            "    end\n"+
+            "    @sl714_n[2]+=1 unless hit\n"+
+            "  end\n"+
+            "\n"+
+            "  # V7.14: refreshes what was marked. Called each frame; does nothing\n"+
+            "  # when nothing is marked, apart from two frame counter checks.\n"+
+            "  def sl714_update\n"+
+            "    unless @sl714_dirty.empty?\n"+
+            "      @sl714_dirty.each_key do |id|\n"+
+            "        e=@events[id]\n"+
+            "        next unless e\n"+
+            "        e.refresh\n"+
+            "        @sl714_n[1]+=1\n"+
+            "      end\n"+
+            "      @sl714_dirty.clear\n"+
+            "    end\n"+
+            "    unless @sl714_ce.empty?\n"+
+            "      @sl518_active_common ||= sl518_parallel_events.select do |c|\n"+
+            "        c.instance_variable_get(:@interpreter)\n"+
+            "      end\n"+
+            "      @sl714_ce.each_key do |ce|\n"+
+            "        running=!!ce.instance_variable_get(:@interpreter)\n"+
+            "        enabled=$game_switches[ce.switch_id]==true\n"+
+            "        if running!=enabled || (!enabled && ce.instance_variable_get(:@sl_attack_target))\n"+
+            "          ce.refresh\n"+
+            "        end\n"+
+            "        active=!!ce.instance_variable_get(:@interpreter)\n"+
+            "        if active!=running\n"+
+            "          @sl518_active_common=active ? @sl518_active_common+[ce] : @sl518_active_common-[ce]\n"+
+            "        end\n"+
+            "        @sl714_n[3]+=1\n"+
+            "      end\n"+
+            "      @sl714_ce.clear\n"+
+            "    end\n"+
+            "    f=Graphics.frame_count\n"+
+            "    if f>=@sl714_sense_at\n"+
+            "      # State the table cannot see (party members, actor HP) is synced\n"+
+            "      # every 10 frames, as the old frequent full refresh did.\n"+
+            "      @sl714_sense_at=f+10\n"+
+            "      SL71Sense.refresh_targets if @map_id==47\n"+
+            "      @sl714_healer.each do |id|\n"+
+            "        e=@events[id]\n"+
+            "        e.refresh if e\n"+
+            "      end\n"+
+            "    end\n"+
+            "    if @sl714_log_at.nil? || f>=@sl714_log_at\n"+
+            "      if @sl714_log_at\n"+
+            "        puts('SLREFRESH|sum|full '+@sl714_n[0].to_s+'|events '+@sl714_n[1].to_s+\n"+
+            "          '|common '+@sl714_n[3].to_s+'|skipped '+@sl714_n[2].to_s)\n"+
+            "      end\n"+
+            "      @sl714_log_at=f+500\n"+
+            "      @sl714_n=[0,0,0,0]\n"+
+            "    end\n"+
+            "  end\n"+
+            "\n",
             ''
           )
 
-          edit(raw,texts,21,"      @need_refresh=false\n      return\n    end\n",'',
-            "    sl713_t=Time.now\n"
-          )
-
-          edit(raw,texts,21,"      @events.each_value do |event|\n        event.refresh\n      end\n",'',
-            "      sl713_t1=Time.now\n"
-          )
-
-          edit(raw,texts,21,"    @need_refresh = false\n    SL71Sense.refresh_targets if @map_id==47\n",'',
+          swap(raw,texts,21,
             "    sl713_t2=Time.now\n"+
             "    puts('SLREFRESH|full|'+((sl713_t2-sl713_t)*1000).to_i.to_s+'ms|events '+\n"+
             "      (sl713_t1 ? ((sl713_t1-sl713_t)*1000).to_i.to_s+'ms' : '-')+'|rest '+\n"+
             "      (sl713_t1 ? ((sl713_t2-sl713_t1)*1000).to_i.to_s+'ms' : '-')+'|ev '+\n"+
             "      @events.size.to_s+'|'+(@sl713_cause || 'setup').to_s)\n"+
+            "    @sl713_cause=nil\n",
+            "    sl713_t2=Time.now\n"+
+            "    if @sl714_dirty\n"+
+            "      # A full refresh covers everything that was marked.\n"+
+            "      @sl714_dirty.clear\n"+
+            "      @sl714_ce.clear\n"+
+            "      @sl714_n[0]+=1\n"+
+            "    end\n"+
+            "    if sl713_t2-sl713_t>=0.015\n"+
+            "      puts('SLREFRESH|full|'+((sl713_t2-sl713_t)*1000).to_i.to_s+'ms|events '+\n"+
+            "        (sl713_t1 ? ((sl713_t1-sl713_t)*1000).to_i.to_s+'ms' : '-')+'|rest '+\n"+
+            "        (sl713_t1 ? ((sl713_t2-sl713_t1)*1000).to_i.to_s+'ms' : '-')+'|ev '+\n"+
+            "        @events.size.to_s+'|'+(@sl713_cause || 'setup').to_s)\n"+
+            "    end\n"+
             "    @sl713_cause=nil\n"
+          )
+
+          edit(raw,texts,21,"    # 맵 이벤트의 데이터를 설정\n","    sl714_build\n",'')
+
+          edit(raw,texts,21,
+            "        @events[id]=@sl71_pool.delete(id)||Game_Event.new(@map_id,@map.events[id])\n",'',
+            "        # V7.14: an event entering the chunk is refreshed once.\n"+
+            "        @sl714_dirty[id]=true if @sl714_dirty\n"
+          )
+
+          edit(raw,texts,21,"    if $game_map.need_refresh\n      refresh(@need_refresh)\n    end\n",'',
+            "    sl714_update if @sl714_dirty\n"
+          )
+
+          # Slot 72: switch and variable commands report what they changed.
+
+          swap(raw,texts,72,
+            "        @list.equal?($data_common_events[964].list)) && (!local_death || changed)\n"+
+            "      $game_map.need_refresh = true\n",
+            "        @list.equal?($data_common_events[964].list)) && (!local_death || changed)\n"+
+            "      $game_map.sl714_changed(:sw,@parameters[0]..@parameters[1])\n"
+          )
+
+          swap(raw,texts,72,
+            "    $game_map.need_refresh = true unless scratch\n",
+            "    $game_map.sl714_changed(:var,@parameters[0]..@parameters[1]) unless scratch\n"
+          )
+
+          # Slot 24: move route switch ON/OFF.
+
+          swap(raw,texts,24,
+            "            $game_switches[sid]=true\n            $game_map.need_refresh=true\n",
+            "            $game_switches[sid]=true\n            $game_map.sl714_changed(:sw,sid..sid)\n"
+          )
+
+          swap(raw,texts,24,
+            "          $game_switches[command.parameters[0]] = false\n          $game_map.need_refresh = true\n",
+            "          $game_switches[command.parameters[0]] = false\n"+
+            "          $game_map.sl714_changed(:sw,command.parameters[0]..command.parameters[0])\n"
+          )
+
+          # Slot 87: companions arrive with the player after loading.
+
+          edit(raw,texts,87,
+            "    Scene_Map.sl56_enter_map(@sl56_map_id, @sl56_position[0], @sl56_position[1])\n",'',
+            "    # V7.14: living party companions are placed around the player, as\n"+
+            "    # after a teleport scroll.\n"+
+            "    begin\n"+
+            "      SL65Scroll.place_party($game_player.x,$game_player.y)\n"+
+            "      puts('SLLOAD|party '+$game_map.map_id.to_s+','+$game_player.x.to_s+','+$game_player.y.to_s)\n"+
+            "    rescue Exception=>e\n"+
+            "      puts('SLLOAD|party error '+e.class.to_s+' '+e.message.to_s)\n"+
+            "    end\n"
           )
 
           changed=[]
@@ -340,7 +470,11 @@ jobs:
             rows[i][2]=Zlib::Deflate.deflate(raw[i].b)
           end
 
-          raise "Unexpected modified slots #{changed}" unless changed==[21,78,136]
+          raise "Unexpected modified slots #{changed}" unless changed==[21,24,72,87]
+
+          raise 'need_refresh left in the three commands' if
+            texts[72].include?("    $game_map.need_refresh = true unless scratch\n") ||
+            texts[24].include?("            $game_map.need_refresh=true\n")
 
           File.binwrite(path,Marshal.dump(rows))
 
@@ -354,15 +488,15 @@ jobs:
 
           File.write(out,JSON.generate(slots:changed))
 
-          puts 'PASS GC default restored, SLGC and SLHEAP removed, SLREFRESH in slot 21'
-          SL713_PATCH
+          puts 'PASS targeted refresh in slots 21, 24 and 72; companions placed on load in slot 87'
+          SL714_PATCH
 
-          ruby "$w/patch713.rb" \
+          ruby "$w/patch714.rb" \
             "$w/site/knight/gameasync/Data/Scripts.rxdata" \
-            "$w/patch713.json" \
+            "$w/patch714.json" \
             | tee "$w/diagnostics/patch.txt"
 
-          cat > "$w/finish.py" <<'SL713_FINISH'
+          cat > "$w/finish.py" <<'SL714_FINISH'
           from pathlib import Path
           import hashlib
           import json
@@ -411,7 +545,7 @@ jobs:
 
           old = get(s / 'inventory/runtime-v71.json')
 
-          assert get(w / 'patch713.json')['slots'] == [21, 78, 136]
+          assert get(w / 'patch714.json')['slots'] == [21, 24, 72, 87]
 
 
           d = site / 'knight/gameasync/Data'
@@ -439,18 +573,18 @@ jobs:
 
           t = text(loader)
 
-          assert t.count("var version='V7.12';") == 1
+          assert t.count("var version='V7.13';") == 1
 
-          t = t.replace("var version='V7.12';", "var version='V7.13';")
+          t = t.replace("var version='V7.13';", "var version='V7.14';")
 
           write(loader, t)
 
           t = text(html)
 
-          assert t.count('V7.12') == 5
-          assert t.count("var VERSION='V7.12';") == 1
+          assert t.count('V7.13') == 5
+          assert t.count("var VERSION='V7.13';") == 1
 
-          t = t.replace('V7.12', 'V7.13')
+          t = t.replace('V7.13', 'V7.14')
 
           rel = dpad.relative_to(site).as_posix()
           assert t.count('&h=' + old[rel][:16]) == 1, rel
@@ -498,11 +632,11 @@ jobs:
 
           slots = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
 
-          assert slots == [21, 78, 136], slots
+          assert slots == [21, 24, 72, 87], slots
 
           assert get(s / 'data/manifest.json') == get(r / 'data/manifest.json')
 
-          hist = s / 'library/history/v713-before-refreshlog'
+          hist = s / 'library/history/v714-before-targeted'
           hist.mkdir()
 
           shutil.copyfile(
@@ -510,7 +644,7 @@ jobs:
               hist / 'function-index.json'
           )
 
-          put(hist / 'runtime-v712.json', old)
+          put(hist / 'runtime-v713.json', old)
 
           funcs = {}
 
@@ -535,36 +669,42 @@ jobs:
           put(s / 'inventory/runtime-v71.json', new)
 
           report = dict(
-              version='V7.13',
+              version='V7.14',
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
               changed_script_slots=slots,
-              gc='default generational mode again; V7.12 SLGC and SLHEAP code removed '
-                 '(slots 78 and 136 back to their V7.11 text)',
-              log='SLREFRESH line on each full map refresh: total, event refresh and '
-                  'rest in ms, event count, and the caller of the first full request',
+              refresh='switch command, variable command and move route switch ON/OFF '
+                      'report changed ids; only events and parallel common events that '
+                      'read them are refreshed (table built per map setup); other full '
+                      'refresh requests unchanged',
+              load='living party companions placed around the player after loading '
+                   '(SL65Scroll.place_party)',
+              log='SLREFRESH full line only at 15 ms or more; SLREFRESH sum line every '
+                  '500 frames; SLLOAD party line after loading',
               mobile_gameplay_verified=False
           )
 
-          put(s / 'inventory/verification-v713.json', report)
-          put(w / 'diagnostics/verification-v713.json', report)
+          put(s / 'inventory/verification-v714.json', report)
+          put(w / 'diagnostics/verification-v714.json', report)
 
-          dst = s / 'tools/v713-refreshlog'
+          dst = s / 'tools/v714-refresh'
           dst.mkdir()
 
-          for n in ('patch713.rb', 'finish.py'):
+          for n in ('patch714.rb', 'finish.py'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
               f.write(
-                  '\n## V7.13 map refresh log\n'
-                  'GC is back to the default mode and the V7.12 heap log is gone. '
-                  'Each full Game_Map refresh prints SLREFRESH with its time, the '
-                  'event refresh time, the rest, and where the first request came from.\n'
+                  '\n## V7.14 targeted refresh and companions on load\n'
+                  'Game_Map#sl714_build maps switch and variable ids to the events and '
+                  'parallel common events that read them. Switch, variable and move '
+                  'route switch commands call sl714_changed; sl714_update refreshes only '
+                  'what was marked. After loading, SL65Scroll.place_party puts living '
+                  'companions around the player.\n'
               )
 
           print('PASS organized source synchronized; changed slots', slots)
-          SL713_FINISH
+          SL714_FINISH
 
           python3 "$w/finish.py" "$w" "$BASE_RUN" \
             | tee "$w/diagnostics/sync.txt"
@@ -667,6 +807,33 @@ jobs:
 
           puts 'PASS GC default and SLREFRESH log'
 
+          [
+            "  def sl714_build\n",
+            "  def sl714_changed(kind,ids)\n",
+            "  def sl714_update\n",
+            "    sl714_build\n",
+            "    sl714_update if @sl714_dirty\n",
+            "        @sl714_dirty[id]=true if @sl714_dirty\n",
+            "    if sl713_t2-sl713_t>=0.015\n"
+          ].each do |a|
+            raise "slot 21 #{a}" unless texts[21].scan(a).size==1
+          end
+          raise 'table before chunk events' unless
+            texts[21].index("    sl714_build\n")<texts[21].index("    if map_id==47 || map_id==48 || old_map_id==48\n")
+          raise 'switch command' unless
+            texts[72].include?("      $game_map.sl714_changed(:sw,@parameters[0]..@parameters[1])\n")
+          raise 'variable command' unless
+            texts[72].include?("    $game_map.sl714_changed(:var,@parameters[0]..@parameters[1]) unless scratch\n")
+          raise 'move route switch ON' unless
+            texts[24].include?("            $game_map.sl714_changed(:sw,sid..sid)\n")
+          raise 'move route switch OFF' unless
+            texts[24].include?("          $game_map.sl714_changed(:sw,command.parameters[0]..command.parameters[0])\n")
+          raise 'sl714_changed calls' unless texts.join.scan('sl714_changed(').size==5
+          raise 'companions on load' unless texts.select{|x|x.include?('SL65Scroll.place_party($game_player.x,$game_player.y)')}.size==1 &&
+            texts[87].index('Scene_Map.sl56_enter_map(@sl56_map_id')<texts[87].index('SL65Scroll.place_party($game_player.x')
+
+          puts 'PASS targeted refresh and companions on load'
+
           puts 'PASS runtime structure and SLNav'
           puts 'PASS all 137 Ruby scripts'
           RUBY_EOF
@@ -705,9 +872,9 @@ jobs:
 
           t=(w/'site/knight/index.html').read_text(encoding='utf-8')
 
-          assert 'V7.12' not in t
-          assert t.count('V7.13')==5
-          assert t.count("var VERSION='V7.13';")==1
+          assert 'V7.13' not in t
+          assert t.count('V7.14')==5
+          assert t.count("var VERSION='V7.14';")==1
           assert t.count("recent.push([performance.now(),name+(n>1?'#'+n:'')]);")==1
           assert t.count("if(o.length)t+='|open '")==1
           assert t.count('<script id="sl-log-v76">')==1
@@ -718,9 +885,9 @@ jobs:
 
           l=(w/'site/knight/js/sl-assets-v229r115.js').read_text(encoding='utf-8')
 
-          assert l.count("var version='V7.13';")==1
+          assert l.count("var version='V7.14';")==1
 
-          print('PASS page and loader version V7.13')
+          print('PASS page and loader version V7.14')
           PYTHON_EOF
 
           python3 - "$w" <<'PYTHON_EOF'
