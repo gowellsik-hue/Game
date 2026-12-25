@@ -129,4 +129,465 @@ jobs:
           map_pattern = re.compile(r'(?:^|/)map/(\d+)/([0-9a-f]{8})\.(s32|seg)$', re.I)
           available = {}
           for rec in records.values():
-              match = map_pattern.search(rec['name
+              match = map_pattern.search(rec['name'])
+              if match and int(match.group(1)) == MAP_ID:
+                  key = (match.group(2).lower(), match.group(3).lower())
+                  assert key not in available, ('Duplicate original map block', key)
+                  available[key] = rec
+          assert available, ('No original terrain files for map', MAP_ID)
+
+          all_stems = {stem for stem, _ in available}
+          world_xs = [(int(stem[:4], 16) - 0x7e00) * 64 for stem in all_stems]
+          world_ys = [(int(stem[4:], 16) - 0x7e00) * 64 for stem in all_stems]
+          X0, Y0 = min(world_xs), min(world_ys)
+          WIDTH = max(world_xs) + 64 - X0
+          HEIGHT = max(world_ys) + 64 - Y0
+          assert 0 <= X0 < 65536 and 0 <= Y0 < 65536, 'Invalid map origin'
+          assert X0 + WIDTH <= 65536 and Y0 + HEIGHT <= 65536, 'Map outside world coordinate range'
+
+          stem_list = []
+          missing = []
+          selected = []
+          for by in range(Y0 // 64, (Y0 + HEIGHT - 1) // 64 + 1):
+              for bx in range(X0 // 64, (X0 + WIDTH - 1) // 64 + 1):
+                  stem = f'{bx + 0x7e00:04x}{by + 0x7e00:04x}'
+                  present = [(ext, available[(stem, ext)]) for ext in ('s32', 'seg')
+                             if (stem, ext) in available]
+                  if not present:
+                      missing.append(stem)
+                      continue
+                  stem_list.append(stem)
+                  selected.extend(present)
+          assert len(stem_list) == len(all_stems), 'Incomplete original map block selection'
+          assert len(selected) == len(available), 'Incomplete original map file selection'
+
+          def extract(rec, target):
+              assert not rec['flags'] & 1, ('Encrypted archive file', rec['name'])
+              disk, offset = rec['disk'], rec['offset']
+              header = take(disk, offset, 30)
+              if header[:4] != b'PK\x03\x04' and disk == 0 and offset == 0:
+                  offset += 4
+                  header = take(disk, offset, 30)
+              assert header[:4] == b'PK\x03\x04', ('Local header missing', rec['name'])
+              name_len, extra_len = struct.unpack_from('<HH', header, 26)
+              disk, offset = forward(disk, offset, 30 + name_len + extra_len)
+              compressed = take(disk, offset, rec['packed'])
+              if rec['method'] == 8:
+                  raw = zlib.decompress(compressed, -15)
+              elif rec['method'] == 0:
+                  raw = compressed
+              else:
+                  raise ValueError(('Unsupported ZIP compression', rec['name'], rec['method']))
+              assert len(raw) == rec['unpacked'], ('Original size mismatch', rec['name'])
+              assert (zlib.crc32(raw) & 0xffffffff) == rec['crc'], ('Original CRC mismatch', rec['name'])
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(raw)
+              return dict(archive=rec['name'], file=target.relative_to(OUTPUT).as_posix(),
+                          size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+          outputs = []
+          for _, rec in selected:
+              target = OUTPUT / 'map' / str(MAP_ID) / Path(rec['name']).name
+              outputs.append(extract(rec, target))
+          for rec in (tile_idx, tile_pak):
+              outputs.append(extract(rec, OUTPUT / Path(rec['name']).name))
+          index = (OUTPUT / Path(tile_idx['name']).name).read_bytes()
+          tile_count = struct.unpack_from('<I', index)[0]
+          assert tile_count > 0 and len(index) == 4 + tile_count * 28, 'Original Tile.idx invalid'
+
+          first = bytearray(2 * WIDTH * HEIGHT)
+          second = bytearray(2 * WIDTH * HEIGHT)
+          coverage = bytearray(WIDTH * HEIGHT)
+          preferred = {'s32': 0, 'seg': 0}
+          for stem in stem_list:
+              ext = 's32' if (stem, 's32') in available else 'seg'
+              preferred[ext] += 1
+              data = (OUTPUT / 'map' / str(MAP_ID) /
+                      Path(available[(stem, ext)]['name']).name).read_bytes()
+              layer1 = 32768 if ext == 's32' else 16384
+              layer2_count = struct.unpack_from('<H', data, layer1)[0]
+              layer3 = layer1 + 2 + layer2_count * (6 if ext == 's32' else 4)
+              stride = 4 if ext == 's32' else 2
+              assert layer3 + 4096 * stride <= len(data), ('Incomplete original Layer3', stem)
+              block_x = (int(stem[:4], 16) - 0x7e00) * 64
+              block_y = (int(stem[4:], 16) - 0x7e00) * 64
+              for ly in range(64):
+                  y = block_y + ly - Y0
+                  if not 0 <= y < HEIGHT:
+                      continue
+                  for lx in range(64):
+                      x = block_x + lx - X0
+                      if not 0 <= x < WIDTH:
+                          continue
+                      src = layer3 + (ly * 64 + lx) * stride
+                      if ext == 's32':
+                          a, b = struct.unpack_from('<HH', data, src)
+                      else:
+                          a, b = data[src], data[src + 1]
+                      cell = y * WIDTH + x
+                      assert not coverage[cell], ('Overlapping original blocks', x, y)
+                      struct.pack_into('<H', first, cell * 2, a)
+                      struct.pack_into('<H', second, cell * 2, b)
+                      coverage[cell] = 1
+          (OUTPUT / 'layer3-attr1-u16le.bin').write_bytes(first)
+          (OUTPUT / 'layer3-attr2-u16le.bin').write_bytes(second)
+          (OUTPUT / 'original-cell-coverage.bin').write_bytes(coverage)
+          metadata = dict(
+              source='Sanctuary of Aden - Copy / v1.0.0',
+              originalMapId=MAP_ID,
+              bounds=dict(x0=X0, y0=Y0, x1Exclusive=X0+WIDTH, y1Exclusive=Y0+HEIGHT),
+              width=WIDTH, height=HEIGHT,
+              requestedBlocks=len(stem_list) + len(missing),
+              sourceBlocks=len(stem_list), sourceFiles=len(selected),
+              missingBlocks=missing,
+              coveredCells=sum(coverage), totalCells=WIDTH*HEIGHT,
+              preferredSourceBlocks=preferred,
+              tileIndexEntries=tile_count,
+              layer3AttributesAreRaw=True,
+              collisionMeaningVerified=False,
+              gameFilesModified=False,
+              files=outputs,
+          )
+          (OUTPUT / 'manifest.json').write_text(
+              json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8')
+          print('PASS original map', MAP_ID, 'bounds', X0, Y0, WIDTH, HEIGHT,
+                'blocks', len(stem_list), 'files', len(selected),
+                'missing', len(missing), 'covered cells', sum(coverage), '/', WIDTH*HEIGHT,
+                flush=True)
+          PY
+          python3 -m py_compile /tmp/extract-original-map.py
+          python3 -u /tmp/extract-original-map.py
+
+      - name: Verify extracted source and derived attributes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          root = Path('source')
+          m = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+          n = m['width'] * m['height']
+          assert m['width'] > 0 and m['height'] > 0
+          assert m['width'] % 64 == 0 and m['height'] % 64 == 0
+          assert m['requestedBlocks'] == m['sourceBlocks'] + len(m['missingBlocks'])
+          assert m['sourceBlocks'] == sum(m['preferredSourceBlocks'].values())
+          assert len(m['files']) == m['sourceFiles'] + 2
+          coverage = (root / 'original-cell-coverage.bin').read_bytes()
+          assert len(coverage) == n and sum(coverage) == m['coveredCells']
+          assert (root / 'layer3-attr1-u16le.bin').stat().st_size == 2 * n
+          assert (root / 'layer3-attr2-u16le.bin').stat().st_size == 2 * n
+          for item in m['files']:
+              path = root / item['file']
+              assert path.is_file() and path.stat().st_size == item['size']
+              assert hashlib.sha256(path.read_bytes()).hexdigest() == item['sha256']
+          assert m['layer3AttributesAreRaw'] and not m['collisionMeaningVerified']
+          assert not m['gameFilesModified']
+          print('PASS source SHA256, coverage and Layer3 validation')
+          PY
+
+      - name: Analyze Layer1 and Layer4 against the site dungeon layers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --break-system-packages --quiet numpy pillow
+          mkdir -p layers
+          cat > /tmp/analyze-layers.py <<'PY'
+          # Layer analysis of an extracted original map: renders Layer1 (floor) and
+          # Layer4 (objects) from the original Tile.pak, compares the render with the
+          # site's dungeon floor (C) and wall (W) layers, and finds every Layer4 group's
+          # footprint and base (the lowest drawn row of each column of the group).
+          import gzip
+          import io
+          import json
+          import os
+          import struct
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          import numpy as np
+          from PIL import Image
+
+          SRC = Path(sys.argv[1])
+          OUT = Path(sys.argv[2])
+          OUT.mkdir(parents=True, exist_ok=True)
+          MAP_ID = int(os.environ['MAP_ID'])
+          SITE = 'https://gowellsik-hue.github.io/Game/knight/assets/'
+
+          # Game projection of the original dungeon floors (SLTI chunks, 512 px each).
+          GAME = {1: dict(game=45, yoff=378, cols=9, rows=5), 2: dict(game=46, yoff=762, cols=11, rows=6)}
+          report = dict(originalMapId=MAP_ID)
+          if MAP_ID not in GAME:
+              report['skipped'] = 'no game floor for this original map'
+              (OUT / 'layers-report.json').write_text(json.dumps(report, indent=1))
+              print('SKIP layer analysis: no game floor for original map', MAP_ID)
+              sys.exit(0)
+          G = GAME[MAP_ID]
+          AW, AH = G['cols'] * 512, G['rows'] * 512
+
+          # ---------------------------------------------------------------- tiles
+          idx = (SRC / 'Tile.idx').read_bytes()
+          tiles = {}
+          for i in range(struct.unpack_from('<I', idx, 0)[0]):
+              off, name, size = struct.unpack_from('<i20si', idx, 4 + i * 28)
+              tiles[name.split(b'\0')[0].decode('latin-1').lower()] = (off, size)
+          pak = open(SRC / 'Tile.pak', 'rb')
+          til_cache = {}
+          img_cache = {}
+
+
+          def til(n):
+              if n not in til_cache:
+                  e = tiles.get(f'{n}.til')
+                  if e is None:
+                      til_cache[n] = None
+                  else:
+                      pak.seek(e[0])
+                      t = pak.read(e[1])
+                      cnt = struct.unpack_from('<i', t, 0)[0]
+                      til_cache[n] = (t, cnt, struct.unpack_from(f'<{cnt + 1}i', t, 4), 4 + 4 * (cnt + 1))
+              return til_cache[n]
+
+
+          def image(n, i):
+              # Returns int32 rows (x, y, r, g, b) at original scale, or None.
+              k = (n, i)
+              if k in img_cache:
+                  return img_cache[k]
+              e = til(n)
+              out = None
+              if e and i < e[1]:
+                  t, cnt, offs, base = e
+                  o = base + offs[i]
+                  end = base + offs[i + 1]
+                  typ = t[o]
+                  p = o + 1
+                  px = []
+                  if typ & 2:
+                      x0, y0, w, h = t[p], t[p + 1], t[p + 2], t[p + 3]
+                      p += 4
+                      for r in range(h):
+                          seg = t[p]
+                          p += 1
+                          col = 0
+                          for _ in range(seg):
+                              col += t[p] // 2
+                              c = t[p + 1]
+                              p += 2
+                              for k2 in range(c):
+                                  px.append((x0 + col + k2, y0 + r, struct.unpack_from('<H', t, p)[0]))
+                                  p += 2
+                              col += c
+                  else:
+                      # half of a 48x23 floor diamond: type 0 left half, type 1 right half
+                      for r in range(23):
+                          n2 = 2 * (r + 1) if r <= 11 else 2 * (23 - r)
+                          x0 = (24 - n2) if typ & 1 == 0 else 0
+                          for k2 in range(n2):
+                              px.append((x0 + k2, r, struct.unpack_from('<H', t, p)[0]))
+                              p += 2
+                  assert p == end, ('tile image size', n, i, p - o, end - o)
+                  v = np.array([q[2] for q in px], np.int32)
+                  out = np.stack([np.array([q[0] for q in px], np.int32), np.array([q[1] for q in px], np.int32),
+                                  ((v >> 10) & 31) * 255 // 31, ((v >> 5) & 31) * 255 // 31, (v & 31) * 255 // 31], 1) if px else None
+              img_cache[k] = out
+              return out
+
+
+          # ---------------------------------------------------------------- layers
+          meta = json.loads((SRC / 'manifest.json').read_text(encoding='utf-8'))
+          X0, Y0 = meta['bounds']['x0'], meta['bounds']['y0']
+          floor = []   # (hx, y, tile, index)
+          objs = []    # (hx, y, layer, tile, index, group)
+          groups = 0
+          for path in sorted((SRC / 'map' / str(MAP_ID)).glob('*.s32')):
+              stem = path.stem.lower()
+              d = path.read_bytes()
+              bx = (int(stem[:4], 16) - 0x7e00) * 64
+              by = (int(stem[4:], 16) - 0x7e00) * 64
+              for y in range(64):
+                  for hx in range(128):
+                      i, t, _ = struct.unpack_from('<BHB', d, (y * 128 + hx) * 4)
+                      floor.append((bx * 2 + hx, by + y, t, i))
+              l2 = struct.unpack_from('<H', d, 32768)[0]
+              p = 32768 + 2 + l2 * 6 + 64 * 64 * 4
+              n = struct.unpack_from('<i', d, p)[0]
+              p += 4
+              for _ in range(n):
+                  gid, bc = struct.unpack_from('<hh', d, p)
+                  p += 4
+                  groups += 1
+                  for _ in range(bc):
+                      x, y, lay, i, t, _u = struct.unpack_from('<BBBBHB', d, p)
+                      p += 7
+                      objs.append((bx * 2 + x, by + y, lay, t, i, groups))
+          report['layer4'] = dict(groups=groups, pieces=len(objs))
+
+
+          def anchor2(hx, y):
+              # Original-scale (2x art) position of a half cell; art = this / 2.
+              X = hx // 2
+              ax = 12 * (X + y) - 784128 + 12 + 12 * (hx % 2) - 12
+              ay = 6 * (y - X) + G['yoff'] + 6 - 6
+              return 2 * ax, 2 * ay
+
+
+          def render(items, with_group=False):
+              rgb = np.zeros((AH * 2, AW * 2, 3), np.uint8)
+              mask = np.zeros((AH * 2, AW * 2), bool)
+              gbuf = np.zeros((AH * 2, AW * 2), np.int32) if with_group else None
+              for it in items:
+                  hx, y, t, i = it[0], it[1], it[-3], it[-2]
+                  a = image(t, i)
+                  if a is None:
+                      continue
+                  ax, ay = anchor2(hx, y)
+                  xs = a[:, 0] + ax
+                  ys = a[:, 1] + ay
+                  ok = (xs >= 0) & (xs < AW * 2) & (ys >= 0) & (ys < AH * 2)
+                  rgb[ys[ok], xs[ok]] = a[ok, 2:5]
+                  mask[ys[ok], xs[ok]] = True
+                  if with_group:
+                      gbuf[ys[ok], xs[ok]] = it[-1]
+              return rgb, mask, gbuf
+
+
+          def half(rgb):
+              return np.asarray(Image.fromarray(rgb).resize((AW, AH), Image.BOX))
+
+
+          floor_rgb, floor_m, _ = render([(hx, y, t, i, 0) for hx, y, t, i in floor])
+          objs.sort(key=lambda o: o[2])
+          obj_rgb, obj_m, obj_g = render([(o[0], o[1], o[3], o[4], o[5]) for o in objs], True)
+          full = floor_rgb.copy()
+          full[obj_m] = obj_rgb[obj_m]
+          full_h = half(full)
+          obj_h = half(obj_rgb)
+          obj_mh = np.asarray(Image.fromarray(obj_m.astype(np.uint8) * 255).resize((AW, AH), Image.BOX)) >= 128
+          gid_h = obj_g[::2, ::2]
+          Image.fromarray(full_h).save(OUT / 'render-floor-objects.jpg', quality=90)
+          rgba = np.dstack([obj_h, obj_mh.astype(np.uint8) * 255])
+          Image.fromarray(rgba).save(OUT / 'render-layer4.png')
+
+          # ---------------------------------------------------------------- site layers
+          site = {}
+          try:
+              raw = urllib.request.urlopen(SITE + f"map-0{G['game']}-v229r115.pack", timeout=120).read()
+              n = struct.unpack_from('<I', raw)[0]
+              head = json.loads(raw[4:4 + n])
+              body = raw[4 + n:]
+              for k, off, size, *_ in head['files']:
+                  site[k.split('/')[-1]] = body[off:off + size]
+              report['sitePack'] = dict(files=len(site), keys=sorted(site))
+          except Exception as e:
+              report['sitePack'] = dict(error=repr(e))
+
+
+          def chunk(name):
+              b = site.get(name)
+              return None if b is None else Image.open(io.BytesIO(b)).convert('RGBA')
+
+
+          cmp_floor = []
+          cmp_wall = []
+          g = G['game']
+          for cx in range(G['cols']):
+              for cy in range(G['rows']):
+                  c = chunk(f'slti_{g}_c{cx}_{cy}')
+                  if c is not None:
+                      a = np.asarray(c)[:, :, :3].astype(np.int32)
+                      r = full_h[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512].astype(np.int32)
+                      cmp_floor.append(float(np.abs(a - r).mean()))
+                  w = chunk(f'slti_{g}_w_c{cx}_{cy}')
+                  if w is not None:
+                      a = np.asarray(w).astype(np.int32)
+                      m = a[:, :, 3] > 127
+                      om = obj_mh[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]
+                      r = obj_h[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512].astype(np.int32)
+                      both = m & om
+                      cmp_wall.append(dict(chunk=[cx, cy], site_pixels=int(m.sum()), render_pixels=int(om.sum()),
+                                           shared=int(both.sum()),
+                                           error=float(np.abs(a[both][:, :3] - r[both]).mean()) if both.any() else None))
+                      Image.fromarray(np.asarray(w)).save(OUT / f'site-W-c{cx}_{cy}.png')
+          report['floorVsSite'] = dict(chunks=len(cmp_floor), meanError=float(np.mean(cmp_floor)) if cmp_floor else None)
+          report['layer4VsSiteW'] = cmp_wall
+
+          # ---------------------------------------------------------------- groups and bases
+          H2, W2 = obj_g.shape
+          bounds = {}
+          base_rows = {}
+          ys, xs = np.nonzero(obj_g)
+          gs = obj_g[ys, xs]
+          order = np.lexsort((ys, gs))
+          for gi in np.unique(gs):
+              sel = gs == gi
+              gx, gy = xs[sel] // 2, ys[sel] // 2
+              bounds[int(gi)] = [int(gx.min()), int(gy.min()), int(gx.max()) + 1, int(gy.max()) + 1]
+          # Tall groups (drawn at least 20 art px high) are walls and other upright
+          # objects; flat groups are floor decoration and shadows.
+          tall = {gi for gi, (x0, y0, x1, y1) in bounds.items() if y1 - y0 >= 20}
+          # base: lowest drawn row of each tall group in each art column
+          basemap = np.zeros((AH, AW), np.uint8)
+          for gi, (x0, y0, x1, y1) in bounds.items():
+              if gi not in tall:
+                  continue
+              sub = gid_h[y0:y1, x0:x1] == gi
+              if not sub.any():
+                  continue
+              rows = np.where(sub.any(0), sub.shape[0] - 1 - np.argmax(sub[::-1], 0), -1)
+              for k, r in enumerate(rows):
+                  if r >= 0:
+                      basemap[y0 + r, x0 + k] = 255
+              base_rows[gi] = [int(y0 + r) if r >= 0 else -1 for r in rows]
+          Image.fromarray(basemap).save(OUT / 'layer4-group-bases.png')
+
+          # Group under each RPG cell's feet (bottom centre), the frontmost drawn one.
+          rw, rh = AW // 16, AH // 16
+          gid_tiles = np.zeros((rh, rw), np.int32)
+          for gy in range(rh):
+              for gx in range(rw):
+                  v = int(gid_h[gy * 16 + 15, gx * 16 + 8])
+                  gid_tiles[gy, gx] = v if v in tall else 0
+          img = np.zeros((rh, rw, 3), np.uint8)
+          img[:, :, 0] = gid_tiles & 255
+          img[:, :, 1] = gid_tiles >> 8
+          Image.fromarray(img).save(OUT / f"SLTI_{g}_GID.png")
+          with gzip.open(OUT / 'layer4-groups.json.gz', 'wt') as f:
+              json.dump(dict(bounds=bounds, tall=sorted(tall), bases=base_rows), f)
+          with gzip.open(OUT / 'layer4-pieces.json.gz', 'wt') as f:
+              json.dump(objs, f)
+          report['groupsDrawn'] = len(bounds)
+          report['tallGroups'] = len(tall)
+          report['rpgCellsOnGroups'] = int((gid_tiles > 0).sum())
+
+          # A few overlays: site floor with Layer4 bases in red.
+          for name, (px, py) in dict(entry=(1560, 1176) if g == 45 else (1336, 1512)).items():
+              box = (px - 260, py - 170, px + 260, py + 170)
+              a = full_h[box[1]:box[3], box[0]:box[2]].copy()
+              a[basemap[box[1]:box[3], box[0]:box[2]] > 0] = (255, 0, 0)
+              Image.fromarray(a).resize((1040, 680), Image.NEAREST).save(OUT / f'overlay-{name}-bases.png')
+
+          (OUT / 'layers-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False))
+          print('PASS layer analysis', json.dumps({k: v for k, v in report.items() if k not in ('layer4VsSiteW', 'sitePack')}))
+          PY
+          python3 -m py_compile /tmp/analyze-layers.py
+          python3 -u /tmp/analyze-layers.py source layers
+
+      - name: Upload original map extraction
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sanctuary-Original-Map-${{ env.MAP_ID }}-Full
+          path: source/
+          retention-days: 30
+          compression-level: 6
+          if-no-files-found: error
+
+      - name: Upload layer analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sanctuary-Original-Map-${{ env.MAP_ID }}-Layers
+          path: layers/
+          retention-days: 30
+          if-no-files-found: error
