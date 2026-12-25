@@ -223,7 +223,7 @@ jobs:
           PYTHON_EOF
 
 
-      - name: Dungeon character foot points
+      - name: Dungeon wall-base cells, foot points and translucency
         shell: bash
         env:
           BASE_RUN: ${{ steps.base.outputs.run }}
@@ -232,13 +232,275 @@ jobs:
 
           w=/tmp/sl71
 
+          python3 -m pip install --user --break-system-packages --quiet numpy pillow
+
+          cat > "$w/occl719.py" <<'SL719_OCCL'
+          # V7.19: wall bases from the original Layer4 block movement. The wall layer is
+          # split by base row (V7.17 depth bands); the bottom edge of each band region in
+          # a column (wall above, floor or another wall's band below) is a wall base.
+          # Base runs narrower than 12 px (floor specks) are dropped. With 4-direction
+          # moves each crossing closes exactly one step: a down step when the base lies in
+          # the feet's column within (y, y+16], a right step when it lies in the feet's
+          # row within (x, x+16]. No step is opened again. Finally the cells where a
+          # character's body (12x32 px) stands behind a wall are marked for translucent
+          # drawing.
+          #   ARGV: V7.17 depth.json, V7.18 dungeon.json, panorama dir, output json
+          import base64
+          import json
+          import sys
+          from pathlib import Path
+
+          import numpy as np
+          from PIL import Image
+
+          DEPTH, PLAN, PANO, OUT = (Path(a) for a in sys.argv[1:5])
+          SIZE = {'45': (9, 5), '46': (11, 6)}
+          EXPECTED = {'45': dict(cut=887, reach=1456), '46': dict(cut=1029, reach=4860)}
+          MIN_RUN = 12
+          DIRS = ((1, 0, 1), (2, -1, 0), (4, 1, 0), (8, 0, -1))
+          REV = {1: 8, 8: 1, 2: 4, 4: 2}
+          depth = json.loads(DEPTH.read_text())['depth']
+          plan = json.loads(PLAN.read_text())
+
+
+          def comps(m):
+              rh, rw = m.shape
+              part = -np.ones((rh, rw), int)
+              sizes = []
+              for sy in range(rh):
+                  for sx in range(rw):
+                      if m[sy, sx] == 31 or part[sy, sx] >= 0:
+                          continue
+                      k = len(sizes)
+                      part[sy, sx] = k
+                      st = [(sx, sy)]
+                      n = 0
+                      while st:
+                          x, y = st.pop()
+                          n += 1
+                          for bit, dx, dy in DIRS:
+                              if not m[y, x] & bit and part[y + dy, x + dx] < 0:
+                                  part[y + dy, x + dx] = k
+                                  st.append((x + dx, y + dy))
+                      sizes.append(n)
+              return part, sizes
+
+
+          def wide_runs(bl):
+              # Keep 8-connected base pieces at least MIN_RUN px wide.
+              ys, xs = np.nonzero(bl)
+              idx = {(y, x): i for i, (y, x) in enumerate(zip(ys.tolist(), xs.tolist()))}
+              parent = list(range(len(idx)))
+
+              def find(i):
+                  while parent[i] != i:
+                      parent[i] = parent[parent[i]]
+                      i = parent[i]
+                  return i
+              for (y, x), i in idx.items():
+                  for dy, dx in ((0, 1), (1, -1), (1, 0), (1, 1)):
+                      j = idx.get((y + dy, x + dx))
+                      if j is not None:
+                          a, b = find(i), find(j)
+                          if a != b:
+                              parent[a] = b
+              lo = {}
+              hi = {}
+              for (y, x), i in idx.items():
+                  r = find(i)
+                  lo[r] = min(lo.get(r, x), x)
+                  hi[r] = max(hi.get(r, x), x)
+              out = np.zeros_like(bl)
+              for (y, x), i in idx.items():
+                  r = find(i)
+                  if hi[r] - lo[r] + 1 >= MIN_RUN:
+                      out[y, x] = True
+              return out
+
+
+          out = {}
+          for mid, (cols, rows) in SIZE.items():
+              K = np.full((rows * 512, cols * 512), -1, np.int16)
+              for key, rs in depth[mid].items():
+                  cx, cy = (int(v) for v in key.split(','))
+                  alpha = {}
+                  for k, part_, ay, dy, h in rs:
+                      if part_ not in alpha:
+                          alpha[part_] = np.asarray(Image.open(PANO / f'SLTI_{mid}_D_C{cx}_{cy}_{part_}.png').convert('RGBA'))[:, :, 3] > 0
+                      a = alpha[part_][ay:ay + h]
+                      reg = K[cy * 512 + dy:cy * 512 + dy + h, cx * 512:cx * 512 + 512]
+                      reg[a] = np.maximum(reg[a], k)
+              below = np.vstack([K[1:], np.full((1, K.shape[1]), -1, K.dtype)])
+              bases = wide_runs((K >= 0) & (below != K))
+              f = plan['floors'][mid]
+              rw, rh = f['rw'], f['rh']
+              m0 = np.frombuffer(base64.b64decode(f['mask']), np.uint8).reshape(rh, rw)
+              m = m0.copy()
+              cut = 0
+              for gy in range(rh):
+                  for gx in range(rw):
+                      if m0[gy, gx] == 31:
+                          continue
+                      px, py = gx * 16 + 8, gy * 16 + 16
+                      if not m0[gy, gx] & 1 and bases[py + 1:py + 17, px].any():
+                          m[gy, gx] |= 1
+                          m[gy + 1, gx] |= 8
+                          cut += 1
+                      if not m0[gy, gx] & 4 and bases[py, px + 1:px + 17].any():
+                          m[gy, gx] |= 4
+                          m[gy, gx + 1] |= 2
+                          cut += 1
+              if mid == '45':
+                  start = tuple(plan['entry'])
+              else:
+                  start = tuple(next(l['to'][1:] for l in plan['links']['45'] if l['name'] == 'DOWN'))
+              part, sizes = comps(m)
+              reach = int(sizes[part[start[1], start[0]]])
+              assert (cut, reach) == (EXPECTED[mid]['cut'], EXPECTED[mid]['reach']), (mid, cut, reach)
+              behind = np.zeros((rh, rw), np.uint8)
+              for gy in range(rh):
+                  for gx in range(rw):
+                      if m[gy, gx] == 31:
+                          continue
+                      fx, fy = gx * 16 + 8, gy * 16 + 16
+                      if (K[max(fy - 32, 0):fy, max(fx - 6, 0):fx + 7] > gy).any():
+                          behind[gy, gx] = 1
+              out[mid] = dict(rw=rw, rh=rh, mask=base64.b64encode(m.tobytes()).decode(),
+                              behind=base64.b64encode(behind.tobytes()).decode(), steps_cut=cut,
+                              reachable=reach, walk=int((m != 31).sum()), parts=len(sizes), behind_cells=int(behind.sum()))
+              print('PASS wall-base steps', mid, 'cut', cut, 'reachable from start', reach,
+                    'of', int((m != 31).sum()), 'behind', int(behind.sum()))
+          OUT.write_text(json.dumps(out))
+          SL719_OCCL
+
+          python3 "$w/occl719.py" \
+            "$w/source/tools/v717-wallfix/depth.json" \
+            "$w/source/tools/v718-strictwalk/dungeon.json" \
+            "$w/site/knight/gameasync/Graphics/Panoramas" \
+            "$w/occl.json" \
+            | tee "$w/diagnostics/occl.txt"
+
+          cat > "$w/patch719.rb" <<'SL719_DATA'
+          require 'json'
+          require 'base64'
+
+          # V7.19: dungeon maps 45 and 46 take the wall-base step table (steps across a
+          # Layer4 wall base are closed, none reopened) in TERRAIN_MASKS; plus the
+          # table of cells where a character's body stands behind a wall
+          # (SL719_BEHIND: [width, height, one byte per cell]).
+          #   ARGV: Data dir, occl.json, report path
+
+          data_dir=ARGV.fetch(0)
+          plan=JSON.parse(File.read(ARGV.fetch(1)))
+          report=ARGV.fetch(2)
+
+          def define_path(path)
+            path.split('::').inject(Object){|m,n| m.const_defined?(n,false) ? m.const_get(n,false) : m.const_set(n,Class.new)}
+          end
+
+          %w[Table Tone Color].each do |n|
+            Object.const_set(n,Class.new do
+              def self._load(raw)
+                o=allocate
+                o.instance_variable_set(:@raw,raw)
+                o
+              end
+
+              def _dump(depth)
+                @raw
+              end
+            end)
+          end
+
+          def load_any(raw)
+            Marshal.load(raw)
+          rescue ArgumentError=>e
+            raise unless e.message=~/undefined class\/module (\S+)/
+            define_path($1)
+            retry
+          end
+
+          PRE='MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+          path=->(n){File.join(data_dir,PRE+n+'.rxdata')}
+          iv=->(o,k){o.instance_variable_get(k)}
+          made={}
+
+          # Only step bits change: walkable cells stay as in V7.18, so the map files keep
+          # their tile data; their portal events must stand on walkable cells.
+          %w[45 46].each do |mid|
+            f=plan.fetch(mid)
+            rw,rh=f['rw'],f['rh']
+            mask=Base64.decode64(f['mask'])
+            raise "mask size #{mid}" unless mask.bytesize==rw*rh
+            map=load_any(File.binread(path['Map0'+mid]))
+            t=iv[iv[map,:@data],:@raw]
+            cells=t[20..-1].unpack('v*')
+            (0...rw*rh).each do |i|
+              raise "walkable cells changed #{mid} #{i}" unless (cells[i]==385)==(mask.getbyte(i)==31)
+            end
+            portals=0
+            iv[map,:@events].each_value do |e|
+              next unless iv[e,:@name].to_s.start_with?('SL716 ')
+              x,y=iv[e,:@x],iv[e,:@y]
+              raise "portal #{iv[e,:@name]} on a blocked cell #{mid} #{x},#{y}" if mask.getbyte(y*rw+x)==31
+              portals+=1
+            end
+            raise "portals #{mid} #{portals}" unless portals==(mid=='45' ? 6 : 9)
+          end
+
+          ms_path=path['MonsterStats']
+          raw=File.binread(ms_path)
+          ms=load_any(raw)
+          raise 'MonsterStats round trip' unless Marshal.dump(ms)==raw
+          data=ms[[-71,0]]
+          raise 'behind table already present' if data.key?('SL719_BEHIND')
+          tm=data['TERRAIN_MASKS']
+          table={}
+          %w[45 46].each do |mid|
+            f=plan.fetch(mid)
+            rw,rh=f['rw'],f['rh']
+            raise "mask table size #{mid}" unless tm[mid.to_i][0]==rw && tm[mid.to_i][1]==rh
+            mask=Base64.decode64(f['mask']).force_encoding('ASCII-8BIT')
+            raise "mask unchanged #{mid}" if tm[mid.to_i][2]==mask
+            tm[mid.to_i]=[rw,rh,mask]
+            bytes=Base64.decode64(f['behind']).force_encoding('ASCII-8BIT')
+            raise "behind size #{mid}" unless bytes.bytesize==rw*rh
+            n=0
+            bytes.bytesize.times do |i|
+              b=bytes.getbyte(i)
+              raise "behind value #{mid} #{i}" unless b==0 || b==1
+              raise "behind on a blocked cell #{mid} #{i}" if b==1 && mask.getbyte(i)==31
+              n+=b
+            end
+            raise "behind count #{mid}" unless n==f['behind_cells']
+            table[mid.to_i]=[rw,rh,bytes]
+            made['SL719_BEHIND_'+mid]=n
+          end
+          data['SL719_BEHIND']=table
+          File.binwrite(ms_path,Marshal.dump(ms))
+          back=load_any(File.binread(ms_path))[[-71,0]]
+          raise 'behind table round trip' unless back['SL719_BEHIND']==table
+          %w[45 46].each do |mid|
+            raise "mask round trip #{mid}" unless back['TERRAIN_MASKS'][mid.to_i][2]==Base64.decode64(plan[mid]['mask'])
+          end
+          puts "PASS wall-base masks and behind-wall table: #{made.inspect}"
+          File.write(report,JSON.generate(made))
+          SL719_DATA
+
+          ruby "$w/patch719.rb" \
+            "$w/site/knight/gameasync/Data" \
+            "$w/occl.json" \
+            "$w/diagnostics/occl-data.json" \
+            | tee "$w/diagnostics/patch-data.txt"
+
           cat > "$w/patch719s.rb" <<'SL719_SCRIPTS'
           require 'zlib'
           require 'json'
 
           # V7.19 scripts: on the dungeon maps 45 and 46 character sheets use their
-          # measured foot point, as on Maps 47 and 48; the wall fade logs each change in
-          # the number of translucent wall bands.
+          # measured foot point, as on Maps 47 and 48; a character behind a wall is drawn
+          # translucent on top of it; the wall bands log each set load, load failures and
+          # each change in the number of translucent bands.
 
           path=ARGV.fetch(0)
           out=ARGV.fetch(1)
@@ -269,7 +531,7 @@ jobs:
           end
 
           raise unless texts.join.scan('def sl718_fade(').size==1
-          raise if texts.any?{|t|t.include?('sl719') || t.include?('SL718FADE')}
+          raise if texts.any?{|t|t.include?('sl719') || t.include?('SL718FADE') || t.include?('SL717DEPTH')}
 
           # The measured foot point of each sheet (SL615_SHEET_GEOMETRY) was used only on
           # Maps 47 and 48; elsewhere a sheet was drawn from its frame bottom, which puts
@@ -296,6 +558,39 @@ jobs:
             "  end\n"
           )
 
+          # A character standing behind a dungeon wall is drawn translucent on top of it,
+          # looked up in SL719_BEHIND only when its cell or the map changes.
+          swap(raw,texts,28,
+            "    self.opacity = @character.opacity\n\n    self.blend_type = @character.blend_type\n",
+            "    self.opacity = @character.opacity\n"+
+            "    # V7.19: behind a wall on the dungeon maps, drawn translucent above it.\n"+
+            "    if @sl719_map!=$game_map.map_id || @sl719_x!=@character.x || @sl719_y!=@character.y\n"+
+            "      @sl719_map=$game_map.map_id\n"+
+            "      @sl719_x=@character.x\n"+
+            "      @sl719_y=@character.y\n"+
+            "      sl719t=(SL71_DATA['SL719_BEHIND'] || {})[@sl719_map]\n"+
+            "      @sl719_behind=!!(sl719t && @sl719_x>=0 && @sl719_y>=0 && @sl719_x<sl719t[0] && @sl719_y<sl719t[1] && sl719t[2].getbyte(@sl719_y*sl719t[0]+@sl719_x)==1)\n"+
+            "    end\n"+
+            "    if @sl719_behind\n"+
+            "      self.opacity=135 if self.opacity>135\n"+
+            "      self.z+=5000\n"+
+            "    end\n"+
+            "\n    self.blend_type = @character.blend_type\n"
+          )
+
+          # Depth band load failures went to p (quoted, so the page log never showed
+          # them); each band set load and any failure now reach the log.
+          swap(raw,texts,97,
+            "        p 'SL717 DEPTH LOAD ERROR: '+error.message.to_s\n",
+            "        puts('SL717DEPTH|error|'+error.message.to_s)\n"
+          )
+
+          swap(raw,texts,97,
+            "      @sl717_sets[target]=[bitmaps,sprites]\n      @sl718_dirty=true\n",
+            "      @sl717_sets[target]=[bitmaps,sprites]\n      @sl718_dirty=true\n"+
+            "      puts('SL717DEPTH|set|'+target[0].to_s+','+target[1].to_s+'|'+sprites.size.to_s)\n"
+          )
+
           changed=[]
 
           texts.each_with_index do |text,i|
@@ -319,7 +614,7 @@ jobs:
 
           File.write(out,JSON.generate(slots:changed))
 
-          puts 'PASS sheet foot points on maps 45 and 46 in slot 28; wall fade log in slot 97'
+          puts 'PASS sheet foot points and behind-wall translucency in slot 28; wall band and fade logs in slot 97'
           SL719_SCRIPTS
 
           ruby "$w/patch719s.rb" \
@@ -379,6 +674,7 @@ jobs:
 
 
           old = get(s / 'inventory/runtime-v71.json')
+          occl = get(w / 'occl.json')
 
           assert get(w / 'patch719s.json')['slots'] == [28, 97]
 
@@ -393,7 +689,7 @@ jobs:
 
           t = text(mapping)
 
-          for n in ('Scripts',):
+          for n in ('Scripts', PRE + 'MonsterStats'):
               b = (d / (n + '.rxdata')).read_bytes()
               t, count = re.subn(
                   r'("Data/' + n + r'\.rxdata\?h=)[0-9a-f]{32}(")',
@@ -437,6 +733,7 @@ jobs:
 
           changed = {
               'knight/gameasync/Data/Scripts.rxdata',
+              f'knight/gameasync/Data/{PRE}MonsterStats.rxdata',
               'knight/gameasync/mapping.js',
               'knight/js/sl-assets-v229r115.js',
               'knight/index.html'
@@ -469,7 +766,7 @@ jobs:
           db = {x['name']: x for x in get(r / 'data/manifest.json')}
 
           assert db.keys() == da.keys()
-          assert {k for k in da if da[k] != db[k]} == set()
+          assert {k for k in da if da[k] != db[k]} == {f'{PRE}MonsterStats.rxdata'}
 
           hist = s / 'library/history/v719-before-footpoint'
           hist.mkdir()
@@ -509,7 +806,10 @@ jobs:
               changed_runtime_files=sorted(changed),
               changed_script_slots=slots,
               sheet_foot='slot 28 uses SL615_SHEET_GEOMETRY on maps 45 and 46 as on 47 and 48',
-              wall_fade_log='slot 97 prints SL718FADE|bands|x,y when the number of translucent bands changes',
+              wall_base=dict(rule='each 4-direction step whose feet cross a Layer4 wall base is closed; none is reopened',
+                             floors={m: {k: v for k, v in occl[m].items() if k not in ('mask', 'behind')} for m in ('45', '46')}),
+              behind_wall='a character whose 12x32 px body overlaps a wall standing in front is drawn at opacity 135 above the walls',
+              wall_logs='slot 97 prints SL717DEPTH|set|cx,cy|bands per band set load, SL717DEPTH|error|... on a load failure, and SL718FADE|bands|x,y when the number of translucent bands changes',
               mobile_gameplay_verified=False
           )
 
@@ -519,7 +819,7 @@ jobs:
           dst = s / 'tools/v719-footpoint'
           dst.mkdir()
 
-          for n in ('patch719s.rb', 'finish.py'):
+          for n in ('occl719.py', 'occl.json', 'patch719.rb', 'patch719s.rb', 'finish.py'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
@@ -527,7 +827,11 @@ jobs:
                   '\n## V7.19 Dungeon character foot points\n'
                   'Slot 28 draws character sheets from their measured foot point (SL615_SHEET_GEOMETRY) on maps 45 '
                   'and 46, as on Maps 47 and 48, so the party stands on its cell instead of up to 22 px above it. '
-                  'Slot 97 prints SL718FADE|bands|x,y when the number of translucent wall bands changes.\n'
+                  'tools/v719-footpoint/occl719.py closes each dungeon step that crosses a Layer4 wall base (one step '
+                  'per crossing, none reopened) and marks the cells where a body stands behind a wall '
+                  '(SL719_BEHIND); there slot 28 draws the character at opacity 135 above the walls. '
+                  'Slot 97 logs each wall band set load (SL717DEPTH|set), band load failures (SL717DEPTH|error) and '
+                  'each change in the number of translucent wall bands (SL718FADE).\n'
               )
 
           print('PASS organized source synchronized; changed slots', slots)
@@ -720,7 +1024,16 @@ jobs:
             texts.select{|x|x.include?("puts('SL718FADE|'")}.size==1 &&
             texts[97].include?("      puts('SL718FADE|'+n.to_s+'|'+$game_player.x.to_s+','+$game_player.y.to_s)\n")
 
-          puts 'PASS sheet foot points and wall fade log'
+          raise 'wall band log' unless
+            texts.select{|x|x.include?("puts('SL717DEPTH|")}.size==1 &&
+            texts[97].scan("puts('SL717DEPTH|").size==2 &&
+            !texts[97].include?("p 'SL717 DEPTH LOAD ERROR")
+
+          raise 'behind-wall translucency' unless
+            texts.select{|x|x.include?("SL71_DATA['SL719_BEHIND']")}.size==1 &&
+            texts[28].include?("    if @sl719_behind\n      self.opacity=135 if self.opacity>135\n      self.z+=5000\n    end\n")
+
+          puts 'PASS sheet foot points, behind-wall translucency, wall band and fade logs'
 
           puts 'PASS runtime structure and SLNav'
           puts 'PASS all 137 Ruby scripts'
