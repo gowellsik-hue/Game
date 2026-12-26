@@ -1,4 +1,4 @@
-name: "audit-sanctuary-maps.yml | V6.15 | Universal Original Map Extraction"
+name: "audit-sanctuary-maps.yml | V6.16 | Universal Original Map Extraction"
 
 "on":
   workflow_dispatch:
@@ -287,7 +287,7 @@ jobs:
           print('PASS source SHA256, coverage and Layer3 validation')
           PY
 
-      - name: Analyze Layer1 and Layer4 against the site dungeon layers
+      - name: Analyze Layer1, Layer4 and Layer5 against the site dungeon layers
         shell: bash
         run: |
           set -euo pipefail
@@ -298,6 +298,12 @@ jobs:
           # Layer4 (objects) from the original Tile.pak, compares the render with the
           # site's dungeon floor (C) and wall (W) layers, and finds every Layer4 group's
           # footprint and base (the lowest drawn row of each column of the group).
+          # V6.16: also reads Layer5 to Layer8 of every S32 block as the L1MapViewer
+          # parser does: Layer5 (transparency / disappear settings: X in half cells
+          # 0-127, Y 0-63, the Layer4 GroupId it acts on, type), Layer6 (tile list),
+          # Layer7 (portals: name, X in half cells, Y, target map, portal id), Layer8
+          # (effects).
+          import collections
           import gzip
           import io
           import json
@@ -402,6 +408,12 @@ jobs:
           floor = []   # (hx, y, tile, index)
           objs = []    # (hx, y, layer, tile, index, group)
           groups = 0
+          group_gid = {}   # audit group number -> original Layer4 GroupId
+          layer5 = []      # (block, hx, y, game x, GroupId, type)
+          layer6 = {}
+          layer7 = []
+          layer8 = []
+          tails = {}
           for path in sorted((SRC / 'map' / str(MAP_ID)).glob('*.s32')):
               stem = path.stem.lower()
               d = path.read_bytes()
@@ -419,11 +431,66 @@ jobs:
                   gid, bc = struct.unpack_from('<hh', d, p)
                   p += 4
                   groups += 1
+                  group_gid[groups] = gid
                   for _ in range(bc):
                       x, y, lay, i, t, _u = struct.unpack_from('<BBBBHB', d, p)
                       p += 7
                       objs.append((bx * 2 + x, by + y, lay, t, i, groups))
+              # Layer5: int32 count, then X, Y (bytes), GroupId (u16), type (byte)
+              n5 = struct.unpack_from('<i', d, p)[0]
+              p += 4
+              assert 0 <= n5 and p + 5 * n5 <= len(d), ('Layer5', stem, n5)
+              for _ in range(n5):
+                  x, y, oi, ty = struct.unpack_from('<BBHB', d, p)
+                  p += 5
+                  layer5.append((stem, bx * 2 + x, by + y, bx + x // 2, oi, ty))
+              # Layer6: int32 count, then int32 tile numbers
+              n6 = struct.unpack_from('<i', d, p)[0]
+              p += 4
+              assert 0 <= n6 and p + 4 * n6 <= len(d), ('Layer6', stem, n6)
+              layer6[stem] = list(struct.unpack_from(f'<{n6}i', d, p))
+              p += 4 * n6
+              # Layer7: u16 count, then name length, name, X, Y (bytes), target map (u16), portal id (int32)
+              n7 = struct.unpack_from('<H', d, p)[0]
+              p += 2
+              for _ in range(n7):
+                  ln = d[p]
+                  name = d[p + 1:p + 1 + ln].decode('latin-1')
+                  x, y, tm, pid = struct.unpack_from('<BBHi', d, p + 1 + ln)
+                  p += 1 + ln + 8
+                  layer7.append((stem, name, bx + x // 2, by + y, tm, pid))
+              # Layer8: u16 count (high bit: 4 more bytes each), then sprite, X, Y (u16)
+              n8 = struct.unpack_from('<H', d, p)[0]
+              p += 2
+              ext = n8 >= 0x8000
+              n8 &= 0x7fff
+              for _ in range(n8):
+                  sp, x, y = struct.unpack_from('<HHH', d, p)
+                  e8 = struct.unpack_from('<i', d, p + 6)[0] if ext else 0
+                  p += 10 if ext else 6
+                  layer8.append((stem, sp, x, y, e8))
+              assert p <= len(d), ('S32 layers past the end', stem)
+              tails[stem] = len(d) - p
           report['layer4'] = dict(groups=groups, pieces=len(objs))
+          gids = set(group_gid.values())
+          report['layer5'] = dict(
+              items=len(layer5),
+              types=dict(collections.Counter(str(it[5]) for it in layer5)),
+              groups=len({it[4] for it in layer5}),
+              groupsFoundInLayer4=len({it[4] for it in layer5} & gids),
+              blocks=len({it[0] for it in layer5}))
+          report['layer6'] = dict(blocks=len(layer6), tiles=len({v for vs in layer6.values() for v in vs}))
+          report['layer7'] = [list(it) for it in layer7]
+          report['layer8'] = dict(items=len(layer8))
+          report['bytesAfterLayer8'] = dict(collections.Counter(str(v) for v in tails.values()))
+          with gzip.open(OUT / 'layer5.json.gz', 'wt') as f:
+              json.dump(dict(
+                  columns=['block', 'hx', 'y', 'x', 'group', 'type'],
+                  layer5=[list(it) for it in layer5],
+                  auditGroupToGroupId=group_gid,
+                  layer6=layer6,
+                  layer7=[list(it) for it in layer7],
+                  layer8=[list(it) for it in layer8]), f)
 
 
           def anchor2(hx, y):
@@ -558,6 +625,26 @@ jobs:
               json.dump(dict(bounds=bounds, tall=sorted(tall), bases=base_rows), f)
           with gzip.open(OUT / 'layer4-pieces.json.gz', 'wt') as f:
               json.dump(objs, f)
+          # Layer5 view: the groups that Layer5 names (purple type 0, red type 1,
+          # yellow other types) and the Layer5 coordinates (white dots), on the floor.
+          l5type = {}
+          for it in layer5:
+              l5type.setdefault(it[4], it[5])
+          view = full_h.copy()
+          gid_of = np.zeros(int(obj_g.max()) + 1, np.int32) - 1
+          for a, b in group_gid.items():
+              gid_of[a] = b
+          gview = gid_of[gid_h]
+          for gval, ty in l5type.items():
+              sel = gview == gval
+              colour = np.array((180, 0, 255) if ty == 0 else (255, 80, 80) if ty == 1 else (255, 220, 0))
+              view[sel] = (view[sel] * 0.45 + colour * 0.55).astype(np.uint8)
+          for it in layer5:
+              u = 12 * (it[3] + it[2]) - 784128 + 12
+              v = 6 * (it[2] - it[3]) + G['yoff'] + 6
+              if 2 <= u < AW - 2 and 2 <= v < AH - 2:
+                  view[v - 2:v + 3, u - 2:u + 3] = 255
+          Image.fromarray(view).save(OUT / 'layer5-view.jpg', quality=90)
           report['groupsDrawn'] = len(bounds)
           report['tallGroups'] = len(tall)
           report['rpgCellsOnGroups'] = int((gid_tiles > 0).sum())
@@ -570,7 +657,7 @@ jobs:
               Image.fromarray(a).resize((1040, 680), Image.NEAREST).save(OUT / f'overlay-{name}-bases.png')
 
           (OUT / 'layers-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False))
-          print('PASS layer analysis', json.dumps({k: v for k, v in report.items() if k not in ('layer4VsSiteW', 'sitePack')}))
+          print('PASS layer analysis', json.dumps({k: v for k, v in report.items() if k not in ('layer4VsSiteW', 'sitePack', 'layer7')}))
           PY
           python3 -m py_compile /tmp/analyze-layers.py
           python3 -u /tmp/analyze-layers.py source layers
