@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.19 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.20 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Find the V7.18 run
+      - name: Find the V7.19 run
         id: base
         shell: bash
         env:
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
 
           ids=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=23dd6beae3745f1efc579646b77b6c0e46ecaa48&status=success&per_page=100" \
+            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=a9f2f2ac3677abba49a4881fecdb38655b368439&status=success&per_page=100" \
             --jq '.workflow_runs[].id')
 
           echo "$ids"
@@ -42,7 +42,7 @@ jobs:
 
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
-          echo "PASS V7.18 run $run"
+          echo "PASS V7.19 run $run"
 
       - uses: actions/download-artifact@v4
         with:
@@ -62,7 +62,7 @@ jobs:
           path: /tmp/sl71/baseline
 
 
-      - name: Prepare exact V7.18 baseline
+      - name: Prepare exact V7.19 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -205,25 +205,30 @@ jobs:
               'tools/v718-strictwalk/runs718.py',
               'tools/v718-strictwalk/patch718.rb',
               'tools/v718-strictwalk/patch718s.rb',
-              'tools/v718-strictwalk/finish.py'
+              'tools/v718-strictwalk/finish.py',
+              'inventory/verification-v719.json',
+              'tools/v719-footpoint/occl719.py',
+              'tools/v719-footpoint/patch719.rb',
+              'tools/v719-footpoint/patch719s.rb',
+              'tools/v719-footpoint/finish.py'
           ):
               assert (w/'source'/name).is_file(),name
 
-          assert (w/'source/library/history/v718-before-strictwalk').is_dir()
-          assert not (w/'source/library/history/v719-before-footpoint').exists()
-          assert not (w/'source/tools/v719-footpoint').exists()
+          assert (w/'source/library/history/v719-before-footpoint').is_dir()
+          assert not (w/'source/library/history/v720-before-wallover').exists()
+          assert not (w/'source/tools/v720-wallover').exists()
 
           html=(site/'knight/index.html').read_text(encoding='utf-8')
 
-          assert html.count("var VERSION='V7.18';")==1
+          assert html.count("var VERSION='V7.19';")==1
           assert html.count('<script id="sl-log-v76">')==1
 
-          print('PASS exact V7.18 baseline')
+          print('PASS exact V7.19 baseline')
           print('PASS all 137 archived scripts')
           PYTHON_EOF
 
 
-      - name: Dungeon wall-base cells, foot points and translucency
+      - name: Dungeon steps from the layer and walls over characters
         shell: bash
         env:
           BASE_RUN: ${{ steps.base.outputs.run }}
@@ -232,163 +237,288 @@ jobs:
 
           w=/tmp/sl71
 
-          python3 -m pip install --user --break-system-packages --quiet numpy pillow
-
-          cat > "$w/occl719.py" <<'SL719_OCCL'
-          # V7.19: wall bases from the original Layer4 block movement. The wall layer is
-          # split by base row (V7.17 depth bands); the bottom edge of each band region in
-          # a column (wall above, floor or another wall's band below) is a wall base.
-          # Base runs narrower than 12 px (floor specks) are dropped. With 4-direction
-          # moves each crossing closes exactly one step: a down step when the base lies in
-          # the feet's column within (y, y+16], a right step when it lies in the feet's
-          # row within (x, x+16]. No step is opened again. Finally the cells where a
-          # character's body (12x32 px) stands behind a wall are marked for translucent
-          # drawing.
-          #   ARGV: V7.17 depth.json, V7.18 dungeon.json, panorama dir, output json
+          cat > "$w/steps720.py" <<'SL720_STEPS'
+          # V7.20: dungeon step tables exactly as the source viewer (생츄어리 원본 S32·R94
+          # 통행 데이터 대조 HTML) reads the original layer: the S32 Layer3 pass value of
+          # each original coordinate (open when not 0 and not 255; bit 1 y-1, 2 y+1,
+          # 4 x-1, 8 x+1, an edge open when both ends allow it) and, on floor 1, the R94
+          # approved direction exceptions. Coordinates go to the screen and to RPG cells
+          # as in the viewer: u = 12(x+y) - 784128 + 12, v = 6(y-x) + yoff + 6,
+          # cell = (floor(u/16), floor(v/16)). An RPG cell is walkable when an open
+          # original coordinate falls in it. A 4-direction step between two walkable
+          # cells is open when an original coordinate in one reaches an original
+          # coordinate in the other over one or two open original edges. Then every
+          # step whose feet path crosses a Layer4 wall base is closed (WALL_BASE_CUTS:
+          # the bases of the Layer4 groups from the map audit, layer4-group-bases.png,
+          # pieces at least 24 px wide; a step is cut when a base pixel lies on the line
+          # between the two feet points). Nothing is opened by hand; stairs or portals
+          # that these cuts leave unreachable are only reported.
+          #   ARGV: output json
           import base64
           import json
           import sys
-          from pathlib import Path
+          import zlib
+          from collections import deque
 
-          import numpy as np
-          from PIL import Image
-
-          DEPTH, PLAN, PANO, OUT = (Path(a) for a in sys.argv[1:5])
-          SIZE = {'45': (9, 5), '46': (11, 6)}
-          EXPECTED = {'45': dict(cut=887, reach=1456), '46': dict(cut=1029, reach=4860)}
-          MIN_RUN = 12
+          OX, OY = 32576, 32704
+          FLOORS = {'45': dict(w=256, h=256, rw=288, rh=144, yoff=378),
+                    '46': dict(w=320, h=256, rw=336, rh=168, yoff=762)}
+          EXPECTED = {'45': dict(walk=4012, reach=3996, cuts=323, reach_after=3784),
+                      '46': dict(walk=7146, reach=7061, cuts=409, reach_after=6917)}
+          START = {'45': (97, 73), '46': (83, 94)}
+          PORTALS = {'45': [(96, 73), (153, 72), (165, 75), (188, 64), (159, 48), (203, 76)],
+                     '46': [(82, 94), (141, 125), (147, 127), (142, 121), (146, 115), (162, 64), (167, 62), (200, 60), (227, 59)]}
+          SRC = ((1, 2, 0, -1), (2, 1, 0, 1), (4, 8, -1, 0), (8, 4, 1, 0))
+          RPG4 = ((1, 8, -1, 1), (2, 4, -1, -1), (4, 2, 1, 1), (8, 1, 1, -1))
           DIRS = ((1, 0, 1), (2, -1, 0), (4, 1, 0), (8, 0, -1))
           REV = {1: 8, 8: 1, 2: 4, 4: 2}
-          depth = json.loads(DEPTH.read_text())['depth']
-          plan = json.loads(PLAN.read_text())
+
+          NATIVE = {
+          '45': """
+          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
+          """,
+          '46': """
+          eNrtnQ17m7wOhpMy8MDY/v+/ti/gL0n+CG13zuru8bWsaUJJuJFtSZbk9/evtcfg7f0vN/ADP/ADP/ADP/ADP/ADP/ADP/ADP/AD
+          P/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/ADP/AD
+          P/ADP/ADP/ADP/ADP/ADP/D7N/g90NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NBut81au8Qn4enN9iYe/KTnuTb5WO59oQ9+kb/ZtHNOxSfh
+          qbiUdC0bva5td8ev9JEPO89kjnPp9HD2PLdWkrD8GP+38ot8Y+lznJ+jN16La9H0uqb0tqsc5mElbidOxo/eLfox+ZxDSCC5DAkr
+          i4JzQUD820FcnHWyhUv2Z7KUW3yoKG70xPRjyN2YhuHn6FUoKX1SyOqvuwR3p4fKB0PUbUYNw8+k/5iA0Vdz212PnyaAa/yatJwx
+          hp9qBPlbTRSpeHFmplcZXjW35e8eP2OKP5ykxO/zMPOvdfE/MYaHVymzL/CLonv2THqSQ/KOm3YMniuRwTHm32KUU3Ta4BQr4ik7
+          4VzlF+dgFWfm6cFl3H8PVZ3zh+OnXXeAO/p8780Tw2ryUCnnYH83Fs5v86PtpQIOzy9d/dmvZJtPE0KLt11+09IRoDX+GVcbY+Xz
+          QSwQwW/OL6nG8Tb21axJs5OFgczbH/MhrvRR9l82ItDbp4axP8RYtHqRmi9lbonWVTCxwvUpYne59Da7cB305Yk8PGAyfxg+YV2/
+          mXH4tUywKY3pujLEVeZpPt140vP57+3xJI9A31qit7B7ePzdVDPFv7P+xy59/3XKVTKsbGmiveZ3nHSeyJ0oJJDO7Huhn9uo04w2
+          /hnJxbjCCFF+cJs7/LzrgHTuY77dvJNmkX9kFL+H52hoxpl9H3IiZPpfUth02cP9n5p6/5X9XuU5aTU9u0MFx86Q/I6BXavS+uCd
+          WGUHZ8+itUysz+MM7fYmH8dk8rp9djT5S/6Dk99qeva9maP+HC2Ll009ntPZo586KTev9b+R/M/Uf9CYF2I/Y57qNWvQ1JY1jirV
+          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
+          """}
+          # one record per cut step: floor (0 = map 45, 1 = map 46), x (u16), y, step bit (1 down, 4 right)
+          WALL_BASE_CUTS = """
+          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
+          vJ4=
+          """
+          R94_MASKS = """
+          eNoNyFtXqgoABOCHeZ3/drxUpnhDM+OYkdttZGl5wdBE2UrgVg4qiaaZ9hdPa82a9c0YASwD7AfpB/EdhBOCG2IwzEgYQpi7MPZh
+          focxOoF5wsQp8qfonfJwiskZnDMuziBFoEToRWCeY3JO5xyLcx7OEY1SjKIQRTnKxyjaUWhRBmIcxWDGeIxBEJASWBRQEugIOAoI
+          xKnEocYxitOO4xhHJIFcgkoCzwk0E3QSvE5SSaKa5FsSdpLfSQgppFIsp1BJcZqCk+IiBS/FQJqtNMZp2Gk6aYZFRETWRdoiHZGu
+          iFaGbxnYGboZ5LOQshxk6WaxyFK6YDCHcI5iDlKOfg6bHP+5ZPAS40u8/SCPcJ7ZPKQ8y3koeS7z8H+eK0hXvL7C7RWzEnIS8xIk
+          iYqEqsSuBFvCXoJcQKnAYQF2gffXeL2md02xiGyR8yKWRW5/fMPLG6g36N4wKEOUkZVZl9GUacuYyVzKeJe5kbGV+fsW97dc3TJa
+          glCiXsKwxHEJdonzElYlHkqo/sLqF4tllMqs/ma+Qr2C7wokhWUFdwrvFdQUdhR0FUr3HN1TqvKuiocqn6voPMB6QPIRgRpjNcRr
+          TNdQrqFRo1GDVaNYR77Of+u4qdOo46OOfZ2/n2A8YfTE1RPWTww9I9SA0KDdgNtgqImTJi+a+LfJXRP7Jr+bSLQgtii3sG5x18Jl
+          m3dtttvYtSGoSKiUVMgqgx1WO3js8LmDdofLDt47DL4w8gLhhYMXjF4Y1HiiQdFQ1fio4VmjrcHVuNGw1Zjrst/FoMtgj34Pmx63
+          PXz1mHtF4ZX+K5Q+6334fWz6jOoUdUo6Cjo1HX2dhg5Tp6VjqnOjc69DHLA6QH1Af4DNgKEhE0OIQz4P0R5yPIQ15GIIb8iQwdAf
+          Tv/A+cPWCOqIkTGkMW7GHIxhjDkZ0xujYqJqsmGiZVI18WLSN2m8YfRG6w0ZCxWLNQsNi68WIjaiNjM2BjYMm5aNyc+c4GLC4gTl
+          Cd9//JfGX1xM+TBFbcruFK9TGlN8TxGdsTxDdwZjBmvG6QzujEGHooOsw64D3eHGwdbh4af/Y9GF7PLBxZPLlgvV5buLrcvQHJE5
+          hDnlOdU5+3NM53DmFBYsLCAv2FhAXXC/gLCkuERvif6SuyVCHk88nHnMeMh5vPPw6HHoYeyx/I6PdzyuEPDZ8dHzafqwfC58rHye
+          rRFbM7dGYU1zjd4GxobmBt6G9x9ofND4yZbuFostvS1WW8Z2uNrhdse7HVs7ap8YfXL6CfeTq0/c7qnuqe2hflH7gvXFxAHpAysH
+          qAeGjzg9MnpE9gjpyN4R7pGrI/4H3pXSkg==
+          """
 
 
-          def comps(m):
-              rh, rw = m.shape
-              part = -np.ones((rh, rw), int)
-              sizes = []
-              for sy in range(rh):
-                  for sx in range(rw):
-                      if m[sy, sx] == 31 or part[sy, sx] >= 0:
-                          continue
-                      k = len(sizes)
-                      part[sy, sx] = k
-                      st = [(sx, sy)]
-                      n = 0
-                      while st:
-                          x, y = st.pop()
-                          n += 1
-                          for bit, dx, dy in DIRS:
-                              if not m[y, x] & bit and part[y + dy, x + dx] < 0:
-                                  part[y + dy, x + dx] = k
-                                  st.append((x + dx, y + dy))
-                      sizes.append(n)
-              return part, sizes
+          def unpack(s):
+              return zlib.decompress(base64.b64decode(''.join(s.split())))
 
 
-          def wide_runs(bl):
-              # Keep 8-connected base pieces at least MIN_RUN px wide.
-              ys, xs = np.nonzero(bl)
-              idx = {(y, x): i for i, (y, x) in enumerate(zip(ys.tolist(), xs.tolist()))}
-              parent = list(range(len(idx)))
-
-              def find(i):
-                  while parent[i] != i:
-                      parent[i] = parent[parent[i]]
-                      i = parent[i]
-                  return i
-              for (y, x), i in idx.items():
-                  for dy, dx in ((0, 1), (1, -1), (1, 0), (1, 1)):
-                      j = idx.get((y + dy, x + dx))
-                      if j is not None:
-                          a, b = find(i), find(j)
-                          if a != b:
-                              parent[a] = b
-              lo = {}
-              hi = {}
-              for (y, x), i in idx.items():
-                  r = find(i)
-                  lo[r] = min(lo.get(r, x), x)
-                  hi[r] = max(hi.get(r, x), x)
-              out = np.zeros_like(bl)
-              for (y, x), i in idx.items():
-                  r = find(i)
-                  if hi[r] - lo[r] + 1 >= MIN_RUN:
-                      out[y, x] = True
-              return out
-
-
+          mb = unpack(R94_MASKS)
+          cb = unpack(WALL_BASE_CUTS)
+          assert len(cb) % 5 == 0
+          CUTS = {'45': [], '46': []}
+          for i in range(0, len(cb), 5):
+              CUTS[str(45 + cb[i])].append((cb[i + 1] | cb[i + 2] << 8, cb[i + 3], cb[i + 4]))
+          masks = {(OX + mb[i], OY + mb[i + 1]): mb[i + 2] for i in range(0, len(mb), 3)}
           out = {}
-          for mid, (cols, rows) in SIZE.items():
-              K = np.full((rows * 512, cols * 512), -1, np.int16)
-              for key, rs in depth[mid].items():
-                  cx, cy = (int(v) for v in key.split(','))
-                  alpha = {}
-                  for k, part_, ay, dy, h in rs:
-                      if part_ not in alpha:
-                          alpha[part_] = np.asarray(Image.open(PANO / f'SLTI_{mid}_D_C{cx}_{cy}_{part_}.png').convert('RGBA'))[:, :, 3] > 0
-                      a = alpha[part_][ay:ay + h]
-                      reg = K[cy * 512 + dy:cy * 512 + dy + h, cx * 512:cx * 512 + 512]
-                      reg[a] = np.maximum(reg[a], k)
-              below = np.vstack([K[1:], np.full((1, K.shape[1]), -1, K.dtype)])
-              bases = wide_runs((K >= 0) & (below != K))
-              f = plan['floors'][mid]
-              rw, rh = f['rw'], f['rh']
-              m0 = np.frombuffer(base64.b64decode(f['mask']), np.uint8).reshape(rh, rw)
-              m = m0.copy()
-              cut = 0
-              for gy in range(rh):
-                  for gx in range(rw):
-                      if m0[gy, gx] == 31:
-                          continue
-                      px, py = gx * 16 + 8, gy * 16 + 16
-                      if not m0[gy, gx] & 1 and bases[py + 1:py + 17, px].any():
-                          m[gy, gx] |= 1
-                          m[gy + 1, gx] |= 8
-                          cut += 1
-                      if not m0[gy, gx] & 4 and bases[py, px + 1:px + 17].any():
-                          m[gy, gx] |= 4
-                          m[gy, gx + 1] |= 2
-                          cut += 1
-              if mid == '45':
-                  start = tuple(plan['entry'])
-              else:
-                  start = tuple(next(l['to'][1:] for l in plan['links']['45'] if l['name'] == 'DOWN'))
-              part, sizes = comps(m)
-              reach = int(sizes[part[start[1], start[0]]])
-              assert (cut, reach) == (EXPECTED[mid]['cut'], EXPECTED[mid]['reach']), (mid, cut, reach)
-              behind = np.zeros((rh, rw), np.uint8)
-              for gy in range(rh):
-                  for gx in range(rw):
-                      if m[gy, gx] == 31:
-                          continue
-                      fx, fy = gx * 16 + 8, gy * 16 + 16
-                      if (K[max(fy - 32, 0):fy, max(fx - 6, 0):fx + 7] > gy).any():
-                          behind[gy, gx] = 1
-              out[mid] = dict(rw=rw, rh=rh, mask=base64.b64encode(m.tobytes()).decode(),
-                              behind=base64.b64encode(behind.tobytes()).decode(), steps_cut=cut,
-                              reachable=reach, walk=int((m != 31).sum()), parts=len(sizes), behind_cells=int(behind.sum()))
-              print('PASS wall-base steps', mid, 'cut', cut, 'reachable from start', reach,
-                    'of', int((m != 31).sum()), 'behind', int(behind.sum()))
-          OUT.write_text(json.dumps(out))
-          SL719_OCCL
+          for mid, f in FLOORS.items():
+              w, h, rw, rh, yoff = f['w'], f['h'], f['rw'], f['rh'], f['yoff']
+              n = unpack(NATIVE[mid])
+              assert len(n) == w * h, mid
 
-          python3 "$w/occl719.py" \
-            "$w/source/tools/v717-wallfix/depth.json" \
-            "$w/source/tools/v718-strictwalk/dungeon.json" \
-            "$w/site/knight/gameasync/Graphics/Panoramas" \
-            "$w/occl.json" \
-            | tee "$w/diagnostics/occl.txt"
+              def raw(x, y):
+                  i, j = x - OX, y - OY
+                  return n[j * w + i] if 0 <= i < w and 0 <= j < h else None
 
-          cat > "$w/patch719.rb" <<'SL719_DATA'
+              def op(v):
+                  return v is not None and v != 0 and v != 255
+
+              def mk(x, y):
+                  return masks.get((x, y), 0) if mid == '45' else 0
+
+              def cell(x, y):
+                  u = 12 * (x + y) - 784128 + 12
+                  v = 6 * (y - x) + yoff + 6
+                  return (u // 16, v // 16)
+
+              def nb(x, y):
+                  for bit, rev, dx, dy in SRC:
+                      a, b = raw(x, y), raw(x + dx, y + dy)
+                      if op(a) and op(b) and a & bit and b & rev:
+                          yield (x + dx, y + dy)
+                  if mid == '45':
+                      for bit, obit, dx, dy in RPG4:
+                          nx, ny = x + dx, y + dy
+                          s, d = mk(x, y), mk(nx, ny)
+                          if (s or d) and not (s and d):
+                              if (bool(s & bit) and op(raw(nx, ny))) if s else (bool(d & obit) and op(raw(x, y))):
+                                  yield (nx, ny)
+
+              coords = [(x, y) for y in range(OY, OY + h) for x in range(OX, OX + w) if op(raw(x, y)) or mk(x, y)]
+              walk = [[False] * rw for _ in range(rh)]
+              for x, y in coords:
+                  gx, gy = cell(x, y)
+                  if 0 <= gx < rw and 0 <= gy < rh:
+                      walk[gy][gx] = True
+              links = set()
+              for p in coords:
+                  a = cell(*p)
+                  for q in nb(*p):
+                      for r in [q] + [r for r in nb(*q) if r != p]:
+                          b = cell(*r)
+                          if a != b:
+                              links.add((a, b))
+              m = bytearray(31 if not walk[gy][gx] else 15 for gy in range(rh) for gx in range(rw))
+              for (ax, ay), (bx, by) in links:
+                  for bit, dx, dy in DIRS:
+                      if (bx - ax, by - ay) == (dx, dy) and 0 <= bx < rw and 0 <= by < rh and walk[ay][ax] and walk[by][bx]:
+                          m[ay * rw + ax] &= 255 ^ bit
+                          m[by * rw + bx] &= 255 ^ REV[bit]
+              def reach():
+                  st = START[mid]
+                  seen = {st}
+                  q = deque([st])
+                  while q:
+                      x, y = q.popleft()
+                      for bit, dx, dy in DIRS:
+                          c = (x + dx, y + dy)
+                          if not m[y * rw + x] & bit and c not in seen:
+                              seen.add(c)
+                              q.append(c)
+                  return seen
+
+              seen = reach()
+              for p in PORTALS[mid]:
+                  assert p in seen, (mid, p)
+              walk_n = sum(map(sum, walk))
+              for x, y, bit in CUTS[mid]:
+                  assert bit in (1, 4) and walk[y][x], (mid, x, y, bit)
+                  dx, dy, rb = (0, 1, 8) if bit == 1 else (1, 0, 2)
+                  assert walk[y + dy][x + dx] and not m[y * rw + x] & bit, (mid, x, y, bit)
+                  m[y * rw + x] |= bit
+                  m[(y + dy) * rw + x + dx] |= rb
+              after = reach()
+              res = dict(walk=walk_n, reach=len(seen), cuts=len(CUTS[mid]), reach_after=len(after))
+              assert res == EXPECTED[mid], (mid, res)
+              cut_off = [p for p in PORTALS[mid] if p not in after]
+              out[mid] = dict(rw=rw, rh=rh, mask=base64.b64encode(bytes(m)).decode(), cut_off=cut_off, **res)
+              print('PASS layer step table', mid, res, 'stairs/portals cut off by the wall bases:', cut_off or 'none')
+          with open(sys.argv[1], 'w') as fh:
+              json.dump(out, fh)
+          SL720_STEPS
+
+          python3 "$w/steps720.py" "$w/steps.json" \
+            | tee "$w/diagnostics/steps.txt"
+
+          cat > "$w/patch720.rb" <<'SL720_DATA'
           require 'json'
           require 'base64'
 
-          # V7.19: dungeon maps 45 and 46 take the wall-base step table (steps across a
-          # Layer4 wall base are closed, none reopened) in TERRAIN_MASKS; plus the
-          # table of cells where a character's body stands behind a wall
-          # (SL719_BEHIND: [width, height, one byte per cell]).
-          #   ARGV: Data dir, occl.json, report path
+          # V7.20: dungeon maps 45 and 46 take the step table read from the original
+          # layer as the source viewer reads it (steps720.py): the map files' passage
+          # tiles (384 walkable, 385 blocked) and TERRAIN_MASKS. Events stay as they are;
+          # every portal must stand on a walkable cell.
+          #   ARGV: Data dir, steps.json, report path
 
           data_dir=ARGV.fetch(0)
           plan=JSON.parse(File.read(ARGV.fetch(1)))
@@ -425,19 +555,22 @@ jobs:
           iv=->(o,k){o.instance_variable_get(k)}
           made={}
 
-          # Only step bits change: walkable cells stay as in V7.18, so the map files keep
-          # their tile data; their portal events must stand on walkable cells.
           %w[45 46].each do |mid|
             f=plan.fetch(mid)
             rw,rh=f['rw'],f['rh']
             mask=Base64.decode64(f['mask'])
             raise "mask size #{mid}" unless mask.bytesize==rw*rh
-            map=load_any(File.binread(path['Map0'+mid]))
-            t=iv[iv[map,:@data],:@raw]
+            raw=File.binread(path['Map0'+mid])
+            map=load_any(raw)
+            raise "Map0#{mid} round trip" unless Marshal.dump(map)==raw
+            table=iv[map,:@data]
+            t=iv[table,:@raw]
+            raise "Map0#{mid} table header" unless t[0,20].unpack('V5')==[3,rw,rh,3,rw*rh*3]
             cells=t[20..-1].unpack('v*')
-            (0...rw*rh).each do |i|
-              raise "walkable cells changed #{mid} #{i}" unless (cells[i]==385)==(mask.getbyte(i)==31)
-            end
+            raise "Map0#{mid} upper layers" unless cells[rw*rh..-1].all?{|c| c==0}
+            before=cells[0,rw*rh].count(384)
+            (0...rw*rh).each{|i| cells[i]=(mask.getbyte(i)==31 ? 385 : 384)}
+            table.instance_variable_set(:@raw,t[0,20]+cells.pack('v*'))
             portals=0
             iv[map,:@events].each_value do |e|
               next unless iv[e,:@name].to_s.start_with?('SL716 ')
@@ -446,16 +579,20 @@ jobs:
               portals+=1
             end
             raise "portals #{mid} #{portals}" unless portals==(mid=='45' ? 6 : 9)
+            out=Marshal.dump(map)
+            File.binwrite(path['Map0'+mid],out)
+            back=load_any(File.binread(path['Map0'+mid]))
+            raise "Map0#{mid} tiles round trip" unless iv[iv[back,:@data],:@raw][20..-1].unpack('v*')[0,rw*rh]==cells[0,rw*rh]
+            after=cells[0,rw*rh].count(384)
+            made['Map0'+mid]={'walkable_before'=>before,'walkable_after'=>after,'portals'=>portals}
+            puts "PASS Map0#{mid} passage tiles from the layer: walkable #{before} -> #{after}"
           end
 
           ms_path=path['MonsterStats']
           raw=File.binread(ms_path)
           ms=load_any(raw)
           raise 'MonsterStats round trip' unless Marshal.dump(ms)==raw
-          data=ms[[-71,0]]
-          raise 'behind table already present' if data.key?('SL719_BEHIND')
-          tm=data['TERRAIN_MASKS']
-          table={}
+          tm=ms[[-71,0]]['TERRAIN_MASKS']
           %w[45 46].each do |mid|
             f=plan.fetch(mid)
             rw,rh=f['rw'],f['rh']
@@ -463,44 +600,29 @@ jobs:
             mask=Base64.decode64(f['mask']).force_encoding('ASCII-8BIT')
             raise "mask unchanged #{mid}" if tm[mid.to_i][2]==mask
             tm[mid.to_i]=[rw,rh,mask]
-            bytes=Base64.decode64(f['behind']).force_encoding('ASCII-8BIT')
-            raise "behind size #{mid}" unless bytes.bytesize==rw*rh
-            n=0
-            bytes.bytesize.times do |i|
-              b=bytes.getbyte(i)
-              raise "behind value #{mid} #{i}" unless b==0 || b==1
-              raise "behind on a blocked cell #{mid} #{i}" if b==1 && mask.getbyte(i)==31
-              n+=b
-            end
-            raise "behind count #{mid}" unless n==f['behind_cells']
-            table[mid.to_i]=[rw,rh,bytes]
-            made['SL719_BEHIND_'+mid]=n
           end
-          data['SL719_BEHIND']=table
           File.binwrite(ms_path,Marshal.dump(ms))
           back=load_any(File.binread(ms_path))[[-71,0]]
-          raise 'behind table round trip' unless back['SL719_BEHIND']==table
           %w[45 46].each do |mid|
             raise "mask round trip #{mid}" unless back['TERRAIN_MASKS'][mid.to_i][2]==Base64.decode64(plan[mid]['mask'])
           end
-          puts "PASS wall-base masks and behind-wall table: #{made.inspect}"
+          puts "PASS layer step tables in TERRAIN_MASKS for maps 45 and 46"
           File.write(report,JSON.generate(made))
-          SL719_DATA
+          SL720_DATA
 
-          ruby "$w/patch719.rb" \
+          ruby "$w/patch720.rb" \
             "$w/site/knight/gameasync/Data" \
-            "$w/occl.json" \
-            "$w/diagnostics/occl-data.json" \
+            "$w/steps.json" \
+            "$w/diagnostics/steps-data.json" \
             | tee "$w/diagnostics/patch-data.txt"
 
-          cat > "$w/patch719s.rb" <<'SL719_SCRIPTS'
+          cat > "$w/patch720s.rb" <<'SL720_SCRIPTS'
           require 'zlib'
           require 'json'
 
-          # V7.19 scripts: on the dungeon maps 45 and 46 character sheets use their
-          # measured foot point, as on Maps 47 and 48; a character behind a wall is drawn
-          # translucent on top of it; the wall bands log each set load, load failures and
-          # each change in the number of translucent bands.
+          # V7.20 scripts: a character behind a dungeon wall is no longer drawn on top of
+          # the wall (V7.19 opacity 135, z+5000); the wall band in front of it stays above
+          # the character and turns translucent (V7.18 wall fade).
 
           path=ARGV.fetch(0)
           out=ARGV.fetch(1)
@@ -530,38 +652,9 @@ jobs:
             texts[i]=raw[i].gsub("\r\n","\n")
           end
 
-          raise unless texts.join.scan('def sl718_fade(').size==1
-          raise if texts.any?{|t|t.include?('sl719') || t.include?('SL718FADE') || t.include?('SL717DEPTH')}
-
-          # The measured foot point of each sheet (SL615_SHEET_GEOMETRY) was used only on
-          # Maps 47 and 48; elsewhere a sheet was drawn from its frame bottom, which puts
-          # the party up to 22 px above the cell they stand on.
-          swap(raw,texts,28,
-            "        if ($game_map.map_id==47 || $game_map.map_id==48) && !@sl68_desk_head\n",
-            "        if ($game_map.map_id==47 || $game_map.map_id==48 || $game_map.map_id==45 || $game_map.map_id==46) && !@sl68_desk_head\n"
-          )
+          raise unless texts.join.scan('@sl719_behind').size==2
 
           swap(raw,texts,28,
-            "      if ($game_map.map_id==47 || $game_map.map_id==48)\n        @character.instance_variable_set(:@sl615_hud_foot",
-            "      if ($game_map.map_id==47 || $game_map.map_id==48 || $game_map.map_id==45 || $game_map.map_id==46)\n        @character.instance_variable_set(:@sl615_hud_foot"
-          )
-
-          swap(raw,texts,97,
-            "          sl718_unsplit(row)\n          row[7]=nil\n        end\n      end\n    end\n  end\n",
-            "          sl718_unsplit(row)\n          row[7]=nil\n        end\n      end\n    end\n"+
-            "    # V7.19: one log line when the number of translucent bands changes.\n"+
-            "    n=want.size\n"+
-            "    if n!=@sl719_logged\n"+
-            "      @sl719_logged=n\n"+
-            "      puts('SL718FADE|'+n.to_s+'|'+$game_player.x.to_s+','+$game_player.y.to_s)\n"+
-            "    end\n"+
-            "  end\n"
-          )
-
-          # A character standing behind a dungeon wall is drawn translucent on top of it,
-          # looked up in SL719_BEHIND only when its cell or the map changes.
-          swap(raw,texts,28,
-            "    self.opacity = @character.opacity\n\n    self.blend_type = @character.blend_type\n",
             "    self.opacity = @character.opacity\n"+
             "    # V7.19: behind a wall on the dungeon maps, drawn translucent above it.\n"+
             "    if @sl719_map!=$game_map.map_id || @sl719_x!=@character.x || @sl719_y!=@character.y\n"+
@@ -575,20 +668,8 @@ jobs:
             "      self.opacity=135 if self.opacity>135\n"+
             "      self.z+=5000\n"+
             "    end\n"+
-            "\n    self.blend_type = @character.blend_type\n"
-          )
-
-          # Depth band load failures went to p (quoted, so the page log never showed
-          # them); each band set load and any failure now reach the log.
-          swap(raw,texts,97,
-            "        p 'SL717 DEPTH LOAD ERROR: '+error.message.to_s\n",
-            "        puts('SL717DEPTH|error|'+error.message.to_s)\n"
-          )
-
-          swap(raw,texts,97,
-            "      @sl717_sets[target]=[bitmaps,sprites]\n      @sl718_dirty=true\n",
-            "      @sl717_sets[target]=[bitmaps,sprites]\n      @sl718_dirty=true\n"+
-            "      puts('SL717DEPTH|set|'+target[0].to_s+','+target[1].to_s+'|'+sprites.size.to_s)\n"
+            "\n    self.blend_type = @character.blend_type\n",
+            "    self.opacity = @character.opacity\n\n    self.blend_type = @character.blend_type\n"
           )
 
           changed=[]
@@ -600,7 +681,8 @@ jobs:
             rows[i][2]=Zlib::Deflate.deflate(raw[i].b)
           end
 
-          raise "Unexpected modified slots #{changed}" unless changed==[28,97]
+          raise "Unexpected modified slots #{changed}" unless changed==[28]
+          raise 'behind drawing left' if texts.any?{|t| t.include?('@sl719_behind') || t.include?('self.z+=5000')}
 
           File.binwrite(path,Marshal.dump(rows))
 
@@ -614,15 +696,15 @@ jobs:
 
           File.write(out,JSON.generate(slots:changed))
 
-          puts 'PASS sheet foot points and behind-wall translucency in slot 28; wall band and fade logs in slot 97'
-          SL719_SCRIPTS
+          puts 'PASS walls stay over characters behind them in slot 28'
+          SL720_SCRIPTS
 
-          ruby "$w/patch719s.rb" \
+          ruby "$w/patch720s.rb" \
             "$w/site/knight/gameasync/Data/Scripts.rxdata" \
-            "$w/patch719s.json" \
+            "$w/patch720s.json" \
             | tee "$w/diagnostics/patch.txt"
 
-          cat > "$w/finish.py" <<'SL719_FINISH'
+          cat > "$w/finish.py" <<'SL720_FINISH'
           from pathlib import Path
           import hashlib
           import json
@@ -674,9 +756,9 @@ jobs:
 
 
           old = get(s / 'inventory/runtime-v71.json')
-          occl = get(w / 'occl.json')
+          steps = get(w / 'steps.json')
 
-          assert get(w / 'patch719s.json')['slots'] == [28, 97]
+          assert get(w / 'patch720s.json')['slots'] == [28]
 
           PRE = 'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
           d = site / 'knight/gameasync/Data'
@@ -689,7 +771,7 @@ jobs:
 
           t = text(mapping)
 
-          for n in ('Scripts', PRE + 'MonsterStats'):
+          for n in ('Scripts', PRE + 'MonsterStats', PRE + 'Map045', PRE + 'Map046'):
               b = (d / (n + '.rxdata')).read_bytes()
               t, count = re.subn(
                   r'("Data/' + n + r'\.rxdata\?h=)[0-9a-f]{32}(")',
@@ -702,18 +784,18 @@ jobs:
 
           t = text(loader)
 
-          assert t.count("var version='V7.18';") == 1
+          assert t.count("var version='V7.19';") == 1
 
-          t = t.replace("var version='V7.18';", "var version='V7.19';")
+          t = t.replace("var version='V7.19';", "var version='V7.20';")
 
           write(loader, t)
 
           t = text(html)
 
-          assert t.count('V7.18') == 5
-          assert t.count("var VERSION='V7.18';") == 1
+          assert t.count('V7.19') == 5
+          assert t.count("var VERSION='V7.19';") == 1
 
-          t = t.replace('V7.18', 'V7.19')
+          t = t.replace('V7.19', 'V7.20')
 
           rel = dpad.relative_to(site).as_posix()
           assert t.count('&h=' + old[rel][:16]) == 1, rel
@@ -734,6 +816,8 @@ jobs:
           changed = {
               'knight/gameasync/Data/Scripts.rxdata',
               f'knight/gameasync/Data/{PRE}MonsterStats.rxdata',
+              f'knight/gameasync/Data/{PRE}Map045.rxdata',
+              f'knight/gameasync/Data/{PRE}Map046.rxdata',
               'knight/gameasync/mapping.js',
               'knight/js/sl-assets-v229r115.js',
               'knight/index.html'
@@ -760,15 +844,15 @@ jobs:
 
           slots = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
 
-          assert slots == [28, 97], slots
+          assert slots == [28], slots
 
           da = {x['name']: x for x in get(s / 'data/manifest.json')}
           db = {x['name']: x for x in get(r / 'data/manifest.json')}
 
           assert db.keys() == da.keys()
-          assert {k for k in da if da[k] != db[k]} == {f'{PRE}MonsterStats.rxdata'}
+          assert {k for k in da if da[k] != db[k]} == {f'{PRE}MonsterStats.rxdata', f'{PRE}Map045.rxdata', f'{PRE}Map046.rxdata'}
 
-          hist = s / 'library/history/v719-before-footpoint'
+          hist = s / 'library/history/v720-before-wallover'
           hist.mkdir()
 
           shutil.copyfile(
@@ -776,7 +860,7 @@ jobs:
               hist / 'function-index.json'
           )
 
-          put(hist / 'runtime-v718.json', old)
+          put(hist / 'runtime-v719.json', old)
 
           funcs = {}
 
@@ -801,41 +885,37 @@ jobs:
           put(s / 'inventory/runtime-v71.json', new)
 
           report = dict(
-              version='V7.19',
+              version='V7.20',
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
               changed_script_slots=slots,
-              sheet_foot='slot 28 uses SL615_SHEET_GEOMETRY on maps 45 and 46 as on 47 and 48',
-              wall_base=dict(rule='each 4-direction step whose feet cross a Layer4 wall base is closed; none is reopened',
-                             floors={m: {k: v for k, v in occl[m].items() if k not in ('mask', 'behind')} for m in ('45', '46')}),
-              behind_wall='a character whose 12x32 px body overlaps a wall standing in front is drawn at opacity 135 above the walls',
-              wall_logs='slot 97 prints SL717DEPTH|set|cx,cy|bands per band set load, SL717DEPTH|error|... on a load failure, and SL718FADE|bands|x,y when the number of translucent bands changes',
+              dungeon_steps={k: {x: v[x] for x in ('walk', 'reach', 'cuts', 'reach_after', 'cut_off')} for k, v in steps.items()},
+              wall_over='slot 28 no longer draws a character behind a dungeon wall above the wall (V7.19 opacity 135, z+5000); '
+                        'the wall band stays above it and turns translucent (V7.18 wall fade)',
               mobile_gameplay_verified=False
           )
 
-          put(s / 'inventory/verification-v719.json', report)
-          put(w / 'diagnostics/verification-v719.json', report)
+          put(s / 'inventory/verification-v720.json', report)
+          put(w / 'diagnostics/verification-v720.json', report)
 
-          dst = s / 'tools/v719-footpoint'
+          dst = s / 'tools/v720-wallover'
           dst.mkdir()
 
-          for n in ('occl719.py', 'occl.json', 'patch719.rb', 'patch719s.rb', 'finish.py'):
+          for n in ('steps720.py', 'steps.json', 'patch720.rb', 'patch720s.rb', 'finish.py'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
               f.write(
-                  '\n## V7.19 Dungeon character foot points\n'
-                  'Slot 28 draws character sheets from their measured foot point (SL615_SHEET_GEOMETRY) on maps 45 '
-                  'and 46, as on Maps 47 and 48, so the party stands on its cell instead of up to 22 px above it. '
-                  'tools/v719-footpoint/occl719.py closes each dungeon step that crosses a Layer4 wall base (one step '
-                  'per crossing, none reopened) and marks the cells where a body stands behind a wall '
-                  '(SL719_BEHIND); there slot 28 draws the character at opacity 135 above the walls. '
-                  'Slot 97 logs each wall band set load (SL717DEPTH|set), band load failures (SL717DEPTH|error) and '
-                  'each change in the number of translucent wall bands (SL718FADE).\n'
+                  '\n## V7.20 Dungeon steps as the source viewer reads the layer, walls over characters\n'
+                  'tools/v720-wallover/steps720.py builds the passage tiles and step tables of maps 45 and 46 from the S32 '
+                  'Layer3 pass values (and the floor 1 R94 exceptions) with the coordinate rule of the source viewer HTML, '
+                  'then closes every step that crosses a Layer4 wall base. Nothing is opened by hand.\n'
+                  'Slot 28 no longer draws a character standing behind a dungeon wall on top of the wall; the wall band '
+                  'in front stays above the character and turns translucent (V7.18 wall fade).\n'
               )
 
           print('PASS organized source synchronized; changed slots', slots)
-          SL719_FINISH
+          SL720_FINISH
 
           python3 "$w/finish.py" "$w" "$BASE_RUN" \
             | tee "$w/diagnostics/sync.txt"
@@ -1029,11 +1109,10 @@ jobs:
             texts[97].scan("puts('SL717DEPTH|").size==2 &&
             !texts[97].include?("p 'SL717 DEPTH LOAD ERROR")
 
-          raise 'behind-wall translucency' unless
-            texts.select{|x|x.include?("SL71_DATA['SL719_BEHIND']")}.size==1 &&
-            texts[28].include?("    if @sl719_behind\n      self.opacity=135 if self.opacity>135\n      self.z+=5000\n    end\n")
+          raise 'character drawn over walls' if
+            texts.any?{|x| x.include?('@sl719_behind') || x.include?('self.z+=5000')}
 
-          puts 'PASS sheet foot points, behind-wall translucency, wall band and fade logs'
+          puts 'PASS sheet foot points, walls over characters, wall band and fade logs'
 
           puts 'PASS runtime structure and SLNav'
           puts 'PASS all 137 Ruby scripts'
@@ -1081,9 +1160,9 @@ jobs:
 
           t=(w/'site/knight/index.html').read_text(encoding='utf-8')
 
-          assert 'V7.18' not in t
-          assert t.count('V7.19')==5
-          assert t.count("var VERSION='V7.19';")==1
+          assert 'V7.19' not in t
+          assert t.count('V7.20')==5
+          assert t.count("var VERSION='V7.20';")==1
           assert t.count("recent.push([performance.now(),name+(n>1?'#'+n:'')]);")==1
           assert t.count("if(o.length)t+='|open '")==1
           assert t.count('<script id="sl-log-v76">')==1
@@ -1094,9 +1173,9 @@ jobs:
 
           l=(w/'site/knight/js/sl-assets-v229r115.js').read_text(encoding='utf-8')
 
-          assert l.count("var version='V7.19';")==1
+          assert l.count("var version='V7.20';")==1
 
-          print('PASS page and loader version V7.19')
+          print('PASS page and loader version V7.20')
           PYTHON_EOF
 
           python3 - "$w" <<'PYTHON_EOF'
