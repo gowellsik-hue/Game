@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.23 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.24 | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Find the V7.22 run
+      - name: Find the V7.23 run
         id: base
         shell: bash
         env:
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
 
           ids=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=756801efc67ea831c82d1416932c7a76181d2bda&status=success&per_page=100" \
+            "repos/${{ github.repository }}/actions/workflows/build-slknight-web.yml/runs?head_sha=5d45a80d3bf32e4cde47500c775fd56afa7d2232&status=success&per_page=100" \
             --jq '.workflow_runs[].id')
 
           echo "$ids"
@@ -42,7 +42,7 @@ jobs:
 
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
-          echo "PASS V7.22 run $run"
+          echo "PASS V7.23 run $run"
 
       - uses: actions/download-artifact@v4
         with:
@@ -62,7 +62,7 @@ jobs:
           path: /tmp/sl71/baseline
 
 
-      - name: Prepare exact V7.22 baseline
+      - name: Prepare exact V7.23 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -227,6 +227,9 @@ jobs:
               'tools/v722-8move/stick722.js',
               'tools/v722-8move/finish722.py',
               'tools/v722-8move/d8table.json',
+              'inventory/verification-v723.json',
+              'tools/v723-log/patch723s.rb',
+              'tools/v723-log/finish723.py',
               'tools/v69-monster-sound/original/TW13032701.txt'
           ):
               assert (w/'source'/name).is_file(),name
@@ -234,123 +237,480 @@ jobs:
           assert (w/'source/library/history/v720-before-wallover').is_dir()
           assert (w/'source/library/history/v721-before-8dir').is_dir()
           assert (w/'source/library/history/v722-before-8move').is_dir()
-          assert not (w/'source/library/history/v723-before-log').exists()
-          assert not (w/'source/tools/v723-log').exists()
+          assert (w/'source/library/history/v723-before-log').is_dir()
+          assert not (w/'source/library/history/v724-before-pc8').exists()
+          assert not (w/'source/tools/v724-pc8').exists()
           assert (site/'knight/sl721-8dir.html').is_file()
 
           html=(site/'knight/index.html').read_text(encoding='utf-8')
 
-          assert html.count("var VERSION='V7.22';")==1
+          assert html.count("var VERSION='V7.23';")==1
           assert html.count('<script id="sl722-stick">')==1
           assert html.count('<script id="sl-log-v76">')==1
 
-          print('PASS exact V7.22 baseline')
+          print('PASS exact V7.23 baseline')
           print('PASS all 137 archived scripts')
           PYTHON_EOF
 
 
-      - name: Player diagonal log
+      - name: Diagonal sheets for every character body
         shell: bash
         env:
           BASE_RUN: ${{ steps.base.outputs.run }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
           w=/tmp/sl71
 
-          cat > "$w/patch723s.rb" <<'SL723_SCRIPTS'
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pil python3-numpy
+
+          mkdir -p "$w/orig/vol" "$w/orig/sprite" "$w/d8"
+
+          # Original archive parts that hold Sprite.idx and Sprite.pak, and the last
+          # part with the central directory (same parts as V7.21).
+          rel="https://github.com/$REPO/releases/download/v1.0.0"
+          for n in 01 02 03 04 05 06 07 08 09 10 11 ip; do
+            f="Sanctuary.of.Aden.-.Copy.z$n"
+            curl -fsSL --retry 5 --retry-delay 10 -o "$w/orig/vol/$f" "$rel/$f"
+            echo "downloaded $f $(stat -c%s "$w/orig/vol/$f")"
+          done
+
+          python3 "$w/source/tools/v721-8dir/orig721.py" "$w/orig/vol" "$w/orig/sprite" \
+            | tee "$w/diagnostics/orig.txt"
+
+          rm -rf "$w/orig/vol"
+
+          ruby -rzlib -e '
+            rows=Marshal.load(File.binread(ARGV[0]))
+            raise unless rows.size==137
+            [26,28].each{|i| File.write(ARGV[1]+"/slot#{i}.rb",Zlib.inflate(rows[i][2]).force_encoding("UTF-8").gsub("\r\n","\n"))}
+          ' "$w/site/knight/gameasync/Data/Scripts.rxdata" "$w"
+
+          python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); json.dump([x["name"] for x in v["diagonal_sheets"]],open(sys.argv[2],"w"))' \
+            "$w/source/inventory/verification-v721.json" "$w/d8done.json"
+
+          cat > "$w/diag724.py" <<'SL724_DIAG'
+          #!/usr/bin/env python3
+          """V7.24: diagonal rows (RPG 1,3,7,9) for the Map047 sheets that V7.21 could not extend.
+
+          V7.21 required one anchor for all four rows of a sheet. The elf, wizard and dark elf
+          sheets keep a separate anchor for each row (1 to 3 px apart), so every column failed.
+          Here each existing row has its own anchor; a diagonal row between two existing rows
+          takes the mean of their anchors (the same anchor when they are equal, as on the knights).
+
+          Every cell of an existing sheet is matched pixel for pixel to an original SPR frame
+          (Sprite.pak, with its shadow layer); the same frame of the diagonal headings 6,4,0,2
+          is drawn with the same anchor into a new sheet <name>_D8.png. Existing files are not
+          changed. Usage: diag724.py SITE SOURCE SLOT26 SLOT28 SPRITE_DIR OUT_DIR
+          """
+          from pathlib import Path
+          import collections, hashlib, io, json, re, struct, sys
+          import numpy as np
+          from PIL import Image
+
+          site, src, slot26, slot28, sprdir, out = map(Path, sys.argv[1:7])
+          DONE = set(json.loads(Path(sys.argv[7]).read_text(encoding='utf-8'))) if len(sys.argv) > 7 else set()
+          out.mkdir(parents=True, exist_ok=True)
+
+          MOBS = [1022, 1059, 1108, 110, 1110, 111, 1184, 1206, 144, 146, 1477, 29, 30, 31,
+                  49, 52, 54, 56, 57, 938, 947, 94, 95]
+          PCS = [3213, 3215, 3217, 3474, 3476, 3221, 2786, 2796]
+          ROWS = [5, 7, 3, 1]            # existing rows: RPG 2,4,6,8
+          DIAG = [6, 4, 0, 2]            # new rows:      RPG 1,3,7,9
+          STEP = {0: (-24, -12), 1: (0, -24), 2: (24, -12), 3: (48, 0),
+                  4: (24, 12), 5: (0, 24), 6: (-24, 12), 7: (-48, 0)}
+
+          # ---------------------------------------------------------------- original SPR
+          idx = (sprdir / 'Sprite.idx').read_bytes()
+          IDX = {}
+          for i in range(struct.unpack_from('<I', idx)[0]):
+              off, raw, size = struct.unpack_from('<I20sI', idx, 4 + 28 * i)
+              m = re.fullmatch(r'(\d+)-(\d+)\.spr', raw.split(b'\0', 1)[0].decode('cp949', 'replace'), re.I)
+              if m:
+                  IDX[int(m[1]), int(m[2])] = (off, size)
+          PAK = open(sprdir / 'Sprite.pak', 'rb')
+          SUBS = collections.defaultdict(list)
+          for a, s in IDX:
+              SUBS[a].append(s)
+
+
+          def decode(data):
+              pos = 0
+
+              def rd(fmt):
+                  nonlocal pos
+                  v = struct.unpack_from(fmt, data, pos)
+                  pos += struct.calcsize(fmt)
+                  return v[0] if len(v) == 1 else v
+
+              count = rd('<B')
+              palette = None
+              if count == 255:
+                  n = rd('<B') or 256
+                  palette = [rd('<H') for _ in range(n)]
+                  count = rd('<B')
+              frames = []
+              for _ in range(count):
+                  rd('<hhhh'); rd('<HH')
+                  frames.append([rd('<bbBH') for _ in range(rd('<H'))])
+              offsets = [rd('<i') for _ in range(rd('<i'))]
+              rd('<i')
+              start = pos
+              pixels = {}
+              for bi in sorted({b[3] for g in frames for b in g}):
+                  p = start + offsets[bi]
+                  sx, sy, _, h = data[p], data[p + 1], data[p + 2], data[p + 3]
+                  p += 4
+                  pts = []
+                  for y in range(h):
+                      x = sx
+                      n = data[p]; p += 1
+                      for _ in range(n):
+                          x += data[p] // 2
+                          k = data[p + 1]; p += 2
+                          for _ in range(k):
+                              if palette is None:
+                                  c = data[p] | (data[p + 1] << 8); p += 2
+                              else:
+                                  c = palette[data[p]]; p += 1
+                              if c != 32768:
+                                  pts.append((x, sy + y, ((c >> 10) & 31) * 255 // 31,
+                                              ((c >> 5) & 31) * 255 // 31, (c & 31) * 255 // 31))
+                              x += 1
+                  pixels[bi] = pts
+              out = []
+              for g in frames:
+                  px = {}
+                  for a, b, kind, bi in g:
+                      half = int((a - 1 if a < 0 else a) / 2)
+                      X, Y = 24 * (b + a - half), 12 * (b - half)
+                      for x, y, r, gg, bb in pixels[bi]:
+                          px[X + x, Y + y] = (r, gg, bb)
+                  out.append(px)
+              return out
+
+
+          CACHE = {}
+
+
+          def frames(actor, sub):
+              k = (actor, sub)
+              if k not in CACHE:
+                  off, size = IDX[k]
+                  PAK.seek(off)
+                  CACHE[k] = decode(PAK.read(size))
+              return CACHE[k]
+
+
+          TXT = (src / 'tools/v69-monster-sound/original/TW13032701.txt').read_bytes()
+          assert hashlib.sha256(TXT).hexdigest() == 'b967a88cd95f00034b7ca3237b470cba37341e6ecdf261f32d9be780df6b2dc6'
+          TXT = TXT.decode('cp949', 'replace')
+
+
+          def section(a):
+              return re.search(r'(?m)^#' + str(a) + r'\s.*?(?=\n#\d+\s|\Z)', TXT, re.S).group()
+
+
+          def layers_of(a):
+              """Original sprite layers drawn for actor a, bottom first."""
+              if a in PCS:
+                  return [a + 1, a] if (a + 1) in SUBS else [a]
+              m = re.match(r'#(\d+)\s+\d+(?:=(\d+))?', section(a))
+              base = int(m[2] or m[1])
+              sh = re.search(r'101\.shadow\(\s*(\d+)\s*\)', section(a))
+              return [int(sh[1]), base] if sh else [base]
+
+          # ---------------------------------------------------------------- pictures
+
+
+          def render(layers, sub, i):
+              """World pixels of frame i of record sub, upper layers over lower ones."""
+              px = {}
+              for a in layers:
+                  if (a, sub) not in IDX:
+                      if a == layers[-1]:
+                          return None
+                      continue
+                  fr = frames(a, sub)
+                  if i >= len(fr):
+                      if a == layers[-1]:
+                          return None
+                      continue
+                  px.update(fr[i])
+              return px or None
+
+
+          def norm_px(px):
+              xs = [p[0] for p in px]; ys = [p[1] for p in px]
+              x0, y0 = min(xs), min(ys)
+              a = np.zeros((max(ys) - y0 + 1, max(xs) - x0 + 1, 4), np.uint8)
+              for (x, y), c in px.items():
+                  a[y - y0, x - x0] = (*c, 255)
+              return (a.shape, hashlib.sha256(a.tobytes()).hexdigest()), (x0, y0)
+
+
+          def norm_cell(c):
+              a = c.copy()
+              a[a[:, :, 3] == 0] = 0
+              ys, xs = np.nonzero(a[:, :, 3])
+              if not len(xs):
+                  return None, None
+              y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+              b = np.ascontiguousarray(a[y0:y1, x0:x1])
+              return (b.shape, hashlib.sha256(b.tobytes()).hexdigest()), (int(x0), int(y0))
+
+
+          INDEX = {}
+
+
+          def index_for(a):
+              """hash -> [(sub, frame, layer choice, native top-left)] for every record of actor a."""
+              if a in INDEX:
+                  return INDEX[a]
+              full = layers_of(a)
+              choices = [tuple(full)] + ([tuple(full[-1:])] if len(full) > 1 else [])
+              if a in PCS and len(full) > 1:
+                  choices.append((full[1], full[0]))      # the second record drawn over the body
+              ix = collections.defaultdict(list)
+              for sub in sorted(SUBS[full[-1]]):
+                  n = len(frames(full[-1], sub))
+                  for i in range(n):
+                      for ch in choices:
+                          px = render(list(ch), sub, i)
+                          if px:
+                              key, tl = norm_px(px)
+                              ix[key].append((sub, i, ch, tl))
+              INDEX[a] = ix
+              return ix
+
+          # ---------------------------------------------------------------- game data
+
+
+          mapping_text = (site / 'knight/gameasync/mapping.js').read_text(encoding='utf-8')
+          MAPPING = dict(json.loads(l.rstrip(',\r\n')) for l in mapping_text.splitlines() if l.startswith('["'))
+
+          geo = re.search(r'SL615_SHEET_GEOMETRY=\{(.*?)\}', slot28.read_text(encoding='utf-8'), re.S)
+          GEO = {k: list(map(int, v.split(','))) for k, v in re.findall(r'"([^"]+)"=>\[([^\]]*)\]', geo[1])}
+
+          line = next(l for l in slot26.read_text(encoding='utf-8').splitlines() if 'MONSTER_REACTION={' in l)
+          REACTION = {int(a): (n, int(c)) for a, n, c in re.findall(r'(\d+)=>\["([^"]+)", (\d+),', line)}
+
+
+          def targets():
+              """(actor, mapping key, file name) of every sheet to extend."""
+              rows = []
+              for key, val in MAPPING.items():
+                  if not key.startswith('graphics/characters/'):
+                      continue
+                  name = val.split('?')[0].rsplit('/', 1)[1][:-4]
+                  m = re.fullmatch(r'SL513_(\d+)_[LHDB]_\d+_\d+_\d+', name)
+                  if m and int(m[1]) in MOBS:
+                      rows.append((int(m[1]), key, name))
+                      continue
+                  m = re.fullmatch(r'SL411_(\d+)_[a-z]+', name)
+                  if m and int(m[1]) in PCS:
+                      rows.append((int(m[1]), key, name))
+                      continue
+                  for a, (n, c) in REACTION.items():
+                      if a in MOBS and n == name:
+                          rows.append((a, key, name))
+              return sorted(rows, key=lambda r: (r[0], r[2]))
+
+          # ---------------------------------------------------------------- one sheet
+
+
+          def extend(a, key, name):
+              val = MAPPING[key]
+              path = site / 'knight/gameasync' / val.split('?')[0]
+              im = Image.open(path).convert('RGBA')
+              if name not in GEO:
+                  return dict(name=name, status='skip', reason='no SL615 geometry')
+              cw, ch = GEO[name][0], GEO[name][1]
+              if im.height != ch * 4 or im.width % cw:
+                  return dict(name=name, status='skip', reason=f'size {im.size} cell {cw}x{ch}')
+              cols = im.width // cw
+              arr = np.array(im)
+              ix = index_for(a)
+              cells = []          # per column: chosen (bank, frame, layers, directional, offsets per row)
+              unmatched = []
+              for j in range(cols):
+                  per_row = []
+                  for r, hd in enumerate(ROWS):
+                      key_, tl = norm_cell(arr[r * ch:(r + 1) * ch, j * cw:(j + 1) * cw])
+                      if key_ is None:
+                          per_row.append(None)
+                          continue
+                      opts = {}
+                      for sub, i, lay, ntl in ix.get(key_, []):
+                          off = (tl[0] - ntl[0], tl[1] - ntl[1])
+                          if sub % 8 == hd:
+                              opts.setdefault((sub - hd, i, lay, True), off)
+                          if sub % 8 == 0:
+                              opts.setdefault((sub, i, lay, False), off)
+                      per_row.append(opts)
+                  filled = [p for p in per_row if p is not None]
+                  if not filled:
+                      cells.append(None)
+                      continue
+                  if any(not p for p in filled) or len(filled) != 4:
+                      unmatched.append(j)
+                      cells.append('x')
+                      continue
+                  common = set(filled[0])
+                  for p in filled[1:]:
+                      common &= set(p)
+                  if not common:
+                      unmatched.append(j)
+                      cells.append('x')
+                      continue
+                  pick = min(common, key=lambda c: (not c[3], c[0], c[1], -len(c[2])))
+                  offs = [p[pick] for p in per_row]
+                  cells.append((pick, offs))
+              if unmatched:
+                  return dict(name=name, status='skip', reason=f'unmatched columns {unmatched}', cols=cols)
+              # offset of row r in column j = A[r] + k[j] * step(heading r); k is the walk distance
+              # the sheet takes out of each walk frame, A the anchor of the row.
+              used = [j for j, c in enumerate(cells) if c is not None]
+              if not used:
+                  return dict(name=name, status='skip', reason='empty sheet', cols=cols)
+              nv = 8 + len(used)
+              M = []; v = []
+              for n, j in enumerate(used):
+                  for r, (hd, (ox, oy)) in enumerate(zip(ROWS, cells[j][1])):
+                      sx, sy = STEP[hd]
+                      ex = [0.0] * nv; ex[2 * r] = 1; ex[8 + n] = sx; M.append(ex); v.append(ox)
+                      ey = [0.0] * nv; ey[2 * r + 1] = 1; ey[8 + n] = sy; M.append(ey); v.append(oy)
+              nd = len(M)
+              g = [0.0] * nv; g[8 + len(used) - 1] = 1000.0; M.append(g); v.append(0.0)   # gauge: k of the last column is 0
+              M = np.array(M, float); v = np.array(v, float)
+              sol, *_ = np.linalg.lstsq(M, v, rcond=None)
+              res = np.abs(M[:nd] @ sol - v[:nd]).max()
+              if res > 0.51:
+                  return dict(name=name, status='skip', reason=f'anchor fit residual {res:.2f}', cols=cols)
+              A = {hd: (sol[2 * r], sol[2 * r + 1]) for r, hd in enumerate(ROWS)}
+              K = {j: sol[8 + n] for n, j in enumerate(used)}
+              between = {6: (5, 7), 4: (5, 3), 0: (7, 1), 2: (3, 1)}
+              AD = {hd: ((A[p][0] + A[q][0]) / 2, (A[p][1] + A[q][1]) / 2) for hd, (p, q) in between.items()}
+              same = max(abs(A[h][i] - A[5][i]) for h in ROWS for i in (0, 1)) <= 0.51
+              for j, c in enumerate(cells):
+                  if c is not None:
+                      cells[j] = (c[0], (AD, K[j]))
+              if unmatched:
+                  return dict(name=name, status='skip', reason=f'unmatched columns {unmatched}', cols=cols)
+              # draw the diagonal rows
+              drawn = []
+              missing = []
+              for j, c in enumerate(cells):
+                  row = []
+                  for hd in DIAG:
+                      if c is None:
+                          row.append(None)
+                          continue
+                      (bank, i, lay, directional), (AD, k) = c
+                      A0, A1 = AD[hd]
+                      sub = bank + hd if directional else bank
+                      px = render(list(lay), sub, i)
+                      if px is None:
+                          missing.append((j, hd, sub, i))
+                          row.append(None)
+                          continue
+                      dx = int(np.floor(A0 + k * STEP[hd][0] + 0.5))
+                      dy = int(np.floor(A1 + k * STEP[hd][1] + 0.5))
+                      row.append({(x + dx, y + dy): col for (x, y), col in px.items()})
+                  drawn.append(row)
+              if missing:
+                  return dict(name=name, status='skip', reason=f'missing diagonal records {missing[:6]}', cols=cols)
+              pts = [p for row in drawn for cell in row if cell for p in cell]
+              ml = max([0] + [-x for x, y in pts]); mt = max([0] + [-y for x, y in pts])
+              mr = max([0] + [x + 1 - cw for x, y in pts]); mb = max([0] + [y + 1 - ch for x, y in pts])
+              W, H = cw + ml + mr, ch + mt + mb
+              outa = np.zeros((H * 4, W * cols, 4), np.uint8)
+              for j, row in enumerate(drawn):
+                  for r, cell in enumerate(row):
+                      if not cell:
+                          continue
+                      for (x, y), col in cell.items():
+                          outa[r * H + y + mt, j * W + x + ml] = (*col, 255)
+              new = name + '_D8'
+              dst = out / (new + '.png')
+              Image.fromarray(outa, 'RGBA').save(dst, format='PNG', optimize=True)
+              with Image.open(dst) as chk:
+                  assert np.array_equal(np.array(chk.convert('RGBA')), outa)
+              return dict(name=name, status='ok', file=new, actor=a, cols=cols, cw=cw, ch=ch,
+                          cell=[W, H], margin=[ml, mt, mr, mb], src=val.split('?')[0],
+                          row_anchor={str(h): [round(A[h][0], 2), round(A[h][1], 2)] for h in ROWS},
+                          diagonal_anchor={str(h): [round(AD[h][0], 2), round(AD[h][1], 2)] for h in DIAG},
+                          one_anchor=bool(same))
+
+
+          report = []
+          current = None
+          for a, key, name in [t for t in targets() if t[2] not in DONE]:
+              if a != current:
+                  # decoded frames and the frame index are kept for one actor at a time
+                  CACHE.clear(); INDEX.clear(); current = a
+              try:
+                  r = extend(a, key, name)
+              except Exception as e:
+                  r = dict(name=name, status='skip', reason=f'{type(e).__name__}: {e}'[:200])
+              report.append(r)
+              print(('PASS ' if r['status'] == 'ok' else 'SKIP ') + name + ' ' + json.dumps(
+                  {k: r[k] for k in r if k not in ('name', 'status')}, ensure_ascii=False), flush=True)
+          (out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding='utf-8')
+          ok = sum(r['status'] == 'ok' for r in report)
+          print(f'SL724 diagonal sheets {ok} of {len(report)}')
+          SL724_DIAG
+
+          cat > "$w/patch724s.rb" <<'SL724_SCRIPTS'
           require 'zlib'
           require 'json'
 
-          # V7.23 scripts: condition-based log of the player's diagonal steps (slot 27) and of the
-          # sheet the player is drawn with (slot 28), printed only when the logged values change.
+          # V7.24 scripts: the player diagonal sheet table SL722_D8 in slot 28 gets the sheets
+          # made by V7.24 next to the V7.21 ones. Usage: patch724s.rb Scripts.rxdata TABLE_JSON OUT_JSON
 
           path=ARGV.fetch(0)
-          out=ARGV.fetch(1)
+          table=JSON.parse(File.read(ARGV.fetch(1)))
+          out=ARGV.fetch(2)
 
           rows=Marshal.load(File.binread(path))
-
           raise unless rows.size==137
 
-          raw=rows.map do |r|
-            Zlib.inflate(r[2]).force_encoding('UTF-8')
-          end
-
-          texts=raw.map{|t|t.gsub("\r\n","\n")}
+          raw=rows.map{|r| Zlib.inflate(r[2]).force_encoding('UTF-8')}
+          texts=raw.map{|t| t.gsub("\r\n","\n")}
           before=texts.map(&:dup)
 
-          def find_eol(raw,texts,i,a)
-            raise "anchor #{i} #{texts[i].scan(a).size}" unless texts[i].scan(a).size==1
-            raise "anchor elsewhere #{a}" unless texts.select{|t|t.include?(a)}.size==1
-            eol=["\n","\r\n"].find{|e|raw[i].scan(a.gsub("\n",e)).size==1}
-            raise "anchor ending #{i}" unless eol
-            eol
-          end
+          re=/^  SL722_D8=\{[^\r\n]*\}\.freeze(?=\r?$)/
+          raise "table line #{texts[28].scan(re).size}" unless texts[28].scan(re).size==1
+          raise 'table elsewhere' unless texts.select{|t| t =~ re}.size==1
 
-          def swap(raw,texts,i,a,b)
-            eol=find_eol(raw,texts,i,a)
-            raw[i]=raw[i].sub(a.gsub("\n",eol)){b.gsub("\n",eol)}
-            texts[i]=raw[i].gsub("\r\n","\n")
-          end
-
-          raise 'already patched' if texts.join.include?('SL722MOVE') || texts.join.include?('SL722DRAW')
-
-          swap(raw,texts,27,
-            "      elsif sl722!=0\n"+
-            "        @sl722_d8=nil\n"+
-            "      end\n",
-            "      elsif sl722!=0\n"+
-            "        @sl722_d8=nil\n"+
-            "      end\n"+
-            "      if sl722!=0\n"+
-            "        k722=[sl722,@direction,@x,@y]\n"+
-            "        if @sl723_log!=k722\n"+
-            "          @sl723_log=k722\n"+
-            "          puts('SL722MOVE|'+sl722.to_s+'|'+@direction.to_s+'|'+@x.to_s+','+@y.to_s)\n"+
-            "        end\n"+
-            "      end\n"
-          )
-
-          swap(raw,texts,28,
-            "graphic=v ? (sl722 ? v[0]+'_D8' : v[0]) : @character.character_name\n",
-            "graphic=v ? (sl722 ? v[0]+'_D8' : v[0]) : @character.character_name\n"+
-            "    if @character.is_a?(Game_Player)\n"+
-            "      s723=@character.instance_variable_get(:@sl722_d8)\n"+
-            "      k723=[graphic,@character.character_name,@character.direction,s723]\n"+
-            "      if @sl723_log!=k723\n"+
-            "        @sl723_log=k723\n"+
-            "        puts('SL722DRAW|'+graphic.to_s+'|'+(v ? v[0].to_s : 'nil')+'|'+@character.character_name.to_s+'|'+@character.direction.to_s+'|'+(s723 ? s723.join(',') : 'nil'))\n"+
-            "      end\n"+
-            "    end\n"
-          )
+          d8=table.keys.sort.map{|k| t=table[k]; "#{k.inspect}=>[#{t.join(', ')}]"}.join(', ')
+          raise 'raw table line' unless raw[28].scan(re).size==1
+          raw[28]=raw[28].sub(re){"  SL722_D8={#{d8}}.freeze"}
+          texts[28]=raw[28].gsub("\r\n","\n")
 
           changed=[]
-
           texts.each_with_index do |text,i|
             RubyVM::InstructionSequence.compile(text,"slot#{i}")
             next if text==before[i]
             changed<<i
             rows[i][2]=Zlib::Deflate.deflate(raw[i].b)
           end
-
-          raise "Unexpected modified slots #{changed}" unless changed==[27,28]
+          raise "Unexpected modified slots #{changed}" unless changed==[28]
 
           File.binwrite(path,Marshal.dump(rows))
-
           check=Marshal.load(File.binread(path))
-
           check.each_with_index do |r,i|
             raise unless r[0]==rows[i][0] && r[1]==rows[i][1]
-            x=Zlib.inflate(r[2]).force_encoding('UTF-8').gsub("\r\n","\n")
-            raise "slot #{i} round trip" unless x==texts[i]
+            raise "slot #{i} round trip" unless Zlib.inflate(r[2]).force_encoding('UTF-8').gsub("\r\n","\n")==texts[i]
           end
 
-          File.write(out,JSON.generate(slots:changed))
+          File.write(out,JSON.generate(slots:changed,sheets:table.size))
+          puts "PASS player diagonal sheet table #{table.size} in slot 28"
+          SL724_SCRIPTS
 
-          puts 'PASS player diagonal log in slots 27 and 28'
-          SL723_SCRIPTS
-
-          cat > "$w/finish723.py" <<'SL723_FINISH'
+          cat > "$w/finish724.py" <<'SL724_FINISH'
           from pathlib import Path
           import hashlib
           import json
@@ -363,6 +723,7 @@ jobs:
           s = w / 'source'
           site = w / 'site'
           r = w / 'reorg'
+          d8 = w / 'd8'
 
 
           def get(p):
@@ -391,6 +752,13 @@ jobs:
 
 
           old = get(s / 'inventory/runtime-v71.json')
+          v721 = get(s / 'inventory/verification-v721.json')
+          report = get(d8 / 'report.json')
+          made = [x for x in report if x['status'] == 'ok']
+          print('SL724 sheets made', len(made), 'skipped', len(report) - len(made))
+          for x in report:
+              if x['status'] != 'ok':
+                  print('SL724 skipped', x['name'], x.get('reason'))
 
           d = site / 'knight/gameasync/Data'
           mapping = site / 'knight/gameasync/mapping.js'
@@ -398,13 +766,49 @@ jobs:
           html = site / 'knight/index.html'
           dpad = site / 'knight/js/dpad.js'
 
+          # New sheets next to their source sheets; mapping rows after the last row (mkxp-web
+          # builds its file tree in mapping order, folders first).
+
           t = text(mapping)
+          lines = t.splitlines(keepends=True)
+          last = max(i for i, l in enumerate(lines) if l.startswith('["'))
+          nl = '\r\n' if lines[last].endswith('\r\n') else '\n'
+          if not lines[last].rstrip('\r\n').endswith(','):
+              lines[last] = lines[last].rstrip('\r\n') + ',' + nl
+          rows = []
+          added = set()
+          for x in made:
+              src = site / 'knight/gameasync' / x['src']
+              assert src.is_file(), x['src']
+              dst = src.with_name(x['file'] + '.png')
+              assert not dst.exists(), dst
+              shutil.copyfile(d8 / (x['file'] + '.png'), dst)
+              rel = dst.relative_to(site / 'knight/gameasync').as_posix()
+              key = 'graphics/characters/' + x['file'].lower()
+              assert '["' + key + '"' not in t, key
+              md5 = hashlib.md5(dst.read_bytes()).hexdigest()
+              rows.append(json.dumps([key, rel + '?h=' + md5], ensure_ascii=False) + ',' + nl)
+              added.add(dst.relative_to(site).as_posix())
+          t = ''.join(lines[:last + 1] + rows + lines[last + 1:])
+          check = dict(json.loads(l.rstrip(',\r\n')) for l in t.splitlines() if l.startswith('["'))
+          for x in made:
+              assert check['graphics/characters/' + x['file'].lower()].startswith(x['src'].rsplit('/', 1)[0] + '/' + x['file'] + '.png?h=')
+
+          # Player table: every SL411 diagonal sheet, V7.21 and V7.24.
+
+          table = {}
+          for x in v721['diagonal_sheets'] + made:
+              if x['name'].startswith('SL411_'):
+                  assert check['graphics/characters/' + x['file'].lower()]
+                  table[x['name']] = [x['cell'][0], x['cell'][1], x['margin'][0], x['margin'][1], x['cw'], x['ch']]
+          put(w / 'd8table.json', table)
+          print('SL724 player diagonal sheets', len(table), ' '.join(sorted(table)))
 
           subprocess.run(
-              ['ruby', str(w / 'patch723s.rb'), str(d / 'Scripts.rxdata'), str(w / 'patch723s.json')],
+              ['ruby', str(w / 'patch724s.rb'), str(d / 'Scripts.rxdata'), str(w / 'd8table.json'), str(w / 'patch724s.json')],
               check=True
           )
-          assert get(w / 'patch723s.json')['slots'] == [27, 28]
+          assert get(w / 'patch724s.json')['slots'] == [28]
 
           b = (d / 'Scripts.rxdata').read_bytes()
           t, count = re.subn(
@@ -416,13 +820,14 @@ jobs:
           write(mapping, t)
 
           t = text(loader)
-          assert t.count("var version='V7.22';") == 1
-          write(loader, t.replace("var version='V7.22';", "var version='V7.23';"))
+          assert t.count("var version='V7.23';") == 1
+          write(loader, t.replace("var version='V7.23';", "var version='V7.24';"))
 
           t = text(html)
-          assert t.count('V7.22') == 5
-          assert t.count("var VERSION='V7.22';") == 1
-          t = t.replace('V7.22', 'V7.23')
+          assert t.count('V7.23') == 5
+          assert t.count("var VERSION='V7.23';") == 1
+          assert t.count('<script id="sl722-stick">') == 1
+          t = t.replace('V7.23', 'V7.24')
           rel = dpad.relative_to(site).as_posix()
           assert t.count('&h=' + old[rel][:16]) == 1, rel
           for p in (mapping, loader):
@@ -431,11 +836,11 @@ jobs:
               after = h(p)[:16]
               assert t.count('&h=' + before) == 1, rel
               t = t.replace('&h=' + before, '&h=' + after, 1)
-          assert t.count('<script id="sl722-stick">') == 1
           write(html, t)
 
           new = snap(site)
-          assert new.keys() == old.keys(), sorted(new.keys() ^ old.keys())
+          assert set(new) - set(old) == added, sorted((set(new) - set(old)) ^ added)
+          assert not set(old) - set(new), sorted(set(old) - set(new))
           changed = {
               'knight/gameasync/Data/Scripts.rxdata',
               'knight/gameasync/mapping.js',
@@ -443,7 +848,7 @@ jobs:
               'knight/index.html'
           }
           assert {k for k in old if old[k] != new[k]} == changed, sorted({k for k in old if old[k] != new[k]} ^ changed)
-          print('PASS changed runtime files', len(changed))
+          print('PASS changed runtime files', len(changed), 'added', len(added))
 
           subprocess.run(['ruby', str(s / 'tools/organize.rb'), 'organize', str(d), str(r)], check=True)
           subprocess.run(['python3', str(s / 'tools/web.py'), 'organize', str(site), str(r)], check=True)
@@ -452,7 +857,7 @@ jobs:
           bb = get(r / 'ruby/manifest.json')['scripts']
           assert len(a) == len(bb) == 137
           slots = [i for i, (x, y) in enumerate(zip(a, bb)) if x != y]
-          assert slots == [27, 28], slots
+          assert slots == [28], slots
 
           da = {x['name']: x for x in get(s / 'data/manifest.json')}
           db = {x['name']: x for x in get(r / 'data/manifest.json')}
@@ -462,22 +867,17 @@ jobs:
           wb = {x['path'] for x in get(r / 'web/manifest.json')}
           assert wa == wb, sorted(wa ^ wb)
 
-          hist = s / 'library/history/v723-before-log'
+          hist = s / 'library/history/v724-before-pc8'
           hist.mkdir()
           shutil.copyfile(s / 'library/function-index.json', hist / 'function-index.json')
-          put(hist / 'runtime-v722.json', old)
+          put(hist / 'runtime-v723.json', old)
 
           funcs = {}
           for z in bb:
               for method in z['methods']:
                   funcs.setdefault(method['category'], []).append(
-                      dict(
-                          slot=z['slot'],
-                          owner=method['owner'],
-                          name=method['name'],
-                          first_line=method['first_line'],
-                          last_line=method['last_line']
-                      )
+                      dict(slot=z['slot'], owner=method['owner'], name=method['name'],
+                           first_line=method['first_line'], last_line=method['last_line'])
                   )
           put(s / 'library/function-index.json', funcs)
 
@@ -488,33 +888,46 @@ jobs:
           put(s / 'inventory/runtime-v71.json', new)
 
           verification = dict(
-              version='V7.23',
+              version='V7.24',
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
+              added_runtime_files=sorted(added),
               changed_script_slots=slots,
-              log='SL722MOVE|dir8|direction|x,y when a step input changes; SL722DRAW|graphic|motion sheet|character_name|direction|diagonal state '
-                  'when the player sheet state changes; both only on change',
+              diagonal_sheets=[{k: x[k] for k in ('name', 'file', 'cols', 'cw', 'ch', 'cell', 'margin', 'row_anchor',
+                                                   'diagonal_anchor', 'one_anchor')} for x in made],
+              skipped_sheets=[{k: x[k] for k in ('name', 'reason')} for x in report if x['status'] != 'ok'],
+              player_diagonal_sheets=table,
+              anchors='each existing row keeps its own anchor; a diagonal row takes the mean of the anchors of the two '
+                      'existing rows beside it (equal anchors on the knight sheets, 1 to 3 px apart on the others)',
               mobile_gameplay_verified=False
           )
-          put(s / 'inventory/verification-v723.json', verification)
-          put(w / 'diagnostics/verification-v723.json', verification)
+          put(s / 'inventory/verification-v724.json', verification)
+          put(w / 'diagnostics/verification-v724.json', verification)
 
-          dst = s / 'tools/v723-log'
+          dst = s / 'tools/v724-pc8'
           dst.mkdir()
-          for n in ('patch723s.rb', 'finish723.py'):
+          for n in ('diag724.py', 'patch724s.rb', 'finish724.py', 'd8table.json'):
               shutil.copyfile(w / n, dst / n)
 
           with (s / 'README.md').open('a', encoding='utf-8') as f:
               f.write(
-                  '\n## V7.23 Player diagonal log\n'
-                  'tools/v723-log/patch723s.rb prints SL722MOVE and SL722DRAW lines when the player step input or the player '
-                  'sheet state changes, to see why the diagonal sheet is not drawn.\n'
+                  '\n## V7.24 Diagonal sheets for every Map047 character body\n'
+                  'tools/v724-pc8/diag724.py extends the sheets V7.21 skipped. Those sheets keep a separate anchor per row, '
+                  'which V7.21 did not allow; a diagonal row takes the mean anchor of its two neighbouring rows. '
+                  'patch724s.rb puts every SL411 diagonal sheet in the player table SL722_D8.\n'
               )
 
           print('PASS organized source synchronized; changed slots', slots)
-          SL723_FINISH
+          SL724_FINISH
 
-          python3 "$w/finish723.py" "$w" "$BASE_RUN" \
+          python3 "$w/diag724.py" \
+            "$w/site" "$w/source" "$w/slot26.rb" "$w/slot28.rb" \
+            "$w/orig/sprite" "$w/d8" "$w/d8done.json" \
+            | tee "$w/diagnostics/diag724.txt"
+
+          cp "$w/d8/report.json" "$w/diagnostics/d8-report-v724.json"
+
+          python3 "$w/finish724.py" "$w" "$BASE_RUN" \
             | tee "$w/diagnostics/sync.txt"
 
       - name: Verify all scripts and resource loaders
@@ -777,9 +1190,9 @@ jobs:
 
           t=(w/'site/knight/index.html').read_text(encoding='utf-8')
 
-          assert 'V7.22' not in t
-          assert t.count('V7.23')==5
-          assert t.count("var VERSION='V7.23';")==1
+          assert 'V7.23' not in t
+          assert t.count('V7.24')==5
+          assert t.count("var VERSION='V7.24';")==1
           assert t.count('<script id="sl722-stick">')==1
           assert t.count("recent.push([performance.now(),name+(n>1?'#'+n:'')]);")==1
           assert t.count("if(o.length)t+='|open '")==1
@@ -791,7 +1204,7 @@ jobs:
 
           l=(w/'site/knight/js/sl-assets-v229r115.js').read_text(encoding='utf-8')
 
-          assert l.count("var version='V7.23';")==1
+          assert l.count("var version='V7.24';")==1
 
           m=(w/'site/knight/gameasync/mapping.js').read_text(encoding='utf-8')
           rows=dict(json.loads(x.rstrip(',\r\n')) for x in m.splitlines() if x.startswith('["'))
@@ -811,7 +1224,14 @@ jobs:
               assert rows['graphics/characters/'+name.lower()+'_d8']
 
           assert json.loads((w/'source/inventory/verification-v723.json').read_text(encoding='utf-8'))['changed_script_slots']==[27,28]
-          print('PASS page and loader version V7.23')
+          v=json.loads((w/'source/inventory/verification-v724.json').read_text(encoding='utf-8'))
+          assert v['changed_script_slots']==[28]
+          for x in v['diagonal_sheets']:
+              assert rows['graphics/characters/'+x['file'].lower()]
+          for name in v['player_diagonal_sheets']:
+              assert rows['graphics/characters/'+name.lower()+'_d8']
+          print('PASS page and loader version V7.24')
+          print('PASS V7.24 diagonal sheets', len(v['diagonal_sheets']), 'player table', len(v['player_diagonal_sheets']))
           print('PASS player diagonal sheets', len(v['player_diagonal_sheets']))
           print('PASS diagonal sheets', len(rep['diagonal_sheets']), 'skipped', len(rep['skipped_sheets']))
           PYTHON_EOF
