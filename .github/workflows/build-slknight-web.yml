@@ -561,7 +561,53 @@ jobs:
 
 
           rows = {row(l)[1].split('?')[0]: i for i, l in enumerate(lines) if row(l)}
-          changed_images = []
+          changed_images = {}       # stem -> where it is kept: ('file', path) or ('pack', pack path, key)
+
+          # The chunk images may be loose files or entries of the floor packs; find each one where it is.
+          packs = {}
+          for pk in sorted((site / 'knight/assets').glob('map-04[56]-v229r115.pack')):
+              raw = pk.read_bytes()
+              hn = struct.unpack('<I', raw[:4])[0]
+              head = json.loads(raw[4:4 + hn].decode('utf-8'))
+              body = raw[4 + hn:]
+              packs[pk] = dict(head=head, data={row[0]: body[row[1]:row[1] + row[2]] for row in head['files']}, dirty=False)
+          loose = {}
+          for f in site.rglob('*.png'):
+              loose.setdefault(f.name.lower(), []).append(f)
+
+
+          def locate(stem):
+              hit = loose.get(stem.lower() + '.png', [])
+              assert len(hit) <= 1, (stem, hit)
+              if hit:
+                  return ('file', hit[0])
+              key = 'graphics/panoramas/' + stem.lower()
+              for pk, pd in packs.items():
+                  if key in pd['data']:
+                      return ('pack', pk, key)
+              near = sorted({n for n in loose if n.startswith(stem.lower()[:8])} |
+                            {k for pd in packs.values() for k in pd['data'] if stem.lower()[:8] in k})[:12]
+              raise FileNotFoundError(f'{stem} is neither a site file nor a floor pack entry; similar: {near}')
+
+
+          def read_png(loc):
+              b = loc[1].read_bytes() if loc[0] == 'file' else packs[loc[1]]['data'][loc[2]]
+              assert b[:4] == bytes([137, 80, 78, 71]), loc
+              return b
+
+
+          def write_png(stem, loc, img):
+              buf = io.BytesIO()
+              img.save(buf, 'PNG')
+              b = buf.getvalue()
+              if b == read_png(loc):
+                  return
+              if loc[0] == 'file':
+                  loc[1].write_bytes(b)
+              else:
+                  packs[loc[1]]['data'][loc[2]] = b
+                  packs[loc[1]]['dirty'] = True
+              changed_images[stem] = loc
 
           # ---------------------------------------------------------------- floor 2: light half tiles
           YOFF46, AW46, AH46 = 762, 11 * 512, 6 * 512
@@ -638,7 +684,7 @@ jobs:
 
 
           def load_chunk(cx, cy):
-              im0 = Image.open(pano / f'SLTI_46_C{cx}_{cy}.png')
+              im0 = Image.open(io.BytesIO(read_png(locate(f'SLTI_46_C{cx}_{cy}'))))
               a = np.array(im0.convert('RGBA'))
               assert a.shape[:2] == (512, 512), (cx, cy, a.shape)
               return im0.mode, a
@@ -673,7 +719,7 @@ jobs:
                   sub = padc[y0:y0 + 512, x0:x0 + 512]
                   if not sub.any():
                       continue
-                  p = pano / f'SLTI_46_C{cx}_{cy}.png'
+                  stem = f'SLTI_46_C{cx}_{cy}'
                   mode, a = load_chunk(cx, cy)
                   diff = float(np.abs(pad[y0:y0 + 512, x0:x0 + 512] - a[:, :, :3]).mean())
                   assert diff < 12, ('floor chunk does not match the original Layer1', p.name, diff)
@@ -682,10 +728,10 @@ jobs:
                   out = Image.fromarray(a)
                   if mode != 'RGBA' and (a[:, :, 3] == 255).all():
                       out = out.convert('RGB')
-                  out.save(p)
-                  changed_images.append(p)
-                  floor_report[p.name] = dict(pixels=int(sub.sum()), mean_diff_before=round(diff, 2), mode=mode)
-                  print('SL727 floor 2 chunk', p.name, mode, 'pixels', int(sub.sum()), 'mean difference to the redraw', round(diff, 2))
+                  loc = locate(stem)
+                  write_png(stem, loc, out)
+                  floor_report[stem] = dict(pixels=int(sub.sum()), mean_diff_before=round(diff, 2), mode=mode)
+                  print('SL727 floor 2 chunk', stem, loc[0], mode, 'pixels', int(sub.sum()), 'mean difference to the redraw', round(diff, 2))
           print('PASS floor 2 cells refilled', len(fixed), 'chunks', len(floor_report))
 
           # ---------------------------------------------------------------- floor 1: seam wall
@@ -763,8 +809,7 @@ jobs:
           parts = sorted({rw[1] for rw in table})
           atl = {}
           for pi in parts:
-              p = pano / f'SLTI_45_D_C{CX}_{CY}_{pi}.png'
-              atl[pi] = np.array(Image.open(p).convert('RGBA'))
+              atl[pi] = np.array(Image.open(io.BytesIO(read_png(locate(f'SLTI_45_D_C{CX}_{CY}_{pi}')))).convert('RGBA'))
           lx0, ly0, lx1, ly1 = BOX[0] - CX * 512, BOX[1] - CY * 512, BOX[2] - CX * 512, BOX[3] - CY * 512
           # the band images must hold this chunk's wall layer: where the table covers a pixel, its band
           # image is opaque exactly where the redrawn layer (without the copied pieces) is
@@ -794,31 +839,67 @@ jobs:
                   placed += 1
           assert placed > 0 and dropped <= placed // 20, (placed, dropped)
           for pi in parts:
-              p = pano / f'SLTI_45_D_C{CX}_{CY}_{pi}.png'
-              before = p.read_bytes()
-              Image.fromarray(atl[pi]).save(p)
-              if p.read_bytes() != before:
-                  changed_images.append(p)
+              stem = f'SLTI_45_D_C{CX}_{CY}_{pi}'
+              write_png(stem, locate(stem), Image.fromarray(atl[pi]))
           print('SL727 floor 1 seam wall: band pixels removed', removed, 'placed', placed, 'without a band row', dropped)
           print('PASS floor 1 seam wall pieces', len(ADD))
 
-          # ---------------------------------------------------------------- mapping rows, versions
-          for p in changed_images:
-              rel = 'Graphics/Panoramas/' + p.name
-              assert rel in rows, rel
-              i = rows[rel]
-              k, u = row(lines[i])
-              nu = rel + '?h=' + md5(p.read_bytes())
-              lines[i] = lines[i].replace(u, nu)
-              assert row(lines[i]) == [k, nu]
+          # ---------------------------------------------------------------- mapping rows, packs, versions
+          where = {}
+          for stem, loc in sorted(changed_images.items()):
+              b2 = read_png(loc)
+              where[stem] = dict(kind=loc[0], path=loc[1].relative_to(site).as_posix(), key=(loc[2] if loc[0] == 'pack' else None),
+                                 md5=md5(b2))
+              rel = 'Graphics/Panoramas/' + stem + '.png'
+              if rel in rows:
+                  i = rows[rel]
+                  k, u = row(lines[i])
+                  nu = rel + '?h=' + md5(b2)
+                  lines[i] = lines[i].replace(u, nu)
+                  assert row(lines[i]) == [k, nu]
+                  where[stem]['mapping'] = True
+              else:
+                  assert loc[0] == 'pack', ('no mapping row for a loose image', stem)
+                  where[stem]['mapping'] = False
           mapping = site / 'knight/gameasync/mapping.js'
           write(mapping, '\n'.join(lines))
+          print(f"::notice title=SL727 images::" + ', '.join(f"{k} {v['kind']}" for k, v in sorted(where.items())), flush=True)
+
+          changed_packs = {}
+          for pk, pd in packs.items():
+              if not pd['dirty']:
+                  continue
+              body = bytearray()
+              files = []
+              for rw in pd['head']['files']:
+                  b2 = pd['data'][rw[0]]
+                  files.append([rw[0], len(body), len(b2)] + list(rw[3:]))
+                  body += b2
+              head = dict(pd['head'])
+              head['files'] = files
+              hj = json.dumps(head, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+              pk.write_bytes(struct.pack('<I', len(hj)) + hj + bytes(body))
+              chk = pk.read_bytes()
+              m2 = struct.unpack('<I', chk[:4])[0]
+              hh = json.loads(chk[4:4 + m2].decode('utf-8'))
+              for key, off, ln, *_ in hh['files']:
+                  assert chk[4 + m2 + off:4 + m2 + off + ln] == pd['data'][key], key
+              changed_packs[int(pk.name[4:7])] = h(pk)[:16]
+              print('SL727 pack rewritten', pk.name, len(files), 'files')
 
           loader = site / 'knight/js/sl-assets-v229r115.js'
           html = site / 'knight/index.html'
           lt = text(loader)
           assert lt.count("var version='V7.26';") == 1
-          write(loader, lt.replace("var version='V7.26';", "var version='V7.27';"))
+          lt = lt.replace("var version='V7.26';", "var version='V7.27';")
+          if changed_packs:
+              # the floor packs are fetched with cache:'force-cache'; a query that changes with the pack
+              # makes the browser take the new one
+              expr = "'map-'+String(mid).padStart(3,'0')+'-v229r115.pack'"
+              assert lt.count(expr) == 1, lt.count(expr)
+              q = ','.join(f"{k}:'?h={v}'" for k, v in sorted(changed_packs.items()))
+              lt = lt.replace(expr, expr + '+({' + q + '}[mid]||\'\')')
+          write(loader, lt)
           t = text(html)
           assert t.count('V7.26') == 5
           assert t.count("var VERSION='V7.26';") == 1
@@ -831,7 +912,7 @@ jobs:
 
           new = snap(site)
           assert new.keys() == old.keys(), sorted(new.keys() ^ old.keys())
-          changed = {p.relative_to(site).as_posix() for p in changed_images} | {
+          changed = {v['path'] for v in where.values()} | {
               'knight/gameasync/mapping.js', 'knight/js/sl-assets-v229r115.js', 'knight/index.html'}
           assert {k for k in old if old[k] != new[k]} == changed, sorted({k for k in old if old[k] != new[k]} ^ changed)
           print('PASS changed runtime files', len(changed))
@@ -857,6 +938,8 @@ jobs:
               changed_runtime_files=sorted(changed),
               changed_script_slots=[],
               floor2=dict(cells=len(fixed), offset=[SX, SY], rule='right half tile 28 beside another left tile (not 15): both halves of the nearest intact cell', chunks=floor_report),
+              images=where,
+              packs={str(k): v for k, v in changed_packs.items()},
               floor1=dict(box=list(BOX), chunk=[CX, CY], pieces=len(ADD), band_pixels_removed=removed, placed=placed, dropped=dropped),
               mobile_gameplay_verified=False
           )
@@ -1201,11 +1284,21 @@ jobs:
           assert hashlib.sha256(pk).hexdigest()[:16] in l
           v7=json.loads((w/'source/inventory/verification-v727.json').read_text(encoding='utf-8'))
           assert v7['changed_script_slots']==[] and 150<=v7['floor2']['cells']<=300 and v7['floor1']['pieces']==69
-          imgs=[k for k in v7['changed_runtime_files'] if k.startswith('knight/gameasync/Graphics/Panoramas/')]
-          assert imgs and any('SLTI_46_C' in k for k in imgs) and any('SLTI_45_D_C3_1_' in k for k in imgs)
-          for k in imgs:
-              f=w/'site'/k
-              assert rows['graphics/panoramas/'+f.stem.lower()]==k.split('knight/gameasync/',1)[1]+'?h='+hashlib.md5(f.read_bytes()).hexdigest(),k
+          imgs=v7['images']
+          assert any(k.startswith('SLTI_46_C') for k in imgs) and any(k.startswith('SLTI_45_D_C3_1_') for k in imgs)
+          import struct as st7
+          for k,x in imgs.items():
+              f=w/'site'/x['path']
+              if x['kind']=='file':
+                  b=f.read_bytes()
+              else:
+                  raw=f.read_bytes(); n=st7.unpack('<I',raw[:4])[0]
+                  ent={r[0]:r for r in json.loads(raw[4:4+n].decode('utf-8'))['files']}[x['key']]
+                  b=raw[4+n+ent[1]:4+n+ent[1]+ent[2]]
+                  assert (str(int(f.name[4:7]))+":'?h="+hashlib.sha256(raw).hexdigest()[:16]+"'") in l, k
+              assert hashlib.md5(b).hexdigest()==x['md5'],k
+              if x['mapping']:
+                  assert rows['graphics/panoramas/'+k.lower()]=='Graphics/Panoramas/'+k+'.png?h='+x['md5'],k
           print('PASS V7.27 dungeon art images', len(imgs))
           print('PASS page and loader version V7.27')
           print('PASS Map 47 pack holds', len(d8), 'diagonal sheets of', len(keys), 'files')
