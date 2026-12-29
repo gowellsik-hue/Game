@@ -690,48 +690,91 @@ jobs:
               return im0.mode, a
 
 
-          # The floor chunk images may sit a few px off this drawing (the site's floor art offset).
-          # Find the shift that makes the chunk with the most changed pixels match the redrawn floor.
+          # The site's floor chunks are its own drawing of this floor (colours differ from this redraw), so
+          # the refilled cells take their pixels from the site's floor itself: each changed pixel copies the
+          # pixel at the same place in the intact source cell.
+          modes = {}
+          site_floor = np.zeros((AH46, AW46, 4), np.uint8)
+          for cy in range(6):
+              for cx in range(11):
+                  modes[(cx, cy)], site_floor[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512] = load_chunk(cx, cy)
+
+
+          def norm(g):
+              g = g.astype(np.float32)
+              return (g - g.mean()) / (g.std() + 1e-6)
+
+
+          # Alignment of the site's floor to this drawing: brightness-independent match on the chunk with
+          # the most changed pixels.
           cx0, cy0 = max(tiles46, key=lambda c: int(fch[c[1] * 512:(c[1] + 1) * 512, c[0] * 512:(c[0] + 1) * 512].sum()))
-          _, a0 = load_chunk(cx0, cy0)
-          pad = np.zeros((AH46 + 64, AW46 + 64, 3), np.int16)
-          pad[32:32 + AH46, 32:32 + AW46] = f0
+          gray0 = f0.astype(np.float32).mean(2)
+          graysite = site_floor[:, :, :3].astype(np.float32).mean(2)
+          tgt = norm(graysite[cy0 * 512 + 32:(cy0 + 1) * 512 - 32, cx0 * 512 + 32:(cx0 + 1) * 512 - 32])
           best = None
           for sy in range(-24, 25):
               for sx in range(-24, 25):
-                  ref = pad[32 + cy0 * 512 + sy:32 + cy0 * 512 + sy + 512, 32 + cx0 * 512 + sx:32 + cx0 * 512 + sx + 512]
-                  dd = float(np.abs(ref - a0[:, :, :3]).mean())
-                  if best is None or dd < best[0]:
-                      best = (dd, sx, sy)
-          print('SL727 floor 2 chunk offset to the redraw', best[1], best[2], 'mean difference', round(best[0], 2))
-          print(f'::notice title=SL727 floor 2::chunk {cx0},{cy0} offset {best[1]},{best[2]} mean difference {best[0]:.2f}', flush=True)
-          assert best[0] < 12, ('floor chunks do not match the original Layer1 at any offset', best)
-          SX, SY = best[1], best[2]
-          padc = np.zeros((AH46 + 64, AW46 + 64), bool)
-          padc[32:32 + AH46, 32:32 + AW46] = fch
-          pad1 = np.zeros((AH46 + 64, AW46 + 64, 3), np.uint8)
-          pad1[32:32 + AH46, 32:32 + AW46] = f1
+                  y0, x0 = cy0 * 512 + 32 - sy, cx0 * 512 + 32 - sx
+                  if y0 < 0 or x0 < 0 or y0 + 448 > AH46 or x0 + 448 > AW46:
+                      continue
+                  cc = float((norm(gray0[y0:y0 + 448, x0:x0 + 448]) * tgt).mean())
+                  if best is None or cc > best[0]:
+                      best = (cc, sx, sy)
+          print('SL727 floor 2 site floor offset', best[1], best[2], 'correlation', round(best[0], 3))
+          print(f'::notice title=SL727 floor 2::chunk {cx0},{cy0} offset {best[1]},{best[2]} correlation {best[0]:.3f}', flush=True)
+          assert best[0] > 0.5, ('site floor does not match the original Layer1 at any offset', best)
+          SX, SY = best[1], best[2]          # site pixel (x, y) shows this drawing's pixel (x - SX, y - SY)
+
+
+          def uv(X, Y):
+              return 12 * (X + Y) - 784128 + 12, 6 * (Y - X) + YOFF46 + 6
+
+
+          src_of = {(X, Y): tuple(sc) for X, Y, sc in fixed}
+          ys, xs = np.nonzero(fch)
+          out_floor = site_floor.copy()
+          moved = 0
+          for yy, xx in zip(ys.tolist(), xs.tolist()):
+              # the fixed cell whose centre is nearest (diamond distance) to this drawing pixel
+              sxx = (xx - 12 + 784128) / 12
+              syy = (yy - 6 - YOFF46) / 6
+              X0, Y0 = int(round((sxx - syy) / 2)), int(round((sxx + syy) / 2))
+              bestc = None
+              for dX in (-1, 0, 1):
+                  for dY in (-1, 0, 1):
+                      c = (X0 + dX, Y0 + dY)
+                      if c in src_of:
+                          u, v = uv(*c)
+                          dd = abs(xx - u) / 12 + abs(yy - v) / 6
+                          if bestc is None or dd < bestc[0]:
+                              bestc = (dd, c)
+              if bestc is None:
+                  continue
+              c = bestc[1]
+              su, sv = uv(*src_of[c])
+              tu, tv = uv(*c)
+              fy, fx = yy + SY + (sv - tv), xx + SX + (su - tu)
+              ty, tx = yy + SY, xx + SX
+              if 0 <= fy < AH46 and 0 <= fx < AW46 and 0 <= ty < AH46 and 0 <= tx < AW46:
+                  out_floor[ty, tx] = site_floor[fy, fx]
+                  moved += 1
+          assert moved > 0.9 * len(ys), (moved, len(ys))
           floor_report = {}
           for cy in range(6):
               for cx in range(11):
-                  y0 = 32 + cy * 512 + SY
-                  x0 = 32 + cx * 512 + SX
-                  sub = padc[y0:y0 + 512, x0:x0 + 512]
-                  if not sub.any():
+                  a = out_floor[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]
+                  b = site_floor[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]
+                  n = int((a != b).any(2).sum())
+                  if not n:
                       continue
                   stem = f'SLTI_46_C{cx}_{cy}'
-                  mode, a = load_chunk(cx, cy)
-                  diff = float(np.abs(pad[y0:y0 + 512, x0:x0 + 512] - a[:, :, :3]).mean())
-                  assert diff < 12, ('floor chunk does not match the original Layer1', p.name, diff)
-                  a[sub, :3] = pad1[y0:y0 + 512, x0:x0 + 512][sub]
-                  a[sub, 3] = 255
-                  out = Image.fromarray(a)
-                  if mode != 'RGBA' and (a[:, :, 3] == 255).all():
-                      out = out.convert('RGB')
+                  img = Image.fromarray(a)
+                  if modes[(cx, cy)] != 'RGBA' and (a[:, :, 3] == 255).all():
+                      img = img.convert('RGB')
                   loc = locate(stem)
-                  write_png(stem, loc, out)
-                  floor_report[stem] = dict(pixels=int(sub.sum()), mean_diff_before=round(diff, 2), mode=mode)
-                  print('SL727 floor 2 chunk', stem, loc[0], mode, 'pixels', int(sub.sum()), 'mean difference to the redraw', round(diff, 2))
+                  write_png(stem, loc, img)
+                  floor_report[stem] = dict(pixels=n, mode=modes[(cx, cy)])
+                  print('SL727 floor 2 chunk', stem, loc[0], modes[(cx, cy)], 'pixels', n)
           print('PASS floor 2 cells refilled', len(fixed), 'chunks', len(floor_report))
 
           # ---------------------------------------------------------------- floor 1: seam wall
@@ -770,7 +813,8 @@ jobs:
               rgb[ys[ok], xs[ok]] = a[3][ok]
               m[ys[ok], xs[ok]] = True
               gb[ys[ok], xs[ok]] = g
-          wc, wa = half(rgb, m)
+          # the site's wall layer is this drawing sampled at the odd pixels of the original scale
+          wc, wa = rgb[1::2, 1::2].copy(), m[1::2, 1::2].copy()
           G = gb[::2, ::2]
           del rgb, m, gb
 
@@ -937,7 +981,7 @@ jobs:
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
               changed_script_slots=[],
-              floor2=dict(cells=len(fixed), offset=[SX, SY], rule='right half tile 28 beside another left tile (not 15): both halves of the nearest intact cell', chunks=floor_report),
+              floor2=dict(cells=len(fixed), offset=[SX, SY], correlation=round(best[0], 3), moved=moved, rule='right half tile 28 beside another left tile (not 15): both halves of the nearest intact cell', chunks=floor_report),
               images=where,
               packs={str(k): v for k, v in changed_packs.items()},
               floor1=dict(box=list(BOX), chunk=[CX, CY], pieces=len(ADD), band_pixels_removed=removed, placed=placed, dropped=dropped),
