@@ -330,17 +330,15 @@ jobs:
 
           sys.excepthook = _report
 
-          # V7.27: Talking Island dungeon art from the original layers.
-          #  - Floor 2 (map 46): cells whose right half is the light tile 28 while the left half is a
-          #    different tile (not 15) showed light triangles. Such a cell now carries both halves of the
-          #    nearest intact cell (both halves of one tile, left index even, right index = left + 1),
-          #    taken from the original Layer1 of map 2 and drawn again; only the changed pixels go into
-          #    the floor chunk images.
-          #  - Floor 1 (map 45): at the block seam x 32702..32705, y 32793..32797 the wall is filled with
-          #    69 original Layer4 pieces copied from the wall with the same base shape (32 cells right,
-          #    37 cells down); the box around it is drawn again from the original Layer4 in layer order
-          #    and written into the wall depth band images of chunk 3,1 (band of each pixel's base row,
-          #    as depth.py does). The SLTI_DEPTH table and the scripts are not changed.
+          # V7.27: floor 1 (map 45) walls from the original layers.
+          #  The wall layer image the game's depth bands were cut from has wall pieces cut away along straight
+          #  lines, so walls looked broken in the game. Every original Layer4 piece of map 1 is drawn again in
+          #  layer order (with the 69 original pieces of add45.json stacked at the seam 32702..32705,
+          #  32793..32797, copied from the wall with the same base shape); wall pixels of tall groups that the
+          #  bands lack are added to the band of their base row (as depth.py splits them); pixels already in the
+          #  bands are kept as they are. The bands of every chunk are packed again as depth.py packs them and
+          #  the SLTI_DEPTH table of map 45 (rows with their wall runs, as runs718.py) is written into
+          #  MonsterStats. Floor 2 and the scripts are not changed.
           #   ARGV: work dir, base run id, archive volume dir
 
           w = Path(sys.argv[1])
@@ -565,7 +563,7 @@ jobs:
 
           # The chunk images may be loose files or entries of the floor packs; find each one where it is.
           packs = {}
-          for pk in sorted((site / 'knight/assets').glob('map-04[56]-v229r115.pack')):
+          for pk in sorted((site / 'knight/assets').glob('map-045-v229r115.pack')):
               raw = pk.read_bytes()
               hn = struct.unpack('<I', raw[:4])[0]
               head = json.loads(raw[4:4 + hn].decode('utf-8'))
@@ -600,7 +598,7 @@ jobs:
               buf = io.BytesIO()
               img.save(buf, 'PNG')
               b = buf.getvalue()
-              if b == read_png(loc):
+              if np.array_equal(np.asarray(Image.open(io.BytesIO(read_png(loc))).convert(img.mode)), np.asarray(img)):
                   return
               if loc[0] == 'file':
                   loc[1].write_bytes(b)
@@ -609,90 +607,81 @@ jobs:
                   packs[loc[1]]['dirty'] = True
               changed_images[stem] = loc
 
-          # ---------------------------------------------------------------- floor 2: light half tiles
-          YOFF46, AW46, AH46 = 762, 11 * 512, 6 * 512
-          L = {}
-          for bx, by, d in blocks(2):
-              for y in range(64):
-                  for hx in range(128):
-                      i, t, _ = struct.unpack_from('<BHB', d, (y * 128 + hx) * 4)
-                      L[(bx * 2 + hx, by + y)] = (t, i)
-          cells = {(hx // 2, y) for hx, y in L}
+          # ---------------------------------------------------------------- floor 1: walls from all original pieces
+          PRE = 'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIO'
+          DATA = site / 'knight/gameasync/Data'
+          RB = w / 'depth727.rb'
+          RB.write_text(r'''
+          require 'json'
+          # dump: write SLTI_DEPTH[45] of MonsterStats as JSON; patch: replace it from JSON (46 unchanged)
+          mode,data_dir,file=ARGV
+          def define_path(path)
+            path.split('::').inject(Object){|m,n| m.const_defined?(n,false) ? m.const_get(n,false) : m.const_set(n,Class.new)}
+          end
+          %w[Table Tone Color].each do |n|
+            Object.const_set(n,Class.new do
+              def self._load(raw)
+                o=allocate
+                o.instance_variable_set(:@raw,raw)
+                o
+              end
+              def _dump(depth)
+                @raw
+              end
+            end)
+          end
+          def load_any(raw)
+            Marshal.load(raw)
+          rescue ArgumentError=>e
+            raise unless e.message=~/undefined class\/module (\S+)/
+            define_path($1)
+            retry
+          end
+          path=File.join(data_dir,'MMUQTFCAEUWWMMVPHJPLWSKVJOHMECOINFTBCWIOMonsterStats.rxdata')
+          raw=File.binread(path)
+          ms=load_any(raw)
+          raise 'MonsterStats round trip' unless Marshal.dump(ms)==raw
+          table=ms[[-71,0]]['SLTI_DEPTH']
+          raise 'depth table missing' unless table.is_a?(Hash) && table.keys.sort==[45,46]
+          if mode=='dump'
+            File.write(file,JSON.generate(table[45].map{|k,v| [k.join(','),v]}.to_h))
+            puts "SL727 depth table 45: #{table[45].size} chunks, #{table[45].values.map(&:size).sum} bands"
+          else
+            new=JSON.parse(File.read(file))
+            rows={}
+            new.each do |key,list|
+              list.each do |r|
+                raise "depth row #{r.inspect}" unless r.size==6 && r[0,5].all?{|v| v.is_a?(Integer) && v>=0}
+                w=r[5]
+                raise "runs #{key} #{r.inspect}" unless w.is_a?(Array) && w.size>=2 && w.size.even? &&
+                  w.all?{|v| v.is_a?(Integer) && v>=0} && w.each_slice(2).all?{|x,n| n>0 && x+n<=512}
+              end
+              rows[key.split(',').map(&:to_i)]=list
+            end
+            raise 'depth chunks 45' unless rows.keys.sort==table[45].keys.sort
+            t46=Marshal.dump(table[46])
+            table[45]=rows
+            File.binwrite(path,Marshal.dump(ms))
+            back=load_any(File.binread(path))[[-71,0]]['SLTI_DEPTH']
+            raise 'depth table round trip' unless back[45]==rows && Marshal.dump(back[46])==t46
+            puts "PASS SLTI_DEPTH 45 written: #{rows.size} chunks, #{rows.values.map(&:size).sum} bands"
+          end
+          ''', encoding='utf-8')
+          subprocess.run(['ruby', str(RB), 'dump', str(DATA), str(w / 'depth45-v726.json')], check=True)
+          table45 = get(w / 'depth45-v726.json')
+          assert table45 and all(len(rw) == 6 for v in table45.values() for rw in v), 'depth table 45 shape'
+          src_depth = None
+          for n2 in ('v717-wallfix',):
+              pth = s / 'tools' / n2 / 'depth.json'
+              if pth.is_file():
+                  src_depth = get(pth)['depth']['45']
+          if src_depth is not None:
+              same = all([rw[:5] for rw in table45.get(k2, [])] == v for k2, v in src_depth.items()) and set(src_depth) == set(table45)
+              print('SL727 game depth table 45 equals V7.17 depth.json:', same)
 
-
-          def pair(X, Y):
-              return L.get((2 * X, Y)), L.get((2 * X + 1, Y))
-
-
-          def broken(X, Y):
-              a, b = pair(X, Y)
-              return bool(a and b and b[0] == 28 and a[0] != 15)
-
-
-          def intact(X, Y):
-              a, b = pair(X, Y)
-              return bool(a and b and a[0] == b[0] and a[0] not in (15, 28) and a[1] % 2 == 0 and b[1] == a[1] + 1)
-
-
-          L2 = dict(L)
-          fixed = []
-          for X, Y in sorted(c for c in cells if broken(*c)):
-              src = None
-              for rad in range(1, 6):
-                  for dX in range(-rad, rad + 1):
-                      for dY in range(-rad, rad + 1):
-                          if max(abs(dX), abs(dY)) != rad:
-                              continue
-                          c = (X + dX, Y + dY)
-                          if c in cells and not broken(*c) and intact(*c):
-                              src = c
-                              break
-                      if src:
-                          break
-                  if src:
-                      break
-              assert src, ('no intact cell near', X, Y)
-              a, b = pair(*src)
-              L2[(2 * X, Y)] = a
-              L2[(2 * X + 1, Y)] = b
-              fixed.append([X, Y, list(src)])
-          print('SL727 floor 2 cells with a light half tile', len(fixed))
-          assert 150 <= len(fixed) <= 300, len(fixed)
-
-
-          def floor(LL):
-              # Layer1 drawn in file order at original scale (both plain and run-length tile images)
-              rgb = np.zeros((AH46 * 2, AW46 * 2, 3), np.uint8)
-              m = np.zeros((AH46 * 2, AW46 * 2), bool)
-              for (hx, y), (t, i) in LL.items():
-                  a = image(t, i)
-                  if a is None:
-                      continue
-                  ax, ay = anchor(hx, y, YOFF46)
-                  xs, ys = a[1] + ax, a[2] + ay
-                  ok = (xs >= 0) & (xs < AW46 * 2) & (ys >= 0) & (ys < AH46 * 2)
-                  rgb[ys[ok], xs[ok]] = a[3][ok]
-                  m[ys[ok], xs[ok]] = True
-              return half(rgb, m)[0]
-
-
-          # Floor 2 is drawn again from the original Layer1 (with the refilled cells) and every floor chunk
-          # image of map 46 is replaced by this drawing, on the same chunk grid as the wall bands.
-          f1 = floor(L2)
-          floor_report = {}
-          for cy in range(6):
-              for cx in range(11):
-                  stem = f'SLTI_46_C{cx}_{cy}'
-                  loc = locate(stem)
-                  im0 = Image.open(io.BytesIO(read_png(loc)))
-                  assert im0.size == (512, 512), (stem, im0.size)
-                  write_png(stem, loc, Image.fromarray(f1[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]))
-                  floor_report[stem] = dict(kind=loc[0], mode_before=im0.mode)
-          print(f'::notice title=SL727 floor 2::{len(floor_report)} floor chunks drawn from the original Layer1, {len(fixed)} cells refilled', flush=True)
-          print('PASS floor 2 cells refilled', len(fixed), 'chunks', len(floor_report))
-
-          # ---------------------------------------------------------------- floor 1: seam wall
           YOFF45, AW45, AH45 = 378, 9 * 512, 5 * 512
+          ATLAS_MAX = 4096
+          GAP = 32
           ADD = json.loads((here / 'add45.json').read_text())
           assert len(ADD) == 69
           objs = []
@@ -710,8 +699,8 @@ jobs:
                       x, y, lay, i, t, _u = struct.unpack_from('<BBBBHB', d, p)
                       p += 7
                       objs.append((lay, bx * 2 + x, by + y, t, i, gid))
-          objs.sort(key=lambda o: o[0])
-          add = sorted(((lay, hx, y, t, i, gid + 1 + lab) for hx, y, lay, t, i, lab in ADD), key=lambda o: o[0])
+          assert len(objs) > 60000, len(objs)
+          add = [(lay, hx, y, t, i, gid + 1 + lab) for hx, y, lay, t, i, lab in ADD]
           # drawn in layer order; within one layer the copied pieces come after the original ones
           allobjs = sorted(objs + add, key=lambda o: o[0])
           rgb = np.zeros((AH45 * 2, AW45 * 2, 3), np.uint8)
@@ -753,54 +742,97 @@ jobs:
                   fill = hole & (nb >= 0)
                   base[fill] = nb[fill]
                   hole &= ~fill
+          need_all = wa & (base >= 0)
 
-          BOX = (1784, 864, 1948, 968)          # x0, y0, x1, y1 at panorama scale, inside chunk 3,1
-          CX, CY = 3, 1
-          assert BOX[0] // 512 == CX == (BOX[2] - 1) // 512 and BOX[1] // 512 == CY == (BOX[3] - 1) // 512
-          table = None
-          for n2 in ('v718-strictwalk', 'v717-wallfix'):
-              pth = s / 'tools' / n2 / 'depth.json'
-              if pth.is_file():
-                  table = get(pth)['depth']['45'][f'{CX},{CY}']
-                  break
-          assert table, 'depth table'
-          parts = sorted({rw[1] for rw in table})
-          atl = {}
-          for pi in parts:
-              atl[pi] = np.array(Image.open(io.BytesIO(read_png(locate(f'SLTI_45_D_C{CX}_{CY}_{pi}')))).convert('RGBA'))
-          lx0, ly0, lx1, ly1 = BOX[0] - CX * 512, BOX[1] - CY * 512, BOX[2] - CX * 512, BOX[3] - CY * 512
-          # the band images must hold this chunk's wall layer: where the table covers a pixel, its band
-          # image is opaque exactly where the redrawn layer (without the copied pieces) is
-          removed = placed = dropped = 0
-          for k, pi, ay, dy, hgt in table:
-              a0, a1 = max(ly0, dy), min(ly1, dy + hgt)
-              if a0 >= a1:
-                  continue
-              reg = atl[pi][ay + a0 - dy:ay + a1 - dy, lx0:lx1]
-              removed += int((reg[:, :, 3] > 0).sum())
-              reg[:, :, 3] = 0
-              reg[:, :, :3] = 0
-          for yy in range(ly0, ly1):
-              for xx in range(lx0, lx1):
-                  X, Y = xx + CX * 512, yy + CY * 512
-                  if not wa[Y, X] or base[Y, X] < 0:
-                      continue
-                  k = int(base[Y, X]) // 16
-                  cand = [rw for rw in table if rw[3] <= yy < rw[3] + rw[4]]
-                  if not cand:
-                      dropped += 1
-                      continue
-                  rw = min(cand, key=lambda q: (abs(q[0] - k), q[0]))
-                  kk, pi, ay, dy, hgt = rw
-                  atl[pi][ay + yy - dy, xx, :3] = wc[Y, X]
-                  atl[pi][ay + yy - dy, xx, 3] = 255
-                  placed += 1
-          assert placed > 0 and dropped <= placed // 20, (placed, dropped)
-          for pi in parts:
-              stem = f'SLTI_45_D_C{CX}_{CY}_{pi}'
-              write_png(stem, locate(stem), Image.fromarray(atl[pi]))
-          print('SL727 floor 1 seam wall: band pixels removed', removed, 'placed', placed, 'without a band row', dropped)
-          print('PASS floor 1 seam wall pieces', len(ADD))
+          BOX = (1784, 864, 1948, 968)          # seam test wall, panorama scale, inside chunk 3,1: drawn again whole
+          new_table = {}
+          f1 = dict(chunks=0, kept=0, added=0, box_redrawn=0, bands_before=0, bands_after=0)
+          covered = np.zeros((AH45, AW45), bool)
+          for key in sorted(table45, key=lambda s2: tuple(int(v) for v in s2.split(','))):
+              rows_old = table45[key]
+              cx, cy = (int(v) for v in key.split(','))
+              covered[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512] = True
+              parts_old = sorted({rw[1] for rw in rows_old})
+              assert parts_old == list(range(len(parts_old))), (key, parts_old)
+              locs = {pi: locate(f'SLTI_45_D_C{cx}_{cy}_{pi}') for pi in parts_old}
+              atl = {pi: np.array(Image.open(io.BytesIO(read_png(locs[pi]))).convert('RGBA')) for pi in parts_old}
+              # the chunk as the bands hold it: colour and band of every pixel
+              img = np.zeros((512, 512, 4), np.uint8)
+              kmap = np.full((512, 512), -1, np.int32)
+              for k, pi, ay, dy, hgt, _runs in rows_old:
+                  src = atl[pi][ay:ay + hgt]
+                  op = src[:, :, 3] > 0
+                  assert not (op & (kmap[dy:dy + hgt] >= 0)).any(), ('bands overlap', key, k)
+                  img[dy:dy + hgt][op] = src[op]
+                  kmap[dy:dy + hgt][op] = k
+              kept = int((kmap >= 0).sum())
+              sw = need_all[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]
+              sc = wc[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]
+              sb = base[cy * 512:(cy + 1) * 512, cx * 512:(cx + 1) * 512]
+              if BOX[0] // 512 == cx and BOX[1] // 512 == cy:
+                  lx0, ly0, lx1, ly1 = BOX[0] - cx * 512, BOX[1] - cy * 512, BOX[2] - cx * 512, BOX[3] - cy * 512
+                  kmap[ly0:ly1, lx0:lx1] = -1
+                  img[ly0:ly1, lx0:lx1] = 0
+                  boxm = np.zeros((512, 512), bool)
+                  boxm[ly0:ly1, lx0:lx1] = sw[ly0:ly1, lx0:lx1]
+                  img[boxm, :3] = sc[boxm]
+                  img[boxm, 3] = 255
+                  kmap[boxm] = sb[boxm] // 16
+                  f1['box_redrawn'] += int(boxm.sum())
+              gap = sw & (kmap < 0)
+              img[gap, :3] = sc[gap]
+              img[gap, 3] = 255
+              kmap[gap] = sb[gap] // 16
+              f1['added'] += int(gap.sum())
+              f1['kept'] += kept
+              # bands packed again as depth.py packs them
+              pieces = []
+              for k in np.unique(kmap[kmap >= 0]):
+                  mk2 = kmap == k
+                  rws = np.flatnonzero(mk2.any(1))
+                  y0, y1 = int(rws[0]), int(rws[-1]) + 1
+                  crop = np.zeros((y1 - y0, 512, 4), np.uint8)
+                  crop[mk2[y0:y1]] = img[y0:y1][mk2[y0:y1]]
+                  pieces.append((int(k), y0, crop))
+              parts = []
+              for k, y0, crop in pieces:
+                  if not parts or parts[-1][0] + crop.shape[0] > ATLAS_MAX:
+                      parts.append([0, []])
+                  parts[-1][1].append((k, y0, crop, parts[-1][0]))
+                  parts[-1][0] += crop.shape[0]
+              assert len(parts) == len(parts_old), ('band images per chunk would change', key, len(parts_old), len(parts))
+              rows_new = []
+              for pi, (height, items) in enumerate(parts):
+                  atlas = np.zeros((height, 512, 4), np.uint8)
+                  for k, y0, crop, ay in items:
+                      atlas[ay:ay + crop.shape[0]] = crop
+                      xs2 = np.flatnonzero((crop[:, :, 3] > 0).any(0))
+                      runs = []
+                      start = last = int(xs2[0])
+                      for x in xs2[1:]:
+                          x = int(x)
+                          if x - last > GAP:
+                              runs += [start, last + 1 - start]
+                              start = x
+                          last = x
+                      runs += [start, last + 1 - start]
+                      rows_new.append([k, pi, ay, y0, crop.shape[0], runs])
+                  write_png(f'SLTI_45_D_C{cx}_{cy}_{pi}', locs[pi], Image.fromarray(atlas))
+              if rows_new != rows_old:
+                  f1['chunks'] += 1
+              new_table[key] = rows_new
+              f1['bands_before'] += len(rows_old)
+              f1['bands_after'] += len(rows_new)
+          outside = int((need_all & ~covered).sum())
+          f1['outside_chunks'] = outside
+          assert outside == 0, ('wall pixels in a chunk without depth bands', outside)
+          assert f1['added'] > 0, 'no wall pixels were missing from the bands'
+          put(w / 'depth45-v727.json', new_table)
+          subprocess.run(['ruby', str(RB), 'patch', str(DATA), str(w / 'depth45-v727.json')], check=True)
+          monster = DATA / (PRE + 'MonsterStats.rxdata')
+          print(f"::notice title=SL727 floor 1 walls::{f1['added']} wall pixels added to the bands, {f1['kept']} kept, "
+                f"{f1['chunks']} chunks changed, bands {f1['bands_before']} -> {f1['bands_after']}", flush=True)
+          print('PASS floor 1 walls from all original pieces', json.dumps(f1))
 
           # ---------------------------------------------------------------- mapping rows, packs, versions
           where = {}
@@ -871,7 +903,8 @@ jobs:
           new = snap(site)
           assert new.keys() == old.keys(), sorted(new.keys() ^ old.keys())
           changed = {v['path'] for v in where.values()} | {
-              'knight/gameasync/mapping.js', 'knight/js/sl-assets-v229r115.js', 'knight/index.html'}
+              'knight/gameasync/mapping.js', 'knight/js/sl-assets-v229r115.js', 'knight/index.html',
+              monster.relative_to(site).as_posix()}
           assert {k for k in old if old[k] != new[k]} == changed, sorted({k for k in old if old[k] != new[k]} ^ changed)
           print('PASS changed runtime files', len(changed))
 
@@ -879,7 +912,10 @@ jobs:
           subprocess.run(['ruby', str(s / 'tools/organize.rb'), 'organize', str(d), str(r)], check=True)
           subprocess.run(['python3', str(s / 'tools/web.py'), 'organize', str(site), str(r)], check=True)
           assert get(s / 'ruby/manifest.json')['scripts'] == get(r / 'ruby/manifest.json')['scripts']
-          assert {x['name']: x for x in get(s / 'data/manifest.json')} == {x['name']: x for x in get(r / 'data/manifest.json')}
+          da = {x['name']: x for x in get(s / 'data/manifest.json')}
+          db = {x['name']: x for x in get(r / 'data/manifest.json')}
+          assert da.keys() == db.keys()
+          assert {k for k in da if da[k] != db[k]} == {PRE + 'MonsterStats.rxdata'}, sorted(k for k in da if da[k] != db[k])
           assert {x['path'] for x in get(s / 'web/manifest.json')} == {x['path'] for x in get(r / 'web/manifest.json')}
 
           hist = s / 'library/history/v727-before-layerart'
@@ -895,10 +931,9 @@ jobs:
               baseline=int(sys.argv[2]),
               changed_runtime_files=sorted(changed),
               changed_script_slots=[],
-              floor2=dict(cells=len(fixed), source='original Layer1 of map 2', rule='right half tile 28 beside another left tile (not 15): both halves of the nearest intact cell; all 66 chunks redrawn', chunks=floor_report),
               images=where,
               packs={str(k): v for k, v in changed_packs.items()},
-              floor1=dict(box=list(BOX), chunk=[CX, CY], pieces=len(ADD), band_pixels_removed=removed, placed=placed, dropped=dropped),
+              floor1=dict(f1, box=list(BOX), pieces=len(ADD), rule='all original Layer4 pieces of map 1 (plus add45.json) drawn again; tall-group wall pixels missing from the bands added to the band of their base row; SLTI_DEPTH 45 rebuilt'),
               mobile_gameplay_verified=False
           )
           put(s / 'inventory/verification-v727.json', verification)
@@ -907,13 +942,14 @@ jobs:
           dst.mkdir()
           shutil.copyfile(here / 'finish727.py', dst / 'finish727.py')
           shutil.copyfile(here / 'add45.json', dst / 'add45.json')
-          put(dst / 'floor46-cells.json', fixed)
+          put(dst / 'depth45-v726.json', table45)
+          put(dst / 'depth45-v727.json', new_table)
           with (s / 'README.md').open('a', encoding='utf-8') as fo:
               fo.write(
                   '\n## V7.27 Dungeon art from the original layers\n'
-                  'tools/v727-layerart/finish727.py: floor 2 is drawn again from the original Layer1; cells with a light tile-28 right half carry the nearest intact '
-                  'cell of the original Layer1 (floor46-cells.json); the floor 1 seam wall at 32702..32705, 32793..32797 is '
-                  'made of original Layer4 pieces (add45.json) written into the depth band images of chunk 3,1.\n'
+                  'tools/v727-layerart/finish727.py: the floor 1 wall bands lacked wall pieces cut away in the old wall layer image; every original Layer4 piece '
+                  'of map 1 (plus the 69 seam pieces of add45.json at 32702..32705, 32793..32797) is drawn again and the missing wall pixels are added to '
+                  'the band of their base row; SLTI_DEPTH 45 in MonsterStats rebuilt (depth45-v726.json before, depth45-v727.json after). Floor 2 unchanged.\n'
               )
           print('PASS organized source synchronized')
           SL727_FINISH
@@ -1241,9 +1277,10 @@ jobs:
           assert d8 and all(k in keys for k in d8)
           assert hashlib.sha256(pk).hexdigest()[:16] in l
           v7=json.loads((w/'source/inventory/verification-v727.json').read_text(encoding='utf-8'))
-          assert v7['changed_script_slots']==[] and 150<=v7['floor2']['cells']<=300 and v7['floor1']['pieces']==69
+          assert v7['changed_script_slots']==[] and v7['floor1']['pieces']==69 and v7['floor1']['added']>0 and v7['floor1']['outside_chunks']==0
+          assert 'floor2' not in v7 and any(x.endswith('MonsterStats.rxdata') for x in v7['changed_runtime_files'])
           imgs=v7['images']
-          assert any(k.startswith('SLTI_46_C') for k in imgs) and any(k.startswith('SLTI_45_D_C3_1_') for k in imgs)
+          assert imgs and all(k.startswith('SLTI_45_D_C') for k in imgs) and any(k.startswith('SLTI_45_D_C3_1_') for k in imgs)
           import struct as st7
           for k,x in imgs.items():
               f=w/'site'/x['path']
