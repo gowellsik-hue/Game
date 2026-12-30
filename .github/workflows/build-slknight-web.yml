@@ -340,7 +340,7 @@ jobs:
             texts[i]=raw[i].gsub("\r\n","\n")
           end
 
-          raise 'already patched' if texts.join.include?('sld_try')
+          raise 'already patched' if texts.join.include?('sld_try') || texts.join.include?('SLDParty')
 
           # slot 97 (wall bands): the translucent part follows the feet the band is drawn over (a band covers a
           # character when band*32+40 > feet*2+31, i.e. band > (feet-4.5)/16); RPG characters keep the same result
@@ -386,36 +386,15 @@ jobs:
             "      # V7.22: last diagonal input")
 
           ADD=<<'RUBY'
-
-          # V7.27: the player on Talking Island and its dungeon floors walks on the original diamonds (L1J isPassable).
+          # V7.27: on Talking Island and its dungeon floors the player and the companions walk on the original
+          # diamonds (L1J isPassable); everyone else moves as before.
           class Game_Character
-            # the part of a 128-unit step still to go, for the walking frames; nil: the usual tile step
-            def sld_walk_remaining
-              nil
-            end
-
-            # feet on the panorama at the end of the current step (the wall fade uses them)
-            def sld_feet
-              [@x*16+8,@y*16+16]
-            end
-          end
-
-          class Game_Player < Game_Character
-            def sld_feet
-              return super unless @sld_rx && @sld_cell==[@x,@y]
-              [@sld_rx.div(8)+8,@sld_ry.div(8)+16]
-            end
-
-            def sld_walk_remaining
-              return nil unless @sld_rx && @sld_cell==[@x,@y]
-              128.0-(@sld_walked.to_f%128.0)
-            end
-          end
-
-          class Game_Player < Game_Character
             # screen direction (Input.dir8) => [dx, dy, L1J heading]
             SLD_MOVES={7=>[0,-1,0],8=>[1,-1,1],9=>[1,0,2],6=>[1,1,3],3=>[0,1,4],2=>[-1,1,5],1=>[-1,0,6],4=>[-1,-1,7]}
-            alias sld_moveto0 moveto
+            SLD_DIR8={[0,-1]=>7,[1,-1]=>8,[1,0]=>9,[1,1]=>6,[0,1]=>3,[-1,1]=>2,[-1,0]=>1,[-1,-1]=>4}
+            attr_reader :sld
+            alias sld_moving_c moving?
+            alias sld_update_move_c update_move
 
             def sld_on?
               m=SL71_DATA['SLD']
@@ -498,22 +477,13 @@ jobs:
               true
             end
 
-            def moveto(x,y)
-              sld_moveto0(x,y)
-              if sld_on?
-                sld_center if sld_snap(@x,@y)
-              else
-                @sld=@sld_rx=@sld_ry=@sld_cell=nil
-              end
-            end
-
+            # a character that walks on diamonds stops doing so when something moves it by RPG cells
             def moving?
               if @sld_rx
                 return (@real_x!=@sld_rx || @real_y!=@sld_ry) if @sld_cell==[@x,@y]
-                # a move route moved the player by RPG cells: walk those cells, then stand on a diamond again
-                @sld_rx=@sld_ry=@sld_cell=nil
+                @sld_rx=@sld_ry=@sld_cell=@sld=nil
               end
-              super
+              sld_moving_c
             end
 
             # A diamond step goes in a straight line at one speed (the RPG move turns the axes separately, which
@@ -541,7 +511,7 @@ jobs:
             end
 
             def update_move
-              return super unless @sld_rx
+              return sld_update_move_c unless @sld_rx
               rate=@sl_move_rate || V113_NATIVE_RATES[@move_speed.to_i] || 1.0
               fx,fy=@sld_from || [@real_x,@real_y]
               @sld_n||=sld_frames(@sld_rx-fx,@sld_ry-fy,rate)
@@ -562,10 +532,93 @@ jobs:
               @real_x=done*128.0
               @real_y=0.0
               begin
-                super
+                sld_update_move_c
               ensure
                 @x,@y=ix,iy
                 @real_x,@real_y=nx,ny
+              end
+            end
+
+            # the part of a 128-unit step still to go, for the walking frames; nil: the usual tile step
+            def sld_walk_remaining
+              return nil unless @sld_rx && @sld_cell==[@x,@y]
+              128.0-(@sld_walked.to_f%128.0)
+            end
+
+            # feet on the panorama at the end of the current step (the wall fade uses them)
+            def sld_feet
+              return [@x*16+8,@y*16+16] unless @sld_rx && @sld_cell==[@x,@y]
+              [@sld_rx.div(8)+8,@sld_ry.div(8)+16]
+            end
+
+            # turn toward screen direction d8 (diagonals as the RPG diagonal moves turn)
+            def sld_face(d8)
+              return if @direction_fix
+              case d8
+              when 2,4,6,8 then @direction=d8
+              when 7 then @direction=(@direction==6 ? 4 : @direction==2 ? 8 : @direction)
+              when 9 then @direction=(@direction==4 ? 6 : @direction==2 ? 8 : @direction)
+              when 1 then @direction=(@direction==6 ? 4 : @direction==8 ? 2 : @direction)
+              when 3 then @direction=(@direction==4 ? 6 : @direction==8 ? 2 : @direction)
+              end
+              @sl722_d8=[1,3,7,9].include?(d8) ? [d8,@direction] : nil
+            end
+
+            # a solid character (not a companion) on the RPG cell of a diamond
+            def sld_blocked?(gx,gy)
+              return false if gx==@x && gy==@y
+              return true if !is_a?(Game_Player) && $game_player.x==gx && $game_player.y==gy && !@through
+              SL411.sl529_cell_events($game_map,gx,gy).each do |e|
+                next if e.equal?(self) || e.through || e.character_name.to_s=='' || e.x!=gx || e.y!=gy
+                ev=e.instance_variable_get(:@event)
+                nm=ev ? ev.name.to_s : ''
+                next if nm=='[ID힐러 마법사]' || nm.start_with?('동료 ')
+                return true
+              end
+              false
+            end
+
+            # one diamond step toward screen direction d8; true when the step started
+            def sld_step(d8)
+              m=SLD_MOVES[d8]
+              return false unless m && @sld
+              sld_face(d8)
+              return false if sl517_hit_active?
+              x,y=@sld
+              nx=x+m[0]
+              ny=y+m[1]
+              r=@sld_map
+              return false unless nx>=0 && ny>=0 && nx<r[0] && ny<r[1] && sld_can(x,y,m[2])
+              u,v=sld_uv(nx,ny)
+              return false if sld_blocked?(u.div(16),v.div(16))
+              sld_place(nx,ny)
+              increase_steps
+              true
+            end
+          end
+
+          class Game_Player < Game_Character
+            alias sld_moveto0 moveto
+
+            # the diamonds the player stood on, oldest first (the companions walk this trail)
+            def sld_trail
+              @sld_trail||=[]
+            end
+
+            def sld_place(x,y)
+              super
+              t=sld_trail
+              t << [x,y] unless t[-1]==[x,y]
+              t.shift while t.size>64
+            end
+
+            def moveto(x,y)
+              sld_moveto0(x,y)
+              @sld_trail=[]
+              if sld_on?
+                sld_center if sld_snap(@x,@y)
+              else
+                @sld=@sld_rx=@sld_ry=@sld_cell=nil
               end
             end
 
@@ -614,43 +667,172 @@ jobs:
             end
 
             def sld_try(d8)
-              m=SLD_MOVES[d8]
-              return unless m && @sld
+              return unless SLD_MOVES[d8] && @sld
               @sld_last8=d8
-              unless @direction_fix
-                case d8
-                when 2,4,6,8 then @direction=d8
-                when 7 then @direction=(@direction==6 ? 4 : @direction==2 ? 8 : @direction)
-                when 9 then @direction=(@direction==4 ? 6 : @direction==2 ? 8 : @direction)
-                when 1 then @direction=(@direction==6 ? 4 : @direction==8 ? 2 : @direction)
-                when 3 then @direction=(@direction==4 ? 6 : @direction==8 ? 2 : @direction)
-                end
-              end
-              return if sl517_hit_active?
-              x,y=@sld
-              nx=x+m[0]
-              ny=y+m[1]
-              r=@sld_map
-              ok=nx>=0 && ny>=0 && nx<r[0] && ny<r[1] && sld_can(x,y,m[2])
-              u,v=sld_uv(nx,ny)
+              return if sld_step(d8)
+              m=SLD_MOVES[d8]
+              u,v=sld_uv(@sld[0]+m[0],@sld[1]+m[1])
               gx=u.div(16)
               gy=v.div(16)
-              if ok && (gx!=@x || gy!=@y)
-                SL411.sl529_cell_events($game_map,gx,gy).each do |e|
-                  next if e.through || e.character_name.to_s=='' || e.x!=gx || e.y!=gy
-                  ev=e.instance_variable_get(:@event)
-                  nm=ev ? ev.name.to_s : ''
-                  next if nm=='[ID힐러 마법사]' || nm.start_with?('동료 ')
-                  ok=false
-                  break
+              check_event_trigger_touch(gx,gy) if gx!=@x || gy!=@y
+            end
+          end
+
+          # Companions on the diamond maps move as SLNav moves them, on diamonds: while the player walks, each one
+          # heads for the player's diamond down a distance field over the diamonds the player can be reached from
+          # (built once per player diamond, at most 1500 diamonds) and stops within 3 diamonds; when the player
+          # stops, they take the formation places of SLNav.slots (the same ranks, offsets in RPG cells turned into
+          # the nearest reachable diamond) and walk there. Without a way they wait and, after FOLLOW_FAIL_SECONDS,
+          # are sent next to the player as before.
+          module SLDParty
+            FIELD_MAX=1500
+            NEAR=3
+            FORM=16
+
+            def self.cheb(a,b)
+              [(a[0]-b[0]).abs,(a[1]-b[1]).abs].max
+            end
+
+            # distances to target over the diamonds that can walk to it
+            def self.flow(c0,target,limit)
+              r=c0.instance_variable_get(:@sld_map)
+              dist={target=>0}
+              q=[target]
+              head=0
+              while head<q.size && q.size<limit
+                c=q[head]
+                head+=1
+                d=dist[c]+1
+                Game_Character::SLD_MOVES.each_value do |dx,dy,h|
+                  nx=c[0]-dx
+                  ny=c[1]-dy
+                  next if nx<0 || ny<0 || nx>=r[0] || ny>=r[1]
+                  nb=[nx,ny]
+                  next if dist.key?(nb) || !c0.sld_can(nx,ny,h)
+                  dist[nb]=d
+                  q << nb
                 end
               end
-              unless ok
-                check_event_trigger_touch(gx,gy) if gx!=@x || gy!=@y
-                return
+              dist
+            end
+
+            def self.field
+              p=$game_player
+              key=[$game_map.map_id,p.sld]
+              return @field if @field_key==key
+              @field_key=key
+              @field=flow(p,p.sld,FIELD_MAX)
+            end
+
+            def self.downhill(e,dist)
+              cur=dist[e.sld]
+              return nil unless cur
+              best=nil
+              Game_Character::SLD_MOVES.each do |d8,m|
+                nd=dist[[e.sld[0]+m[0],e.sld[1]+m[1]]]
+                next unless nd && nd<cur && e.sld_can(e.sld[0],e.sld[1],m[2])
+                best=[nd,d8] if best.nil? || nd<best[0]
               end
-              sld_place(nx,ny)
-              increase_steps
+              best && best[1]
+            end
+
+            # the diamond nearest to a panorama point
+            def self.diamond_at(c0,px,py)
+              r=c0.instance_variable_get(:@sld_map)
+              a=(px-12+r[7])/12.0
+              b=(py-6-r[4])/6.0
+              [((a-b)/2).round-r[2],((a+b)/2).round-r[3]]
+            end
+
+            # formation places for the stopped player, rebuilt when its diamond, facing or the members change
+            def self.formation
+              p=$game_player
+              members=SL411.combatants.reject{|id,e| id==1 || e.move_route_forcing || SL411.target_for(e)}
+              key=[$game_map.map_id,p.sld,p.direction,members.map{|id,e| [id,e.object_id]}]
+              return @form if @form_key==key
+              @form_key=key
+              @form={}
+              dist=field
+              u,v=p.sld_uv(*p.sld)
+              used={p.sld=>true}
+              members.each do |id,e|
+                next unless e.sld
+                best=nil
+                SLNav.slots(id,0,0,p.direction).each do |off,rank|
+                  d=diamond_at(p,u+off[0]*16,v+off[1]*16)
+                  next if used[d] || !dist[d]
+                  du,dv=p.sld_uv(*d)
+                  eu,ev=e.sld_uv(*e.sld)
+                  cost=[rank,(du-eu).abs+(dv-ev).abs]
+                  best=[cost,d] if best.nil? || (cost<=>best[0])<0
+                end
+                next unless best
+                used[best[1]]=true
+                @form[e]=[best[1],flow(e,best[1],600)]
+              end
+              @form
+            end
+
+            def self.lost(e)
+              n=SLNav.clock
+              since=e.instance_variable_get(:@slnav_lost)
+              unless since
+                e.instance_variable_set(:@slnav_lost,n)
+                return :blocked
+              end
+              return :teleport if n-since>=Graphics.frame_rate*SLNav::FOLLOW_FAIL_SECONDS
+              :blocked
+            end
+
+            def self.follow(e,id)
+              p=$game_player
+              return :waiting unless p.sld && e.sld_on?
+              unless e.sld
+                return :blocked unless e.sld_snap(e.x,e.y)
+              end
+              if !(p.moving? || Input.dir4!=0) && cheb(e.sld,p.sld)<=FORM
+                row=formation[e]
+                if row
+                  dest,dist=row
+                  if e.sld==dest
+                    e.instance_variable_set(:@sld_walked,0.0)
+                    return :arrived
+                  end
+                  d8=downhill(e,dist)
+                  if d8 && e.sld_step(d8)
+                    e.instance_variable_set(:@slnav_lost,nil)
+                    return :moved
+                  end
+                  @form_key=nil
+                  return :blocked
+                end
+              else
+                @form_key=nil
+              end
+              overlap=e.sld==p.sld || SL411.members.any?{|sid,a| sid<id && a.sl46_slot && a.sld==e.sld}
+              if !overlap && cheb(e.sld,p.sld)<=NEAR
+                e.instance_variable_set(:@slnav_lost,nil)
+                e.instance_variable_set(:@sld_walked,0.0)
+                return :arrived
+              end
+              if overlap
+                [8,2,4,6,9,7,3,1].each{|d| return :moved if e.sld_step(d)}
+                return :blocked
+              end
+              d8=downhill(e,field)
+              if d8 && e.sld_step(d8)
+                e.instance_variable_set(:@slnav_lost,nil)
+                return :moved
+              end
+              lost(e)
+            end
+          end
+
+          class << SLNav
+            alias sld_follow0 follow
+            def follow(e,id)
+              return sld_follow0(e,id) unless e.sld_on?
+              SLDParty.follow(e,id)
             end
           end
           RUBY
