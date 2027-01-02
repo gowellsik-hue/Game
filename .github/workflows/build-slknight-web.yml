@@ -1,4 +1,4 @@
-name: build-slknight-web.yml | V7.41 | Map047 Stain Fix
+name: build-slknight-web.yml | V7.41 boot check | Map047 Stain Fix
 
 "on":
   workflow_dispatch:
@@ -719,6 +719,70 @@ jobs:
               assert mp.count('["graphics/characters/sl741_' + a + '_reaction_d8", ') == 1, a
           print('PASS page', len(blocks), 'scripts and loader parse; 42 monster pictures and 4 sounds mapped; original loading bar and full-screen loading screen kept')
           PYTHON_EOF
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Boot check in headless Chrome
+        shell: bash
+        run: |
+          set -uo pipefail
+          w=/tmp/sl71
+          # the built page (V7.41) and the deployed one it starts from (V7.40), each opened for 120 s; what the page
+          # and the engine print goes into this log (BOOT| lines). Nothing here changes the site.
+          cat > "$w/boot741.js" <<'SL741_BOOT'
+          // V7.41 boot check: opens the built page in headless Chrome and prints what the page and the engine say
+          // (console, page errors, alert texts) for a while, so a start that stops shows where and why in the run log.
+          // Usage: node boot741.js URL SECONDS TAG
+          const { spawn } = require('child_process');
+          const [url, secs, tag] = [process.argv[2], Number(process.argv[3] || 90), process.argv[4] || 'page'];
+          const port = 9200 + Math.floor(Math.random() * 500);
+          const chrome = spawn('google-chrome', [
+            '--headless=new', '--no-sandbox', '--no-first-run', '--disable-gpu-sandbox', '--use-angle=swiftshader',
+            '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required', '--window-size=1280,960',
+            `--remote-debugging-port=${port}`, `--user-data-dir=/tmp/boot741-${tag}`, 'about:blank'
+          ], { stdio: ['ignore', 'ignore', 'ignore'] });
+          const t0 = Date.now();
+          const say = (s) => console.log(`BOOT|${tag}|${((Date.now() - t0) / 1000).toFixed(1)}s|${String(s).replace(/\s+/g, ' ').slice(0, 400)}`);
+          (async () => {
+            let ws = null;
+            for (let i = 0; i < 60 && !ws; i++) {
+              try {
+                const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+                const p = list.find(x => x.type === 'page');
+                if (p) ws = new WebSocket(p.webSocketDebuggerUrl);
+              } catch (e) { await new Promise(r => setTimeout(r, 500)); }
+            }
+            if (!ws) { say('no chrome'); process.exit(1); }
+            let id = 0;
+            const send = (method, params = {}) => ws.send(JSON.stringify({ id: ++id, method, params }));
+            ws.onmessage = (m) => {
+              const d = JSON.parse(m.data);
+              if (d.method === 'Runtime.consoleAPICalled') say(d.params.type + ' ' + d.params.args.map(a => a.value !== undefined ? a.value : (a.description || a.type)).join(' '));
+              else if (d.method === 'Runtime.exceptionThrown') say('EXCEPTION ' + (d.params.exceptionDetails.exception ? d.params.exceptionDetails.exception.description : d.params.exceptionDetails.text));
+              else if (d.method === 'Page.javascriptDialogOpening') { say('DIALOG ' + d.params.message); send('Page.handleJavaScriptDialog', { accept: true }); }
+              else if (d.method === 'Log.entryAdded') say('LOG ' + d.params.entry.level + ' ' + d.params.entry.text + ' ' + (d.params.entry.url || ''));
+            };
+            await new Promise(r => ws.onopen = r);
+            send('Runtime.enable'); send('Page.enable'); send('Log.enable');
+            send('Page.navigate', { url });
+            setTimeout(() => {
+              send('Runtime.evaluate', { expression: "(document.getElementById('sl-build-version')||{}).textContent+' / '+(document.getElementById('progress')||{}).innerHTML+' / '+(document.getElementById('sl-r115-download')||{}).textContent", returnByValue: true });
+            }, (secs - 3) * 1000);
+            const orig = ws.onmessage;
+            ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.result && d.result.result && d.result.result.value !== undefined) say('STATE ' + d.result.result.value); orig(m); };
+            setTimeout(() => { say('end'); chrome.kill('SIGKILL'); process.exit(0); }, secs * 1000);
+          })();
+          SL741_BOOT
+          mkdir -p "$w/boot740"
+          tar -xf "$w/base-pages/artifact.tar" -C "$w/boot740"
+          (cd "$w/site" && python3 -m http.server 8741 >/dev/null 2>&1 &)
+          (cd "$w/boot740" && python3 -m http.server 8740 >/dev/null 2>&1 &)
+          sleep 2
+          node "$w/boot741.js" http://127.0.0.1:8741/knight/index.html 120 v741 | tee "$w/diagnostics/boot741.txt" || true
+          node "$w/boot741.js" http://127.0.0.1:8740/knight/index.html 120 v740 | tee "$w/diagnostics/boot740.txt" || true
+          rm -rf "$w/boot740"
 
       - name: Rebuild and verify source components
         shell: bash
